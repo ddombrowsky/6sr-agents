@@ -273,23 +273,47 @@ def current_slate(leagues=None, lookback_rows=4000):
     code.
     """
     wanted = list(leagues or discover_target_leagues())
+    now = time.time()
+
+    # TAKE THE NEWEST ROW PER GAME FIRST, FILTER SECOND. Filtering inside this loop is
+    # wrong and was a real bug: a `continue` on a started game means that game's newest
+    # row never evicts the stale 'pre' row an earlier poll wrote, so the game stays on the
+    # board forever at its last pre-game price. Observed live 2026-08-23 -- one seed
+    # strategy struck four bets on games that had been in progress for five to ten
+    # minutes, at prices frozen before first pitch.
     latest = {}
     for row in tail(lookback_rows):
         if row.get('league') not in wanted:
             continue
-        if row.get('state') != 'pre':
-            continue
-        if row.get('home_ml') is None or row.get('away_ml') is None:
-            continue
         latest[row.get('event_id')] = row       # tail() is oldest-first; later wins
-    seen_leagues = {row.get('league') for row in latest.values()}
+
+    def bettable(game):
+        """Not started, and priced -- dk_odds.open_slate's definition, plus a clock check.
+
+        The `start_ts` guard is not redundant with the state check. The daemon polls every
+        RECORD_INTERVAL, so between a game starting and the next poll noticing there is a
+        window of up to five minutes in which the newest row still says 'pre'. A wall-clock
+        comparison closes that window exactly, and does not depend on the poll cadence at
+        all -- which matters because the cadence is a tuning knob and this is a
+        correctness property.
+        """
+        if game.get('state') != 'pre':
+            return False
+        if game.get('home_ml') is None or game.get('away_ml') is None:
+            return False
+        start = game.get('start_ts')
+        return not (start and start <= now)
+
+    board = {eid: row for eid, row in latest.items() if bettable(row)}
+    seen_leagues = {row.get('league') for row in board.values()}
     for league in wanted:
         if league in seen_leagues:
             continue
-        ts = time.time()
         for game in dk_odds.open_slate(league):
-            latest[game['event_id']] = dict(game, ts=ts)
-    return sorted(latest.values(), key=lambda g: g.get('start_ts') or 0)
+            game = dict(game, ts=now)
+            if bettable(game):
+                board[game['event_id']] = game
+    return sorted(board.values(), key=lambda g: g.get('start_ts') or 0)
 
 
 # --------------------------------------------------------------------------------------
