@@ -108,6 +108,27 @@ STARTING_SCORE = 1000.0
 # is three boards. Not tuned against a long run yet -- revisit once one has happened.
 RANK_GRACE_S = 72 * 3600
 
+# The one domain that needs this longer than monitor.py's historical 3h, and the reason
+# IDLE_GRACE_S became a domain member at all.
+#
+# A strategy here strikes ONE board a day, and declining to bet is a valid answer --
+# check_smoke_state says so explicitly, because with no team opinion nothing clears
+# edge_threshold and refusing to pay the vig for no reason is correct. A selective
+# strategy's opinions cover a handful of teams, so it legitimately passes on every game
+# for days until one of them plays: measured on this population, a 3-team genome bets
+# about 0.75 times a day.
+#
+# Under the old flat 3h such a strategy was marked idle before its first opportunity,
+# which is not a cosmetic ranking detail. Idle is the FIRST key in monitor's rank sort, so
+# it lands below every strategy that has acted whatever its score; and monitor's
+# rank-cull exemption reads `age < YOUNG_GRACE_S and name not in idle_names`, so being
+# idle VOIDS this domain's 72h RANK_GRACE_S entirely and the strategy is stopped at three
+# hours old -- before a single one of its teams has played.
+#
+# 48h is two full boards: long enough that a strategy has genuinely been offered chances
+# and turned them down, short enough that a genome which can never fire is still reaped.
+IDLE_GRACE_S = 48 * 3600
+
 # Each point of mean per-bet edge over the book's own devigged price, weighted by how many
 # games back it, is worth this many score points. Sized so a realistic record lands in a
 # legible band rather than to be exactly right: at the confidence cap, a 5%-per-bet edge

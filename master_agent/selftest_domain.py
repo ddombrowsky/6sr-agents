@@ -50,6 +50,7 @@ in. Run it in the container too before letting a cycle go: only there do the ass
 the recorded basis distribution and the real population get exercised.
 """
 import copy
+import datetime
 import hashlib
 import importlib.util
 import json
@@ -426,6 +427,29 @@ check('kalshi RANK_GRACE_S exceeds the generic default to match slow real-world 
 # ONE daily batch rather than continuously, so a grace period shorter than a couple of
 # boards can expire on a strategy that has bet exactly once. Pin that it clears kalshi's,
 # so a later "tuning" pass cannot quietly bring it back down to a single slate.
+# IDLE_GRACE_S became a domain member one domain after RANK_GRACE_S did, for a sharper
+# reason than symmetry -- see domain.py's contract entry. Pin the same two things:
+# every domain that predates the change keeps monitor.py's old flat 3h (so moving the
+# constant moved no behaviour), and the domain it was introduced for genuinely differs.
+check('every pre-existing domain keeps the old flat 3h IDLE_GRACE_S',
+      SDEX.IDLE_GRACE_S == NULL.IDLE_GRACE_S == FORECAST.IDLE_GRACE_S
+      == MAKER.IDLE_GRACE_S == KALSHI.IDLE_GRACE_S == 3 * 3600,
+      f'{SDEX.IDLE_GRACE_S}, {NULL.IDLE_GRACE_S}, {FORECAST.IDLE_GRACE_S}, '
+      f'{MAKER.IDLE_GRACE_S}, {KALSHI.IDLE_GRACE_S}')
+
+# The property that actually matters, and the bug this member was added to fix: monitor's
+# rank-cull exemption reads `age < YOUNG_GRACE_S and name not in idle_names`, so a strategy
+# marked idle loses its domain's RANK_GRACE_S entirely. In a domain where declining to act
+# is valid (check_smoke_state says so in as many words), IDLE_GRACE_S shorter than the
+# interval between opportunities reaps the most selective strategies before they have been
+# offered one. draftkings strikes one board a day, so anything under 24h voids its own 72h
+# grace -- assert it clears a full board with room to spare.
+check('draftkings IDLE_GRACE_S covers at least one full board, so it cannot void '
+      'its own RANK_GRACE_S',
+      DRAFTKINGS.IDLE_GRACE_S >= 24 * 3600
+      and DRAFTKINGS.IDLE_GRACE_S > 3 * 3600,
+      f'IDLE_GRACE_S={DRAFTKINGS.IDLE_GRACE_S}, RANK_GRACE_S={DRAFTKINGS.RANK_GRACE_S}')
+
 check('draftkings RANK_GRACE_S covers more than one daily board',
       DRAFTKINGS.RANK_GRACE_S >= KALSHI.RANK_GRACE_S >= 3 * 3600,
       f'{DRAFTKINGS.RANK_GRACE_S} vs kalshi {KALSHI.RANK_GRACE_S}')
@@ -447,6 +471,59 @@ check('draftkings refuses live execution',
 # in the 4am window) and sanitize_config must take it back out of a live config. The two
 # are a pair: if either half is dropped, either every candidate fails its smoke test for
 # the time of day, or a strategy keeps a permanent licence to ignore the shared schedule.
+# 2:30am and 4pm US Eastern, as UTC. Fixed instants rather than "now" so these checks
+# mean the same thing whichever side of 4am the test happens to run on.
+_DK_PRE_DAWN = datetime.datetime(2026, 8, 24, 6, 30, tzinfo=datetime.timezone.utc)
+_DK_AFTERNOON = datetime.datetime(2026, 8, 24, 20, 0, tzinfo=datetime.timezone.utc)
+
+
+def strat_manager_birth_file():
+    """strat_manager.BIRTH_FILE, so the two modules cannot drift apart on the filename.
+    dk_book names it as a literal on purpose (it is imported by every strategy tick loop
+    and must not pull strat_manager in), and a literal in two places is a literal that
+    will eventually disagree with itself -- see score.py's haircut."""
+    from strat_manager import BIRTH_FILE
+    return BIRTH_FILE
+
+
+# The new-strategy grace (dk_book.NEW_STRATEGY_GRACE_S): for its first 24h a strategy
+# strikes whatever is open on every tick instead of waiting for the next 4am. Two
+# properties are worth pinning, because getting either backwards is silent.
+#
+#   1. an UNKNOWN age must not read as young. The age comes from strat_manager's
+#      birth.json; if that cannot be read the honest answer is None, and None taking the
+#      permissive branch would hand every strategy with an unreadable marker -- including
+#      every strategy predating the marker -- a permanent licence to bet round the clock.
+#   2. the grace must EXPIRE. A grace that never ended would make the 4am schedule
+#      decorative and every strategy's record incomparable with every other's.
+#
+# Tools-dependent, so skipped outside the container -- which is where CLAUDE.md says to
+# trust this file anyway.
+try:
+    sys.path.append('/opt/tools')
+    import dk_book as _dk_book
+except Exception:
+    _dk_book = None
+if _dk_book is None:
+    _skipped.append('the draftkings new-strategy grace (/opt/tools/dk_book.py not importable)')
+else:
+    check('draftkings grace: an unknown age is NOT young',
+          _dk_book.in_bet_window('20260824', now=_DK_PRE_DAWN, age_s=None)[0] is False)
+    check('draftkings grace: a newborn bets before 4am even having placed today',
+          _dk_book.in_bet_window('20260824', now=_DK_PRE_DAWN, age_s=60.0)[0] is True)
+    check('draftkings grace expires, restoring the shared 4am schedule',
+          _dk_book.in_bet_window(
+              '20260824', now=_DK_PRE_DAWN,
+              age_s=_dk_book.NEW_STRATEGY_GRACE_S + 1)[0] is False)
+    check('draftkings grace does not break the mature once-a-day rule',
+          _dk_book.in_bet_window(None, now=_DK_AFTERNOON,
+                                 age_s=_dk_book.NEW_STRATEGY_GRACE_S + 1)[0] is True
+          and _dk_book.in_bet_window('20260824', now=_DK_AFTERNOON,
+                                     age_s=_dk_book.NEW_STRATEGY_GRACE_S + 1)[0] is False)
+    check('draftkings reads the birth marker strat_manager actually writes',
+          _dk_book.BIRTH_FILE == strat_manager_birth_file(),
+          f'{_dk_book.BIRTH_FILE} vs {strat_manager_birth_file()}')
+
 _smoked = DRAFTKINGS.prepare_smoke_config({'name': 'x'}, None)
 check('draftkings prepare_smoke_config forces a slate', _smoked.get('force_slate') is True,
       _smoked)
@@ -976,6 +1053,20 @@ else:
 # this is what finds it.
 
 import monitor
+
+# The wiring, not just the value: monitor must READ these from the domain rather than
+# keep its own literal. Both were flat constants in monitor.py once, and a revision pass
+# that "tidied" either back to a number would restore the exact bug each was split out to
+# fix -- silently, because a leaderboard sorted on a 3h idle rule looks completely normal.
+# Guarded on the env vars, which deliberately override and would make this a false failure.
+if 'IDLE_GRACE_S' not in os.environ:
+    check('monitor takes IDLE_GRACE_S from the domain',
+          monitor.IDLE_GRACE_S == monitor.DOMAIN.IDLE_GRACE_S,
+          f'{monitor.IDLE_GRACE_S} vs {monitor.DOMAIN.IDLE_GRACE_S}')
+if 'YOUNG_GRACE_S' not in os.environ:
+    check('monitor takes YOUNG_GRACE_S from the domain',
+          monitor.YOUNG_GRACE_S == monitor.DOMAIN.RANK_GRACE_S,
+          f'{monitor.YOUNG_GRACE_S} vs {monitor.DOMAIN.RANK_GRACE_S}')
 
 _real_domain = monitor.DOMAIN
 monitor._strategy_python = lambda: sys.executable     # no strat_manager outside /opt

@@ -67,6 +67,7 @@ sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 import dk_odds
 
 STATE_FILE = Path('/opt/strategy_state.json')
+STRATEGIES_DIR = Path('/opt/strategies')
 HISTORY_PATH = Path('/opt/trades/.dk_slate_history.jsonl')
 BET_LOG_DIR = Path('/opt/trades')
 
@@ -98,6 +99,66 @@ def _log_path(name):
 # --------------------------------------------------------------------------------------
 
 BET_HOUR_ET = 4         # 4am Eastern: the whole day's board is up and nothing has started
+
+# How long a newly provisioned strategy strikes whatever is open on EVERY tick, instead of
+# once a day at BET_HOUR_ET.
+#
+# Without this a strategy spawned at 5am waits 23 hours before it does anything at all, and
+# one spawned in the evening -- when most of the board has already started -- burns its
+# once-a-day placement on a thin slate or an empty one and then sits idle until the next
+# morning. Either way its first real evidence is two days out, which is most of
+# domain_draftkings.RANK_GRACE_S spent proving nothing.
+#
+# The daily cap still binds (place_slate checks bets_today against max_bets_per_day), so
+# this buys a newcomer TIMING, not volume: it can fill its five bets across the day as
+# games become available rather than in one 4am burst. That is also the cost, and it is
+# worth stating plainly -- bets struck at 7pm are priced on a board that has moved closer
+# to first pitch than the 4am board every mature strategy sees, so a newcomer's first day
+# is not strictly like-for-like with its own later days. It is bounded at 24h for exactly
+# that reason.
+NEW_STRATEGY_GRACE_S = 24 * 3600
+
+# strat_manager.BIRTH_FILE. Named here rather than imported because this module is loaded
+# by every strategy's tick loop and by two daemons, none of which should pull in
+# strat_manager (which mkdirs /opt/strategies as an import side effect) for one constant.
+BIRTH_FILE = 'birth.json'
+
+_age_cache = {}
+
+
+def strategy_age_s(name, now=None):
+    """Seconds since `name` was cloned, or None if that cannot be determined.
+
+    Reads strat_manager's birth.json -- the same marker monitor.strategy_age_s() uses, and
+    for the same reason it exists at all: it is written once at clone time and overwritten
+    on every clone, so a child never inherits its parent's birth time and a fresh clone is
+    genuinely new. Deliberately NOT read from state.json: that file is written by the
+    strategy, the revision LLM can rewrite the strategy, and a newcomer able to keep
+    declaring itself newly born would keep in_bet_window()'s timing freedom forever. The
+    whole point of putting the clock in this module is to keep it out of the genome's
+    reach, and an age the genome supplied would hand it straight back.
+
+    DIVERGES FROM monitor.strategy_age_s IN ONE WAY, on purpose: no st_ctime fallback.
+    monitor falls back to ctime for strategies cloned before birth.json existed, where
+    something beats nothing. Here the answer gates a permissive branch, and ctime moves on
+    any metadata change -- a chmod or a chown would make an old strategy look newly born
+    and hand it back a day of unrestricted betting. Unknown age must read as "not young",
+    so unknown stays None.
+
+    Cached per process: a birth time never changes, and this is called on a tick loop.
+    """
+    if name not in _age_cache:
+        born = None
+        try:
+            born = float(json.loads(
+                (STRATEGIES_DIR / name / BIRTH_FILE).read_text())['created_s'])
+        except Exception:
+            born = None
+        _age_cache[name] = born
+    born = _age_cache[name]
+    if born is None:
+        return None
+    return max(0.0, (now or time.time()) - born)
 
 
 def _eastern_offset(now_utc):
@@ -141,16 +202,24 @@ def slate_date(now=None):
     return eastern_now(now).strftime('%Y%m%d')
 
 
-def in_bet_window(last_slate_date, now=None):
+def in_bet_window(last_slate_date, now=None, age_s=None):
     """(should_place, slate_date): is it time to strike today's board?
 
-    True once the Eastern clock has passed BET_HOUR_ET on a date this strategy has not
-    already placed. Deliberately "past 4am" rather than "at 4am": a monitor cycle, a
-    container restart or a smoke test can leave a strategy's first tick of the day at
-    4:07, and a rule that fired only inside one tick's width would skip the whole slate
-    for the day. The last_slate_date check is what keeps it to once per day.
+    Normally True once the Eastern clock has passed BET_HOUR_ET on a date this strategy
+    has not already placed. Deliberately "past 4am" rather than "at 4am": a monitor cycle,
+    a container restart or a smoke test can leave a strategy's first tick of the day at
+    4:07, and a rule that fired only inside one tick's width would skip the whole slate for
+    the day. The last_slate_date check is what keeps it to once per day.
+
+    `age_s` (from strategy_age_s) opens the one exception: for its first
+    NEW_STRATEGY_GRACE_S a strategy strikes whatever is open on every tick, so a newcomer
+    starts generating evidence within a tick instead of waiting for the next 4am. See that
+    constant for what it does and does not buy. An unknown age is NOT young -- the
+    permissive branch requires positive proof that the strategy is new.
     """
     today = slate_date(now)
+    if age_s is not None and age_s < NEW_STRATEGY_GRACE_S:
+        return True, today
     if last_slate_date == today:
         return False, today
     return eastern_now(now).hour >= BET_HOUR_ET, today

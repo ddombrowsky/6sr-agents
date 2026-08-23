@@ -63,6 +63,13 @@ STARTING_SCORE = 1000.0
 # three cycles' worth of quoting is already enough evidence to rank on -- unchanged.
 RANK_GRACE_S = 3 * 3600
 
+# How long a strategy must have had to act before never having acted counts against it.
+# 3h is monitor.py's historical flat default, preserved exactly: this domain's behaviour
+# under the pre-per-domain loop is the baseline selftest_domain.py pins, and a domain that
+# already worked should not change because the constant moved. See domain.py's contract
+# entry for why this is a domain's opinion at all.
+IDLE_GRACE_S = 3 * 3600
+
 SMOKE_ENV = {'PAPER_ONLY': '1'}
 
 OBSERVE_FAILURE_NOTE = 'Could not read the XLM/USDC order book'

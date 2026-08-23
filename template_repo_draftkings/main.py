@@ -28,10 +28,18 @@ this module for a replay never starts it.
   * Every tick, it reads its own settled book out of the ledger and writes it to
     state.json.
 
-The clock lives in dk_book.in_bet_window(), not here. It is the domain's rule rather than
-a strategy's opinion -- a revision that moved its own window to 6pm would be betting a
-board hours more informed than the rest of the population saw, and rank would be
-measuring lateness rather than skill.
+For its first 24 hours a strategy is exempt from the once-a-day rule and strikes whatever
+is open on EVERY tick (dk_book.NEW_STRATEGY_GRACE_S). Without that, a strategy provisioned
+at 5am does nothing for 23 hours, and one provisioned in the evening spends its single
+daily placement on a board that has mostly already started -- either way its first real
+evidence is two days out. The daily cap still binds, so this buys a newcomer timing, not
+volume.
+
+The clock lives in dk_book.in_bet_window(), not here, and so does the age it reads -- out
+of strat_manager's birth.json, not state.json. It is the domain's rule rather than a
+strategy's opinion: a revision that moved its own window to 6pm, or that kept declaring
+itself newly born, would be betting a board hours more informed than the rest of the
+population saw, and rank would be measuring lateness rather than skill.
 
 Nothing in this file decides whether a bet won. dk_settle.py, a supervised daemon, is the
 only writer of settlement rows; this file only ever reads the result back. A strategy that
@@ -144,8 +152,14 @@ def decide(game, record, state, config):
     return best_side
 
 
-def place_slate(name, config, state):
-    """Strike today's board. Returns how many bets were placed."""
+def place_slate(name, config, state, verbose=True):
+    """Strike today's board. Returns how many bets were placed.
+
+    `verbose` only controls the closing summary line. A strategy inside its first 24h
+    runs this every tick (see main()), and an unconditional summary would put 288 lines a
+    day of "0 bet(s) struck" into the run log for every newcomer -- which is where you go
+    to read what a strategy actually did. Placements always print.
+    """
     leagues = [lg for lg in (config.get('leagues') or []) if lg in dk_book.dk_odds.LEAGUES]
     if not leagues:
         leagues = list(dk_book.DEFAULT_LEAGUES)
@@ -172,7 +186,8 @@ def place_slate(name, config, state):
         placed += 1
         print(f"bet ${bet['stake']:.2f} on {bet['team']} ({bet['american']:+d}) "
               f"vs {bet['opponent']} -- book's fair price {bet['fair_prob']:.3f}")
-    print(f'{len(games)} game(s) on the board, {placed} bet(s) struck')
+    if verbose or placed:
+        print(f'{len(games)} game(s) on the board, {placed} bet(s) struck')
     return placed
 
 
@@ -200,13 +215,24 @@ def main():
     save_state(state)
 
     while True:
+        # Two things widen the 4am rule, and neither is a knob this file should invent.
+        #
+        # `age_s` lets a strategy in its first 24 hours strike whatever is open on every
+        # tick instead of waiting for the next 4am -- otherwise a newcomer spawned at 5am
+        # does nothing for 23 hours. The age comes from dk_book, which reads it from the
+        # git clone rather than from state.json, so this loop cannot claim to be younger
+        # than it is.
+        #
         # `force_slate` is set by DOMAIN.prepare_smoke_config for a 120-second smoke run,
         # which will almost never happen to land in the 4am window. It is not a knob a
-        # revision should set: outside a smoke test it just makes the strategy re-strike
-        # a board it has already bet, and place_bet() refuses those anyway.
-        should_place, today = dk_book.in_bet_window(state.get('last_slate_date'))
+        # revision should set: outside a smoke test it just makes the strategy re-strike a
+        # board it has already bet, and place_bet() refuses those anyway.
+        age_s = dk_book.strategy_age_s(agent_name)
+        young = age_s is not None and age_s < dk_book.NEW_STRATEGY_GRACE_S
+        should_place, today = dk_book.in_bet_window(state.get('last_slate_date'),
+                                                    age_s=age_s)
         if should_place or config.get('force_slate'):
-            placed = place_slate(agent_name, config, state)
+            placed = place_slate(agent_name, config, state, verbose=not young)
             state['bets_placed'] = state.get('bets_placed', 0) + placed
             state['last_slate_date'] = today
         book(agent_name, state)

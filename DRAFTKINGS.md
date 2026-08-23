@@ -137,6 +137,36 @@ Eastern time is computed rather than looked up: a container without `tzdata` mak
 timezone database would look exactly like a strategy that chose not to bet. `zoneinfo` is
 tried first; the fallback implements the post-2007 US rule.
 
+### A strategy's first 24 hours are exempt from the 4am rule
+
+`dk_book.NEW_STRATEGY_GRACE_S` (24h): a newly cloned strategy strikes whatever is open on
+**every** tick rather than once a day. Without it, a strategy provisioned at 5am does
+nothing for 23 hours, and one provisioned in the evening spends its single daily placement
+on a board that has mostly already started — either way its first real evidence is two days
+out, which is most of `RANK_GRACE_S` spent proving nothing.
+
+The daily cap still binds, so this buys a newcomer **timing, not volume**: it fills its five
+bets across the day as games become available instead of in one 4am burst. That is also the
+cost and it is worth stating plainly — bets struck at 7pm are priced on a board that has
+moved closer to first pitch than the 4am board every mature strategy sees, so a newcomer's
+first day is not strictly like-for-like with its own later days. Bounded at 24h for exactly
+that reason.
+
+The age comes from `strat_manager`'s `birth.json` — written once at clone time and
+overwritten on every clone, so a child never inherits its parent's birth time — read inside
+`dk_book`, not passed in by the strategy. `state.json` would be the easy source and the
+wrong one: it is written by the strategy, the revision LLM can rewrite the strategy, and a
+newcomer able to keep declaring itself newly born would keep the timing freedom forever.
+The whole point of putting the clock in `dk_book` is to keep it out of the genome's reach.
+
+This diverges from `monitor.strategy_age_s()` in one way on purpose: **no `st_ctime`
+fallback.** `monitor` falls back to ctime for strategies predating `birth.json`, where
+something beats nothing. Here the answer gates a permissive branch, and ctime moves on any
+metadata change — a `chmod` or `chown` would make an old strategy look newly born and hand
+it back a day of unrestricted betting. Unknown age reads as "not young".
+`selftest_domain.py` pins that, that the grace expires, and that `dk_book.BIRTH_FILE`
+still matches `strat_manager.BIRTH_FILE`.
+
 ### The smoke test does not require a bet
 
 Where `domain_kalshi.check_smoke_state` demands a logged forecast, this one demands only
@@ -159,6 +189,37 @@ evening: roughly 36 hours before its score is anything but `STARTING_SCORE`. Bet
 arrive in one daily batch rather than continuously, so a 24-hour grace (kalshi's) can still
 expire on a strategy that has bet exactly once. 72 hours is three boards.
 `selftest_domain.py` pins that it stays at or above kalshi's.
+
+### `IDLE_GRACE_S` is 48 hours, and that is what makes `RANK_GRACE_S` mean anything
+
+`monitor.py` used to apply a flat 3h "you have had time to act" rule to every domain. That
+number was fatal here, and not in a cosmetic way:
+
+- `idle` (never acted, and older than `IDLE_GRACE_S`) is the **first key** in monitor's
+  rank sort, so an idle strategy lands below every strategy that has acted *whatever its
+  score* — including one with a worse score and a long losing record.
+- monitor's rank-cull exemption reads `age < YOUNG_GRACE_S and name not in idle_names`.
+  Being idle therefore **voids this domain's 72h `RANK_GRACE_S` entirely.**
+
+Put together: a selective strategy that had not bet within three hours of birth was ranked
+last and stopped at three hours old — before a single one of its teams had played. And
+selectivity is the thing this domain exists to search for. Measured on this population, a
+three-team genome bets about **0.75 times a day**, so being idle at the 3h mark is its
+normal condition rather than a fault; `check_smoke_state` already says in as many words
+that declining to bet is valid here.
+
+`IDLE_GRACE_S` is now a domain contract member (`domain.py` criterion 1), for the same
+reason `RANK_GRACE_S` became one a domain earlier: how long before never-having-acted means
+something is a statement about how often a domain *offers* a chance to act, and domains
+differ by orders of magnitude on it. Every domain that predates the change keeps the old
+flat 3h, so nothing else moved. This one takes **48h — two full boards**: long enough that a
+strategy has genuinely been offered chances and turned them down, short enough that a genome
+which can never fire is still reaped.
+
+`selftest_domain.py` pins the legacy value, pins that this domain's clears a full board, and
+pins that `monitor` reads **both** graces from the domain rather than a literal — a
+"tidy-up" restoring either number would reintroduce the bug silently, because a leaderboard
+sorted on a 3h idle rule looks completely normal.
 
 ### The backtest prices at the OPEN, not the close
 
