@@ -59,7 +59,7 @@ Which template repo a domain seeds from is read out of `master_agent/domain_<nam
 `TEMPLATE_REPO` rather than kept in a table — the mapping is not mechanical
 (`DOMAIN=sdex_maker` clones `/opt/template_repo_maker`), and the container re-answers the
 same question from the imported module at the end so the two are compared. Every
-registered domain has a template in this repo, so all five bootstrap; a domain whose
+registered domain has a template in this repo, so all of them bootstrap; a domain whose
 template is missing is refused by name rather than half-built.
 
 `./create.sh null` is the cheap end-to-end test of the whole machine: no money, no
@@ -146,6 +146,17 @@ Everything that *is* about a specific way of making money sits behind one module
   this is a new module, not `domain_null.py` edited in place, because
   `selftest_domain.py`'s differential tests pin `domain_null.py`'s exact behaviour as the
   minimal contract-conformance reference.
+- `master_agent/domain_draftkings.py` — sports moneylines. Selected with
+  `DOMAIN=draftkings`. $10 **paper** bets struck once a day on a 4am-Eastern board across
+  MLB/NFL/NBA and settled every five minutes as games finish; scored against what the same
+  bets were worth at DraftKings' own devigged price, which is a negative number (the vig).
+  The read layer is `tools/dk_odds.py`, the ledger and slate daemon `tools/dk_book.py`, the
+  settlement daemon `tools/dk_settle.py`, the offline replay `tools/dk_backtest.py`, and
+  the seed genome `template_repo_draftkings`. **The odds do not come from DraftKings' own
+  API** — its sportsbook JSON is Akamai-403 from this network and its documented public API
+  is Daily Fantasy, with no odds in it; ESPN publishes DraftKings' line as a named provider
+  and that is what is read. See `DRAFTKINGS.md`, and read `KALSHI.md`'s OUTCOME section
+  before expecting money out of it.
 - `master_agent/selftest_domain.py` — run this after touching any of the above. It loads
   the pre-refactor `monitor.py` out of git and requires the new domain members to give the
   same answers, so a behaviour change cannot pass unnoticed.

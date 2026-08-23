@@ -397,8 +397,12 @@ MAKER = domain.get('sdex_maker')
 # never run against, which is exactly the class of bug ("kalshi is missing a required
 # contract member") that adding RANK_GRACE_S below could otherwise introduce silently.
 KALSHI = domain.get('kalshi')
+# Same reasoning as KALSHI above: domain_draftkings is not in the differential sections
+# either (it postdates the pre-refactor monitor.py they pin against), but a domain this
+# file never imports is a domain domain.check() has never been run against.
+DRAFTKINGS = domain.get('draftkings')
 
-for mod in (SDEX, NULL, FORECAST, MAKER, KALSHI):
+for mod in (SDEX, NULL, FORECAST, MAKER, KALSHI, DRAFTKINGS):
     problems = domain.check(mod)
     check(f'{mod.NAME} satisfies the contract', not problems, '; '.join(problems))
 
@@ -418,6 +422,42 @@ check('sdex/null/forecast/maker RANK_GRACE_S is unchanged from the old shared de
       f'{MAKER.RANK_GRACE_S}')
 check('kalshi RANK_GRACE_S exceeds the generic default to match slow real-world resolution',
       KALSHI.RANK_GRACE_S > 3 * 3600, KALSHI.RANK_GRACE_S)
+# draftkings is slower still, and for a different reason than kalshi's: its bets arrive in
+# ONE daily batch rather than continuously, so a grace period shorter than a couple of
+# boards can expire on a strategy that has bet exactly once. Pin that it clears kalshi's,
+# so a later "tuning" pass cannot quietly bring it back down to a single slate.
+check('draftkings RANK_GRACE_S covers more than one daily board',
+      DRAFTKINGS.RANK_GRACE_S >= KALSHI.RANK_GRACE_S >= 3 * 3600,
+      f'{DRAFTKINGS.RANK_GRACE_S} vs kalshi {KALSHI.RANK_GRACE_S}')
+
+# The paper stake must not be reachable from a genome. domain_draftkings scores in dollars
+# won against the book's own price, so a config that could set its own stake would let a
+# revision raise its score by betting more -- the check is cheap and the failure would be
+# silent, since a bigger stake looks exactly like a better strategy on the leaderboard.
+check('draftkings does not carry a stake in its config defaults',
+      'stake' not in DRAFTKINGS.DEFAULTS and 'stake' not in str(DRAFTKINGS.DEFAULTS),
+      sorted(DRAFTKINGS.DEFAULTS))
+check('draftkings caps() is None -- it has no real money to cap',
+      DRAFTKINGS.caps() is None, DRAFTKINGS.caps())
+check('draftkings refuses live execution',
+      DRAFTKINGS.can_execute_live('anything')[0] is False
+      and DRAFTKINGS.live_enabled()[0] is False)
+
+# prepare_smoke_config must set force_slate (a 120s smoke run will essentially never land
+# in the 4am window) and sanitize_config must take it back out of a live config. The two
+# are a pair: if either half is dropped, either every candidate fails its smoke test for
+# the time of day, or a strategy keeps a permanent licence to ignore the shared schedule.
+_smoked = DRAFTKINGS.prepare_smoke_config({'name': 'x'}, None)
+check('draftkings prepare_smoke_config forces a slate', _smoked.get('force_slate') is True,
+      _smoked)
+_dk_dir = Path(tempfile.mkdtemp(prefix='domain_selftest_dk_'))
+_dk_cfg = _dk_dir / 'config.json'
+_dk_cfg.write_text(json.dumps({'name': 'x', 'force_slate': True, 'team_bias': {}}))
+_removed = DRAFTKINGS.sanitize_config(str(_dk_cfg), None)
+check('draftkings sanitize_config strips force_slate from a live config',
+      'force_slate' not in json.loads(_dk_cfg.read_text())
+      and any('force_slate' in line for line in _removed), _removed)
+shutil.rmtree(_dk_dir, ignore_errors=True)
 
 # ------------------------------------------------------------------ the live kill switch
 #

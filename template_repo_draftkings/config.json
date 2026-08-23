@@ -1,0 +1,10 @@
+{
+  "name": "template_agent",
+  "schema_version": 1,
+  "leagues": ["MLB", "NFL", "NBA"],
+  "edge_threshold": 0.03,
+  "max_bets_per_day": 5,
+  "home_bias": 0.0,
+  "underdog_bias": 0.0,
+  "team_bias": {}
+}

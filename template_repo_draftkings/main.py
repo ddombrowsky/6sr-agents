@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""DraftKings paper-betting template: strike the morning board, then book what settles.
+
+## Structure matters here -- read before editing
+
+Same rule as template_repo_kalshi/main.py: the module top level must contain ONLY
+imports, assignments, function/class definitions, the docstring, and the `if __name__ ==
+'__main__'` guard. That is exactly what /opt/tools/dk_backtest.py::importability_report
+permits, and if this file steps outside it, replay() silently stops importing decide()
+and falls back to the mechanical config-only rule instead -- so a revision's real logic
+becomes invisible to its own fitness check while replay() goes on returning
+confident-looking numbers for a rule nobody wrote.
+
+`sys.path = sys.path + ['/opt/tools']` is a plain assignment on purpose:
+`sys.path.append(...)` is a bare call expression, which is NOT on the whitelist. Do not
+"tidy" it back.
+
+The tick loop lives in `main()` under the `__main__` guard, not at top level, so importing
+this module for a replay never starts it.
+
+## The schedule
+
+`main()` wakes every TICK_SECONDS (5 minutes) and does two things:
+
+  * Once a day, on the first tick at or after 4am Eastern, it strikes the whole day's
+    board: read every bettable game, ask decide() about each, and place up to
+    `max_bets_per_day` paper bets of $10 each.
+  * Every tick, it reads its own settled book out of the ledger and writes it to
+    state.json.
+
+The clock lives in dk_book.in_bet_window(), not here. It is the domain's rule rather than
+a strategy's opinion -- a revision that moved its own window to 6pm would be betting a
+board hours more informed than the rest of the population saw, and rank would be
+measuring lateness rather than skill.
+
+Nothing in this file decides whether a bet won. dk_settle.py, a supervised daemon, is the
+only writer of settlement rows; this file only ever reads the result back. A strategy that
+could book its own wins would be scored on its own claims.
+
+## Where strategy logic goes
+
+`decide(game, record, state, config)` is what dk_backtest.py replays. It sees ONE
+not-yet-started game at a time and returns 'home', 'away' or None to pass.
+
+  game    dk_odds.py's normalized shape: `home`/`away` team abbreviations, `home_ml`/
+          `away_ml` (DraftKings' American odds), `home_prob`/`away_prob` (those two
+          prices DEVIGGED, so they sum to 1 -- the book's actual opinion), plus `total`,
+          `spread`, `start_ts` and `league`.
+  record  this strategy's own settled history, keyed 'LEAGUE:TEAM' ->
+          {'bets', 'wins', 'pnl', 'edge'}. In the backtest it contains only games from
+          days strictly before this one, because a 4am board is struck before any of that
+          day's games have been played.
+  state   a mutable dict that persists across ticks.
+  config  config.json.
+
+## The search this domain exists to run
+
+There is no way to beat a sportsbook on average -- the vig guarantees it, and the scoring
+(see /opt/master_agent/domain_draftkings.py) is honest about that: a strategy is measured
+against what its own bets were worth at DraftKings' devigged price, which is a negative
+number. The hypothesis the population is exploring is narrower and not obviously false:
+that the book prices some TEAMS consistently wrong, so that backing them repeatedly clears
+the margin.
+
+`team_bias` is where that hypothesis lives. It maps 'LEAGUE:TEAM' to a probability
+correction added to the book's devigged number for that side, and the default rule below
+bets whenever the corrected belief exceeds the book's by `edge_threshold`. An empty
+team_bias with default biases means the strategy bets NOTHING, which is the correct
+starting point: with no view, the book's price is the best estimate available and every
+bet is a paid coin flip. seed_config and inject_experiments introduce team biases
+mechanically; a revision that reads `record` and derives its own is the interesting
+version of this file, and the one it exists to invite.
+"""
+import json
+import sys
+import time
+from pathlib import Path
+
+# Plain assignment, deliberately. See the module docstring.
+sys.path = sys.path + ['/opt/tools']
+
+import dk_book
+
+CONFIG_PATH = Path('config.json')
+STATE_PATH = Path('state.json')
+TICK_SECONDS = 300      # the 5-minute booking cadence; dk_settle.py runs on the same one
+
+
+def load_config():
+    with open(CONFIG_PATH) as f:
+        return json.load(f)
+
+
+def load_state():
+    if STATE_PATH.exists():
+        try:
+            with open(STATE_PATH) as f:
+                return json.load(f)
+        except Exception as e:
+            print(f'could not read state.json ({e}); starting fresh')
+    return {'bets_placed': 0, 'last_slate_date': None}
+
+
+def save_state(state):
+    with open(STATE_PATH, 'w') as f:
+        json.dump(state, f)
+
+
+def decide(game, record, state, config):
+    """Return 'home', 'away' or None for one not-yet-started `game`.
+
+    The default rule: start from DraftKings' own devigged probability for a side, add
+    this strategy's corrections (a global home/away tilt, an underdog tilt, and a
+    per-team bias), and bet the side whose corrected belief exceeds the book's price by at
+    least `edge_threshold`. With no corrections configured, nothing clears the threshold
+    and the strategy passes on the whole board -- see the module docstring for why that is
+    the honest starting point rather than a bug.
+    """
+    try:
+        threshold = float(config.get('edge_threshold', 0.03))
+        home_bias = float(config.get('home_bias', 0.0))
+        dog_bias = float(config.get('underdog_bias', 0.0))
+    except (TypeError, ValueError):
+        return None
+    team_bias = config.get('team_bias') or {}
+
+    best_side, best_edge = None, threshold
+    for side in ('home', 'away'):
+        fair = game.get(f'{side}_prob')
+        if fair is None:
+            continue
+        belief = fair
+        belief += home_bias if side == 'home' else -home_bias
+        if fair < 0.5:
+            belief += dog_bias
+        key = f"{game.get('league')}:{game.get(side)}"
+        try:
+            belief += float(team_bias.get(key, 0.0))
+        except (TypeError, ValueError):
+            pass
+        edge = belief - fair
+        if edge >= best_edge:
+            best_side, best_edge = side, edge
+    return best_side
+
+
+def place_slate(name, config, state):
+    """Strike today's board. Returns how many bets were placed."""
+    leagues = [lg for lg in (config.get('leagues') or []) if lg in dk_book.dk_odds.LEAGUES]
+    if not leagues:
+        leagues = list(dk_book.DEFAULT_LEAGUES)
+    try:
+        cap = int(config.get('max_bets_per_day', 5))
+    except (TypeError, ValueError):
+        cap = 5
+    games = dk_book.current_slate(leagues)
+    record = dk_book.team_record(name)
+    placed = 0
+    for game in games:
+        if dk_book.bets_today(name) >= cap:
+            break
+        try:
+            side = decide(game, record, state, config)
+        except Exception as e:
+            print(f"decide() raised {type(e).__name__}: {e}; skipping {game.get('event_id')}")
+            continue
+        if side not in ('home', 'away'):
+            continue
+        bet = dk_book.place_bet(name, game, side)
+        if bet is None:
+            continue
+        placed += 1
+        print(f"bet ${bet['stake']:.2f} on {bet['team']} ({bet['american']:+d}) "
+              f"vs {bet['opponent']} -- book's fair price {bet['fair_prob']:.3f}")
+    print(f'{len(games)} game(s) on the board, {placed} bet(s) struck')
+    return placed
+
+
+def book(name, state):
+    """Read the settled ledger back into state.json. Writes no settlements -- see the
+    module docstring."""
+    count, pnl, staked, expected, mean_edge = dk_book.cumulative_pnl(name)
+    state.update({'settled': count, 'pnl': round(pnl, 4), 'staked': round(staked, 2),
+                  'expected': round(expected, 4),
+                  'mean_edge': None if mean_edge is None else round(mean_edge, 6),
+                  'open_bets': len(dk_book.pending_events(name)),
+                  'last_tick': time.time()})
+
+
+def main():
+    config = load_config()
+    agent_name = config.get('name', 'unnamed')
+    state = load_state()
+    print(f"Agent {agent_name} starting, {state.get('bets_placed', 0)} bet(s) so far")
+
+    # Persist once before the first tick. monitor.py's smoke test reverts any revision
+    # that has not written a readable state.json within SMOKE_TEST_SECONDS, and a first
+    # tick can outlast that on a slow interpreter start.
+    book(agent_name, state)
+    save_state(state)
+
+    while True:
+        # `force_slate` is set by DOMAIN.prepare_smoke_config for a 120-second smoke run,
+        # which will almost never happen to land in the 4am window. It is not a knob a
+        # revision should set: outside a smoke test it just makes the strategy re-strike
+        # a board it has already bet, and place_bet() refuses those anyway.
+        should_place, today = dk_book.in_bet_window(state.get('last_slate_date'))
+        if should_place or config.get('force_slate'):
+            placed = place_slate(agent_name, config, state)
+            state['bets_placed'] = state.get('bets_placed', 0) + placed
+            state['last_slate_date'] = today
+        book(agent_name, state)
+        save_state(state)
+        time.sleep(TICK_SECONDS)
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,700 @@
+#!/usr/bin/env python3
+"""The paper book for domain_draftkings: one shared slate cache, one bet ledger per strategy.
+
+This module plays kalshi_recorder.py's dual role, for the same two reasons that one does.
+
+  1. ONE WRITER, MANY READERS for the day's board. dk_odds.py's reads are individually
+     cheap but a population of strategies each polling ESPN on its own 5-minute tick
+     would multiply one slate request by the size of the population. The daemon below is
+     the single writer of HISTORY_PATH; every strategy reads current_slate() out of it.
+  2. THE LEDGER. place_bet() freezes DraftKings' price at the moment a bet is struck and
+     appends it to the strategy's own /opt/trades/<name>.log. dk_settle.py later appends
+     a matching 'settlement' row once the game is final, and cumulative_pnl() joins the
+     two at read time.
+
+NO MONEY IS AT RISK ANYWHERE IN THIS FILE. Every bet is paper. There is no order path,
+no account and no credentials -- domain_draftkings.can_execute_live() is a constant
+False. This is a ledger of what a strategy WOULD have staked.
+
+THE STAKE IS FIXED HERE AND IS NOT A CONFIG KNOB
+================================================
+STAKE is $10, owned by this module, deliberately unreachable from config.json. Score in
+this domain is denominated in dollars won against what the book's own price said those
+bets were worth; if bet size were part of the genome, evolution's cheapest available
+improvement would be to bet more, and rank would sort the population by appetite rather
+than by skill. Fixing the stake makes the comparison between two strategies a comparison
+of their picks. (cumulative_pnl() additionally reports a stake-normalized edge, so even a
+future variable stake could not silently buy score -- but the knob does not exist.)
+
+ONE BET PER GAME PER STRATEGY, ENFORCED AT WRITE TIME
+=====================================================
+place_bet() refuses a second bet on an event_id this strategy has already bet. This is
+the same failure kalshi_recorder.cumulative_brier had to fix after the fact with hourly
+bucketing: a strategy on a 5-minute tick loop that re-bets an open game accumulates
+hundreds of rows that all resolve against ONE outcome, and anything that counts rows then
+reads a single lucky game as hundreds of independent wins. Kalshi could only collapse
+them at read time because a forecast is free to make; a bet is a discrete act, so the
+duplicate is refused where it happens and `count` means what it says.
+
+APPEND, NEVER MUTATE
+====================
+A bet row is never rewritten once written -- this codebase's convention for daemon-written
+JSONL (see market_recorder.py), and dk_settle.py is a separate process appending to the
+same file while the strategy itself may be appending too. The settlement is a new row, and
+the P&L of a bet is computed at read time from the frozen price plus the outcome, never
+stored.
+
+LOG FORMAT
+==========
+HISTORY_PATH (shared slate history), one JSON line per (game, poll): ts plus dk_odds.py's
+normalized game shape.
+
+/opt/trades/<name>.log (per-strategy ledger), two row types:
+  {'type': 'bet', 'timestamp', 'league', 'event_id', 'side': 'home'|'away', 'team',
+   'opponent', 'stake', 'american', 'fair_prob', 'start_ts', 'slate_date'}
+  {'type': 'settlement', 'timestamp', 'event_id', 'winner': 'home'|'away'|'push',
+   'home_score', 'away_score'}
+"""
+import datetime
+import json
+import os
+import sys
+import time
+from collections import Counter
+from pathlib import Path
+
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+import dk_odds
+
+STATE_FILE = Path('/opt/strategy_state.json')
+HISTORY_PATH = Path('/opt/trades/.dk_slate_history.jsonl')
+BET_LOG_DIR = Path('/opt/trades')
+
+RECORD_INTERVAL = 300      # 5 min, matching the strategy tick the domain is built around
+
+# See the module docstring. Not a config key, not an argument with a default a caller can
+# override -- one number, one place.
+STAKE = 10.0
+
+DEFAULT_LEAGUES = ('MLB', 'NFL', 'NBA')
+
+# A slate poll writes one row per game per league; three leagues in full season is well
+# under 100 rows per poll, so this caps the file at roughly a month of history regardless
+# of the population's league mix. Mirrors kalshi_recorder's guard.
+MAX_ROWS = 200000
+_ROW_BYTES = 400
+
+
+def _log_path(name):
+    return BET_LOG_DIR / f'{name}.log'
+
+
+# --------------------------------------------------------------------------------------
+# The schedule. Owned here rather than in the template so the revision LLM cannot rewrite
+# the clock: "place bets at 4am Eastern" is the domain's rule, not a strategy's opinion,
+# and a revision that quietly moved its own window to just before first pitch would be
+# betting a board several hours more informed than the one every other strategy in the
+# population saw. Rank would then be measuring lateness.
+# --------------------------------------------------------------------------------------
+
+BET_HOUR_ET = 4         # 4am Eastern: the whole day's board is up and nothing has started
+
+
+def _eastern_offset(now_utc):
+    """Hours to subtract from UTC for US Eastern at `now_utc`. -4 during EDT, -5 during
+    EST.
+
+    Computed rather than looked up because a container without tzdata makes
+    zoneinfo.ZoneInfo('America/New_York') raise, and a placement pass that fails on a
+    missing timezone database would look exactly like a strategy that decided not to bet.
+    zoneinfo is still tried first -- it is right about every historical rule change; this
+    is the fallback, implementing the post-2007 US rule (EDT from the second Sunday in
+    March to the first Sunday in November).
+    """
+    try:
+        from zoneinfo import ZoneInfo
+        offset = now_utc.replace(tzinfo=datetime.timezone.utc).astimezone(
+            ZoneInfo('America/New_York')).utcoffset()
+        if offset is not None:
+            return offset.total_seconds() / 3600.0
+    except Exception:
+        pass
+    year = now_utc.year
+    march = datetime.datetime(year, 3, 8)
+    dst_start = march + datetime.timedelta(days=(6 - march.weekday()) % 7, hours=7)
+    november = datetime.datetime(year, 11, 1)
+    dst_end = november + datetime.timedelta(days=(6 - november.weekday()) % 7, hours=6)
+    return -4.0 if dst_start <= now_utc.replace(tzinfo=None) < dst_end else -5.0
+
+
+def eastern_now(now=None):
+    """`now` (a UTC datetime, default: this moment) as naive US Eastern wall-clock."""
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    now = now.replace(tzinfo=None) if now.tzinfo is None else now.astimezone(
+        datetime.timezone.utc).replace(tzinfo=None)
+    return now + datetime.timedelta(hours=_eastern_offset(now))
+
+
+def slate_date(now=None):
+    """The 'YYYYMMDD' board key for `now` -- the Eastern calendar date, which is the day
+    a US sports slate belongs to."""
+    return eastern_now(now).strftime('%Y%m%d')
+
+
+def in_bet_window(last_slate_date, now=None):
+    """(should_place, slate_date): is it time to strike today's board?
+
+    True once the Eastern clock has passed BET_HOUR_ET on a date this strategy has not
+    already placed. Deliberately "past 4am" rather than "at 4am": a monitor cycle, a
+    container restart or a smoke test can leave a strategy's first tick of the day at
+    4:07, and a rule that fired only inside one tick's width would skip the whole slate
+    for the day. The last_slate_date check is what keeps it to once per day.
+    """
+    today = slate_date(now)
+    if last_slate_date == today:
+        return False, today
+    return eastern_now(now).hour >= BET_HOUR_ET, today
+
+
+def discover_target_leagues():
+    """The leagues the live population actually bets, most-popular-first.
+
+    Reads /opt/strategy_state.json and each registered strategy's config.json, the same
+    way kalshi_recorder.discover_target_categories does -- polling a league nobody bets
+    is a request per five minutes bought for nothing, and in this domain that matters
+    more than it does there because two of the three leagues are out of season for large
+    parts of the year. Falls back to all three when the population is cold or unreadable.
+    """
+    try:
+        state = json.loads(STATE_FILE.read_text())
+    except Exception:
+        state = {}
+    counts = Counter()
+    for entry in (state or {}).values():
+        path = entry.get('path') if isinstance(entry, dict) else None
+        if not path:
+            continue
+        try:
+            cfg = json.loads((Path(path) / 'config.json').read_text())
+        except Exception:
+            continue
+        for league in cfg.get('leagues') or []:
+            if league in dk_odds.LEAGUES:
+                counts[league] += 1
+    if not counts:
+        return list(DEFAULT_LEAGUES)
+    return [league for league, _ in counts.most_common()]
+
+
+def snapshot(leagues=None):
+    """[{ts, ...game}, ...] across `leagues` (default: the population's). No disk I/O."""
+    ts = time.time()
+    rows = []
+    for league in (leagues or discover_target_leagues()):
+        for game in dk_odds.slate(league):
+            row = dict(game)
+            row['ts'] = ts
+            rows.append(row)
+    return rows
+
+
+def record_snapshot(leagues=None):
+    """Append this poll's rows. Returns the rows written (possibly [])."""
+    rows = snapshot(leagues)
+    if not rows:
+        return rows
+    try:
+        HISTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with HISTORY_PATH.open('a') as f:
+            for row in rows:
+                f.write(json.dumps(row) + '\n')
+        _trim()
+    except Exception:
+        return []
+    return rows
+
+
+def _trim():
+    """Keep the file under MAX_ROWS -- temp-file-then-replace so a reader mid-trim never
+    sees a truncated file."""
+    try:
+        if not HISTORY_PATH.exists():
+            return
+        if os.path.getsize(HISTORY_PATH) < MAX_ROWS * _ROW_BYTES:
+            return
+        lines = HISTORY_PATH.read_text().splitlines()
+        if len(lines) <= MAX_ROWS:
+            return
+        tmp = HISTORY_PATH.with_suffix('.tmp')
+        tmp.write_text('\n'.join(lines[-MAX_ROWS:]) + '\n')
+        tmp.replace(HISTORY_PATH)
+    except Exception:
+        pass
+
+
+def tail(n=1, max_bytes=1048576):
+    """The last `n` rows of the shared slate history, oldest first. Seeks from EOF rather
+    than reading the whole file -- see market_recorder.tail for why."""
+    try:
+        if not HISTORY_PATH.exists():
+            return []
+        size = os.path.getsize(HISTORY_PATH)
+        want = max(8192, min(int(max_bytes), max(1, int(n)) * _ROW_BYTES * 4))
+        start = max(0, size - want)
+        with HISTORY_PATH.open('rb') as f:
+            f.seek(start)
+            chunk = f.read()
+        lines = chunk.decode('utf-8', 'replace').splitlines()
+        if start > 0 and lines:
+            lines = lines[1:]      # partial first line from an arbitrary seek offset
+        out = []
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                out.append(json.loads(line))
+            except Exception:
+                continue
+        return out[-max(1, int(n)):]
+    except Exception:
+        return []
+
+
+def current_slate(leagues=None, lookback_rows=4000):
+    """The freshest reading of every game that is still bettable, across `leagues`.
+
+    "Bettable" is dk_odds.open_slate's definition -- not started, and priced by
+    DraftKings. Falls back to a direct (rate-limited, cached) dk_odds read when the shared
+    log has nothing for a league yet, for exactly kalshi_recorder.current_markets's
+    reason: a freshly seeded strategy, and above all a smoke-test scratch directory that
+    never appears in /opt/strategy_state.json at all, would otherwise starve for a full
+    RECORD_INTERVAL and fail its smoke test for a reason that has nothing to do with its
+    code.
+    """
+    wanted = list(leagues or discover_target_leagues())
+    latest = {}
+    for row in tail(lookback_rows):
+        if row.get('league') not in wanted:
+            continue
+        if row.get('state') != 'pre':
+            continue
+        if row.get('home_ml') is None or row.get('away_ml') is None:
+            continue
+        latest[row.get('event_id')] = row       # tail() is oldest-first; later wins
+    seen_leagues = {row.get('league') for row in latest.values()}
+    for league in wanted:
+        if league in seen_leagues:
+            continue
+        ts = time.time()
+        for game in dk_odds.open_slate(league):
+            latest[game['event_id']] = dict(game, ts=ts)
+    return sorted(latest.values(), key=lambda g: g.get('start_ts') or 0)
+
+
+# --------------------------------------------------------------------------------------
+# The ledger.
+# --------------------------------------------------------------------------------------
+
+def _read_rows(name):
+    """Every parseable row of `name`'s ledger, in order. [] if there is no log yet."""
+    log_path = _log_path(name)
+    if not log_path.exists():
+        return []
+    out = []
+    try:
+        with log_path.open() as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                try:
+                    out.append(json.loads(line))
+                except Exception:
+                    continue
+    except Exception:
+        return out
+    return out
+
+
+def bet_events(name):
+    """The set of event_ids `name` has already bet -- what place_bet() checks against."""
+    return {row['event_id'] for row in _read_rows(name)
+            if row.get('type') == 'bet' and row.get('event_id')}
+
+
+def settled_events(name):
+    """The set of event_ids `name` has a settlement row for."""
+    return {row['event_id'] for row in _read_rows(name)
+            if row.get('type') == 'settlement' and row.get('event_id')}
+
+
+def pending_events(name):
+    """{event_id: {'league', 'slate_date'}} for bets with no settlement row yet --
+    dk_settle.py's work queue.
+
+    `slate_date` is carried alongside the league because ESPN indexes a scoreboard by the
+    game's own start date, and by the time a game settles the daemon may be running on a
+    later UTC day; without it the lookup would have to guess which board the game was on.
+    """
+    out = {}
+    settled = settled_events(name)
+    for row in _read_rows(name):
+        if row.get('type') != 'bet':
+            continue
+        event_id = row.get('event_id')
+        if event_id and event_id not in settled:
+            out[event_id] = {'league': row.get('league'),
+                             'slate_date': row.get('slate_date')}
+    return out
+
+
+def open_bets(name):
+    """The full bet rows `name` is still waiting on, soonest game first.
+
+    pending_events() answers the same question for dk_settle.py's work queue, but returns
+    only what that daemon needs (an id, a league and a board date). This returns the whole
+    row -- team, price, stake, the book's frozen fair probability, start time -- because
+    the question a person asks of a running strategy is "what is it holding right now",
+    and that is not answerable from an id.
+
+    No network: every field was frozen into the row when the bet was struck, so this reads
+    one local file and is safe to call on a tight loop or from a shell.
+    """
+    settled = settled_events(name)
+    out = [row for row in _read_rows(name)
+           if row.get('type') == 'bet' and row.get('event_id') not in settled]
+    return sorted(out, key=lambda row: row.get('start_ts') or 0)
+
+
+def format_open_bets(name, now=None):
+    """`open_bets(name)` as printable lines, one per bet plus a header. [] if none.
+
+    Deliberately prints the book's fair price next to the odds: "is this bet good" is not
+    answerable from the price alone, and the whole domain is built around the difference
+    between the two.
+    """
+    rows = open_bets(name)
+    if not rows:
+        return []
+    now = now or time.time()
+    lines = [f'{name}: {len(rows)} open bet(s)']
+    for row in rows:
+        start = row.get('start_ts')
+        if not start:
+            when = 'start time unknown'
+        elif start > now:
+            when = f'starts in {int((start - now) // 60)}m'
+        else:
+            when = f'started {int((now - start) // 60)}m ago, awaiting final'
+        american = row.get('american')
+        fair = row.get('fair_prob')
+        lines.append(
+            f"  {row.get('league')} {row.get('team')} vs {row.get('opponent')} "
+            f"({row.get('side')}) {american:+d} "
+            f"${float(row.get('stake') or STAKE):.2f} to win "
+            f"${dk_odds.profit_on_win(american, row.get('stake') or STAKE):.2f} "
+            f"| book's fair price {fair:.3f} | {when}")
+    return lines
+
+
+def bets_made(name):
+    """Total bets struck, settled or not -- the volume/proof-of-life count; not a score."""
+    return sum(1 for row in _read_rows(name) if row.get('type') == 'bet')
+
+
+def bets_today(name, date=None):
+    """How many bets `name` has struck on `date` (default: today's Eastern board), for
+    the per-day cap.
+
+    Eastern, not UTC, and the same key place_bet() stamps: a west-coast night game struck
+    at 9pm ET is 01:00 the next day in UTC, so a UTC key would split one board across two
+    days and let a strategy bet its cap twice.
+    """
+    date = date or slate_date()
+    return sum(1 for row in _read_rows(name)
+               if row.get('type') == 'bet' and row.get('slate_date') == date)
+
+
+def place_bet(name, game, side, stake=None):
+    """Strike a paper bet for `name` on `side` ('home'/'away') of `game`.
+
+    Returns the logged row, or None if the bet is refused -- a malformed side, a game
+    DraftKings has not priced, or (see the module docstring) an event this strategy has
+    already bet. Never raises: a strategy's tick loop must not die over one bad game.
+
+    `stake` exists as an argument only so a caller can price a hypothetical; it defaults
+    to STAKE and the live path never passes it.
+    """
+    if side not in ('home', 'away'):
+        return None
+    event_id = str(game.get('event_id') or '')
+    if not event_id:
+        return None
+    american = game.get(f'{side}_ml')
+    fair_prob = game.get(f'{side}_prob')
+    if american is None or fair_prob is None:
+        # Recompute rather than trust a row that predates devig(), then give up.
+        home_prob, away_prob = dk_odds.devig(game.get('home_ml'), game.get('away_ml'))
+        fair_prob = home_prob if side == 'home' else away_prob
+        if american is None or fair_prob is None:
+            return None
+    if event_id in bet_events(name):
+        return None
+    team = game.get('home') if side == 'home' else game.get('away')
+    opponent = game.get('away') if side == 'home' else game.get('home')
+    row = {
+        'type': 'bet',
+        'timestamp': time.time(),
+        'league': game.get('league'),
+        'event_id': event_id,
+        'side': side,
+        'team': team,
+        'opponent': opponent,
+        'stake': float(stake if stake is not None else STAKE),
+        'american': int(american),
+        'fair_prob': float(fair_prob),
+        'start_ts': game.get('start_ts'),
+        'slate_date': slate_date(),
+    }
+    try:
+        BET_LOG_DIR.mkdir(parents=True, exist_ok=True)
+        with _log_path(name).open('a') as f:
+            f.write(json.dumps(row) + '\n')
+    except Exception:
+        return None
+    return row
+
+
+def record_settlement(name, event_id, winner, home_score=None, away_score=None):
+    """Append a settlement row. dk_settle.py's only writer entry point; returns True if
+    written. Refuses a duplicate so a restarted daemon cannot double-settle."""
+    event_id = str(event_id)
+    if winner not in ('home', 'away', 'push'):
+        return False
+    if event_id in settled_events(name):
+        return False
+    row = {'type': 'settlement', 'timestamp': time.time(), 'event_id': event_id,
+           'winner': winner, 'home_score': home_score, 'away_score': away_score}
+    try:
+        with _log_path(name).open('a') as f:
+            f.write(json.dumps(row) + '\n')
+    except Exception:
+        return False
+    return True
+
+
+def bet_pnl(bet, winner):
+    """(pnl, expected_pnl) in dollars for one settled `bet`, or (None, None) for a push.
+
+    `pnl` is what the paper stake actually returned. `expected_pnl` is what that SAME bet
+    was worth at DraftKings' own devigged price, frozen when the bet was struck:
+
+        expected = p_fair * profit_on_win - (1 - p_fair) * stake
+
+    That number is NEGATIVE for essentially every real bet, and it should be -- it is the
+    vig. It is the null this domain scores against (domain.py criterion 3): a strategy
+    with no opinion whatsoever, betting games at random, earns exactly this in
+    expectation, so beating it means having found games the book priced wrong rather than
+    merely having backed a lot of favorites.
+
+    A push returns (None, None) rather than (0.0, something). A tie is a real moneyline
+    outcome (NFL) but the two-outcome devigged model has no probability for it, so there
+    is no honest expected value to compare 0.0 against; the bet is excluded from scoring
+    on both sides rather than counted as a costless win.
+    """
+    if winner == 'push':
+        return None, None
+    stake = float(bet.get('stake') or STAKE)
+    profit = dk_odds.profit_on_win(bet.get('american'), stake)
+    fair_prob = bet.get('fair_prob')
+    if profit is None or fair_prob is None:
+        return None, None
+    pnl = profit if winner == bet.get('side') else -stake
+    expected = fair_prob * profit - (1.0 - fair_prob) * stake
+    return pnl, expected
+
+
+def cumulative_pnl(name):
+    """(count, pnl, staked, expected, mean_edge) over `name`'s SETTLED bets.
+
+    (0, 0.0, 0.0, 0.0, None) when nothing has settled -- bets struck but not yet played
+    are no evidence, not zero evidence, the same distinction
+    kalshi_recorder.cumulative_brier draws.
+
+      count      settled, non-push bets -- one per real game, by construction (see the
+                 module docstring): this is a count of independent outcomes, which is
+                 what makes it safe for domain_draftkings._shrunk_edge to weight.
+      pnl        dollars actually won or lost.
+      staked     dollars put at risk across those bets.
+      expected   what those same bets were worth at the book's own devigged price.
+      mean_edge  mean per-bet (pnl - expected) / stake. Stake-normalized so it is a rate,
+                 not a total: the score scales it by count separately, and multiplying by
+                 count twice would rank a long record above a good one.
+    """
+    rows = _read_rows(name)
+    outcomes = {}
+    bets = []
+    for row in rows:
+        if row.get('type') == 'settlement' and row.get('event_id'):
+            outcomes[row['event_id']] = row.get('winner')
+        elif row.get('type') == 'bet':
+            bets.append(row)
+    count = 0
+    pnl_sum = staked_sum = expected_sum = edge_sum = 0.0
+    for bet in bets:
+        winner = outcomes.get(bet.get('event_id'))
+        if winner is None:
+            continue
+        pnl, expected = bet_pnl(bet, winner)
+        if pnl is None:
+            continue
+        stake = float(bet.get('stake') or STAKE)
+        if stake <= 0:
+            continue
+        count += 1
+        pnl_sum += pnl
+        staked_sum += stake
+        expected_sum += expected
+        edge_sum += (pnl - expected) / stake
+    if count == 0:
+        return 0, 0.0, 0.0, 0.0, None
+    return count, pnl_sum, staked_sum, expected_sum, edge_sum / count
+
+
+def team_record(name):
+    """{'MLB:ATL': {'bets', 'wins', 'pnl', 'edge'}, ...} over settled bets.
+
+    The instrument for this domain's actual search: "which teams does the book
+    consistently underprice" is a per-team question, and a strategy's score is a single
+    number that cannot show it. domain_draftkings.report_activity prints the top of this.
+    """
+    rows = _read_rows(name)
+    outcomes = {r['event_id']: r.get('winner') for r in rows
+                if r.get('type') == 'settlement' and r.get('event_id')}
+    out = {}
+    for bet in [r for r in rows if r.get('type') == 'bet']:
+        winner = outcomes.get(bet.get('event_id'))
+        if winner is None:
+            continue
+        pnl, expected = bet_pnl(bet, winner)
+        if pnl is None:
+            continue
+        key = f"{bet.get('league')}:{bet.get('team')}"
+        acc = out.setdefault(key, {'bets': 0, 'wins': 0, 'pnl': 0.0, 'edge': 0.0})
+        acc['bets'] += 1
+        acc['wins'] += 1 if winner == bet.get('side') else 0
+        acc['pnl'] += pnl
+        acc['edge'] += (pnl - expected) / float(bet.get('stake') or STAKE)
+    return out
+
+
+def span():
+    """{'rows', 'first_ts', 'last_ts', 'hours'} over the shared slate history."""
+    out = {'rows': 0, 'first_ts': None, 'last_ts': None, 'hours': 0.0}
+    try:
+        if not HISTORY_PATH.exists():
+            return out
+        with HISTORY_PATH.open() as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    ts = json.loads(line).get('ts')
+                except Exception:
+                    continue
+                if not ts:
+                    continue
+                out['rows'] += 1
+                if out['first_ts'] is None:
+                    out['first_ts'] = ts
+                out['last_ts'] = ts
+    except Exception:
+        pass
+    if out['first_ts'] and out['last_ts']:
+        out['hours'] = round((out['last_ts'] - out['first_ts']) / 3600.0, 2)
+    return out
+
+
+def daemon(interval=RECORD_INTERVAL):
+    """Poll and append forever. The single writer of HISTORY_PATH. Every iteration
+    individually guarded -- this process outlives a monitor cycle, so one bad poll costs
+    one row, never the process."""
+    while True:
+        try:
+            rows = record_snapshot()
+            leagues = sorted({r.get('league') for r in rows}) if rows else []
+            print(f'{time.time()} wrote {len(rows)} row(s) across {leagues}', flush=True)
+        except Exception as e:
+            print(f'snapshot failed ({e})', flush=True)
+        try:
+            now = time.time()
+            time.sleep(max(1.0, interval - (now % interval)))
+        except Exception:
+            time.sleep(interval)
+
+
+def registered_names():
+    """Every strategy name in /opt/strategy_state.json, or [] -- so the CLI below can
+    cover the live population without being told who is in it."""
+    try:
+        state = json.loads(STATE_FILE.read_text())
+    except Exception:
+        return []
+    names = []
+    for entry in (state or {}).values():
+        path = entry.get('path') if isinstance(entry, dict) else None
+        if path:
+            names.append(Path(path).name)
+    return sorted(names)
+
+
+def _print_open(names):
+    printed = False
+    for name in names:
+        lines = format_open_bets(name)
+        if not lines:
+            continue
+        printed = True
+        for line in lines:
+            print(line)
+    if not printed:
+        print('no open bets' + (f' for {", ".join(names)}' if names else ''))
+
+
+if __name__ == '__main__':
+    if '--daemon' in sys.argv:
+        every = RECORD_INTERVAL
+        if '--interval' in sys.argv:
+            try:
+                every = int(sys.argv[sys.argv.index('--interval') + 1])
+            except Exception:
+                pass
+        print(f'recording {HISTORY_PATH} every {every}s', flush=True)
+        daemon(every)
+    elif '--record' in sys.argv:
+        print(f'wrote {len(record_snapshot())} row(s)')
+    elif '--open' in sys.argv:
+        # `--open [name ...]`: what is this strategy (or the whole population) holding
+        # right now. Reads local ledgers only -- safe to run against a live container.
+        wanted = [a for a in sys.argv[1:] if not a.startswith('-')]
+        _print_open(wanted or registered_names())
+    elif '--book' in sys.argv:
+        wanted = [a for a in sys.argv[1:] if not a.startswith('-')] or registered_names()
+        for name in wanted:
+            count, pnl, staked, expected, mean_edge = cumulative_pnl(name)
+            edge = 'n/a' if mean_edge is None else f'{mean_edge * 100:+.2f}%/bet'
+            print(f'{name}: {bets_made(name)} bet(s), {len(open_bets(name))} open, '
+                  f'{count} settled, ${pnl:+.2f} on ${staked:.0f} staked '
+                  f'(null ${expected:+.2f}, edge {edge})')
+    else:
+        print('usage: dk_book.py [--daemon [--interval N] | --record | '
+              '--open [name ...] | --book [name ...]]')
+        print()
+        print('target leagues:', discover_target_leagues())
+        games = current_slate()
+        print(f'{len(games)} bettable game(s) right now:')
+        for g in games[:12]:
+            print(f"  {g['league']} {g['away']}@{g['home']} "
+                  f"{g['away_ml']:+d}/{g['home_ml']:+d} "
+                  f"fair {g['away_prob']:.3f}/{g['home_prob']:.3f}")
