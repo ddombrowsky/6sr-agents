@@ -25,8 +25,9 @@ run minutes apart are comparable," not "the same set forever."
 THE AS-OF PRICE IS THE OPENING LINE, NOT THE CLOSE
 ==================================================
 Each example prices the game at DraftKings' OPEN, falling back to the close only where
-ESPN has no opening line. This is not a detail: the live domain bets a 4am board, which
-is far closer to the opening number than to the price the game closes at hours later
+ESPN has no opening line. This is not a detail: the live domain bets a MORNING board
+(dk_book.BET_HOUR_ET, 8:30 Eastern), which is far closer to the opening number than to
+the price the game closes at hours later
 after the market has absorbed lineups, weather and money. Replaying against the close
 would systematically flatter any strategy, because the closing line is the better
 forecast -- the replay would be scoring picks against a price no strategy in this domain
@@ -35,7 +36,7 @@ can ever get.
 CHRONOLOGICAL, AND THE RECORD LAGS BY A DAY
 ===========================================
 Examples are replayed oldest-first and decide() is handed the per-team record built from
-EARLIER days only. A real strategy strikes its whole slate at 4am, before any of that
+EARLIER days only. A real strategy strikes its whole slate in the morning, before any of that
 day's games have been played, so letting it see same-day outcomes would hand it
 information the live path cannot have -- and this domain's whole premise is a strategy
 learning which teams the book underprices, which is exactly the signal that leaks.

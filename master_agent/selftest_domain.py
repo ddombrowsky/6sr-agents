@@ -468,11 +468,11 @@ check('draftkings refuses live execution',
       and DRAFTKINGS.live_enabled()[0] is False)
 
 # prepare_smoke_config must set force_slate (a 120s smoke run will essentially never land
-# in the 4am window) and sanitize_config must take it back out of a live config. The two
+# in the 8:30 window) and sanitize_config must take it back out of a live config. The two
 # are a pair: if either half is dropped, either every candidate fails its smoke test for
 # the time of day, or a strategy keeps a permanent licence to ignore the shared schedule.
 # 2:30am and 4pm US Eastern, as UTC. Fixed instants rather than "now" so these checks
-# mean the same thing whichever side of 4am the test happens to run on.
+# mean the same thing whichever side of the placement time the test happens to run on.
 _DK_PRE_DAWN = datetime.datetime(2026, 8, 24, 6, 30, tzinfo=datetime.timezone.utc)
 _DK_AFTERNOON = datetime.datetime(2026, 8, 24, 20, 0, tzinfo=datetime.timezone.utc)
 
@@ -487,14 +487,14 @@ def strat_manager_birth_file():
 
 
 # The new-strategy grace (dk_book.NEW_STRATEGY_GRACE_S): for its first 24h a strategy
-# strikes whatever is open on every tick instead of waiting for the next 4am. Two
+# strikes whatever is open on every tick instead of waiting for the next 8:30. Two
 # properties are worth pinning, because getting either backwards is silent.
 #
 #   1. an UNKNOWN age must not read as young. The age comes from strat_manager's
 #      birth.json; if that cannot be read the honest answer is None, and None taking the
 #      permissive branch would hand every strategy with an unreadable marker -- including
 #      every strategy predating the marker -- a permanent licence to bet round the clock.
-#   2. the grace must EXPIRE. A grace that never ended would make the 4am schedule
+#   2. the grace must EXPIRE. A grace that never ended would make the shared schedule
 #      decorative and every strategy's record incomparable with every other's.
 #
 # Tools-dependent, so skipped outside the container -- which is where CLAUDE.md says to
@@ -509,9 +509,9 @@ if _dk_book is None:
 else:
     check('draftkings grace: an unknown age is NOT young',
           _dk_book.in_bet_window('20260824', now=_DK_PRE_DAWN, age_s=None)[0] is False)
-    check('draftkings grace: a newborn bets before 4am even having placed today',
+    check('draftkings grace: a newborn bets pre-dawn even having placed today',
           _dk_book.in_bet_window('20260824', now=_DK_PRE_DAWN, age_s=60.0)[0] is True)
-    check('draftkings grace expires, restoring the shared 4am schedule',
+    check('draftkings grace expires, restoring the shared morning schedule',
           _dk_book.in_bet_window(
               '20260824', now=_DK_PRE_DAWN,
               age_s=_dk_book.NEW_STRATEGY_GRACE_S + 1)[0] is False)

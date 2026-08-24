@@ -147,7 +147,7 @@ Everything that *is* about a specific way of making money sits behind one module
   `selftest_domain.py`'s differential tests pin `domain_null.py`'s exact behaviour as the
   minimal contract-conformance reference.
 - `master_agent/domain_draftkings.py` — sports moneylines. Selected with
-  `DOMAIN=draftkings`. $10 **paper** bets struck once a day on a 4am-Eastern board across
+  `DOMAIN=draftkings`. $10 **paper** bets struck once a day on an 8:30am-Eastern board across
   MLB/NFL/NBA (a strategy's first 24h are exempt and bet every tick) and settled every
   five minutes as games finish; scored against what the same
   bets were worth at DraftKings' own devigged price, which is a negative number (the vig).

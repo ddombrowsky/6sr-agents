@@ -31,7 +31,7 @@ competitor's. Two endpoints, for two different jobs:
 
   * site.api.espn.com .../scoreboard?dates=YYYYMMDD -- the day's slate: teams, start
     times, status, live scores, and (for games that have NOT started yet) the current DK
-    line. This is what the 4am placement pass and the settlement daemon read. `dates` is
+    line. This is what the morning placement pass and the settlement daemon read. `dates` is
     ALWAYS sent and is always an Eastern calendar date -- see _scoreboard() for what
     happens when you let ESPN pick the day instead.
   * sports.core.api.espn.com .../events/<id>/competitions/<id>/odds -- one game's DK
@@ -109,7 +109,7 @@ _last_request_ts = [0.0]
 # else -- not to UTC, and above all not to ESPN's own idea of what day it is.
 #
 # These live HERE, in the lowest layer, rather than beside the rest of the domain's clock
-# rules in dk_book (BET_HOUR_ET, in_bet_window): dk_book imports this module, so the
+# rules in dk_book (BET_HOUR_ET/BET_MINUTE_ET, in_bet_window): dk_book imports this
 # dependency can only run one way, and two copies of a DST rule is a thing that drifts.
 # dk_book re-exports eastern_now/slate_date, so its own callers are unchanged. What stayed
 # in dk_book is the part that is domain POLICY -- when to bet -- rather than calendar fact.
@@ -411,7 +411,9 @@ def _scoreboard(league, date=None):
     DraftKings-priced games that were genuinely on the board. The 4am placement pass had
     run against the empty answer a few hours earlier and the entire population struck
     nothing that day, which reads in the logs exactly like a population that chose not to
-    bet. Never restore the undated request as an optimization.
+    bet. Never restore the undated request as an optimization. (That same day is also
+    why the placement pass is no longer at 4am -- see dk_book.BET_HOUR_ET: fixing this
+    request exposed that DraftKings had not posted the day's lines at 4am either.)
 
     The cache key is the resolved date for the same reason: 'sb:MLB:today' names a
     different board depending on when it was written, so a row cached at 23:55 could be
@@ -550,7 +552,7 @@ def resolved_slate(league, date):
         game = dict(game)
         game['close_home_ml'] = odds.get('home_ml')
         game['close_away_ml'] = odds.get('away_ml')
-        # The open is what a 4am board most resembles; fall back to the close when ESPN
+        # The open is what a morning board most resembles; fall back to the close when ESPN
         # has no opening line for this game rather than dropping the game entirely.
         game['home_ml'] = odds.get('open_home_ml') or odds.get('home_ml')
         game['away_ml'] = odds.get('open_away_ml') or odds.get('away_ml')

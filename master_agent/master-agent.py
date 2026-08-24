@@ -1387,7 +1387,7 @@ def _build_draftkings_revision_system_prompt():
     'being decided, because a board is struck before any of it has been played. '
     f'Leagues currently on the board: {leagues}.\n\n'
     f'THE SCHEDULE IS NOT YOURS. The whole day\'s board is struck once, on the first '
-    f'tick at or after {_FACTS["bet_hour_eastern"]}am Eastern, at '
+    f'tick at or after {_FACTS["bet_time_eastern"]}am Eastern, at '
     f'${_FACTS["stake"]:.0f} a bet (a strategy\'s first 24 hours are exempt and it bets '
     f'every tick). That clock lives in dk_book.in_bet_window(), not in main.py: a '
     f'revision that moved its own window later would be betting a board hours more '

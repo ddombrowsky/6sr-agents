@@ -91,18 +91,41 @@ def _log_path(name):
 
 # --------------------------------------------------------------------------------------
 # The schedule. Owned here rather than in the template so the revision LLM cannot rewrite
-# the clock: "place bets at 4am Eastern" is the domain's rule, not a strategy's opinion,
-# and a revision that quietly moved its own window to just before first pitch would be
-# betting a board several hours more informed than the one every other strategy in the
-# population saw. Rank would then be measuring lateness.
+# the clock: "place bets at 8:30am Eastern" is the domain's rule, not a strategy's
+# opinion, and a revision that quietly moved its own window to just before first pitch
+# would be betting a board several hours more informed than the one every other strategy
+# in the population saw. Rank would then be measuring lateness.
+#
+# WHY 8:30 AND NOT 4am -- measured, not guessed. The original 4am rested on "the whole
+# day's board is up and nothing has started", and the first half of that is false:
+# DraftKings has not priced the day's games at 4am. Observed live 2026-08-24, from the
+# slate daemon's own recording -- at 04:00 and 04:05 Eastern the board carried 16 NFL and
+# 15 MLB games all in state 'post' with every moneyline dropped (the PREVIOUS day's
+# slate), and the first pre-game row for that day carrying a DraftKings line did not
+# appear until 08:08. Every strategy awake across that window ran its once-a-day
+# placement pass against an unpriced board, struck nothing, and -- because main() stamped
+# last_slate_date anyway (fixed alongside this) -- sat idle for the rest of the day. In
+# the logs that reads exactly like a population that chose not to bet.
+#
+# 8:30 is deliberately later than the 08:08 that was observed rather than equal to it:
+# one sighting is not a posting schedule, and the cost of being early is losing the whole
+# day while the cost of being late is a board a little further from the opening line.
+# tools/dk_backtest.py prices its replay set at DraftKings' OPEN, so this hour must stay
+# in the morning for the offline gate to keep modelling what the live path actually gets.
+#
+# This does NOT make a partial board impossible -- if the day's lines post in waves, a
+# strategy at 8:30 spends its max_bets_per_day on whichever games posted first, which is
+# arrival order rather than skill. Whether that happens is a measurement nobody has yet
+# made; see /opt/emperor_logs/board_fill-*.jsonl if a fill-curve probe is running.
 # --------------------------------------------------------------------------------------
 
-BET_HOUR_ET = 4         # 4am Eastern: the whole day's board is up and nothing has started
+BET_HOUR_ET = 8         # 8:30am Eastern, the hour and the minute together -- see above
+BET_MINUTE_ET = 30
 
 # How long a newly provisioned strategy strikes whatever is open on EVERY tick, instead of
 # once a day at BET_HOUR_ET.
 #
-# Without this a strategy spawned at 5am waits 23 hours before it does anything at all, and
+# Without this a strategy spawned at 9am waits 23 hours before it does anything at all, and
 # one spawned in the evening -- when most of the board has already started -- burns its
 # once-a-day placement on a thin slate or an empty one and then sits idle until the next
 # morning. Either way its first real evidence is two days out, which is most of
@@ -110,9 +133,9 @@ BET_HOUR_ET = 4         # 4am Eastern: the whole day's board is up and nothing h
 #
 # The daily cap still binds (place_slate checks bets_today against max_bets_per_day), so
 # this buys a newcomer TIMING, not volume: it can fill its five bets across the day as
-# games become available rather than in one 4am burst. That is also the cost, and it is
+# games become available rather than in one 8:30 burst. That is also the cost, and it is
 # worth stating plainly -- bets struck at 7pm are priced on a board that has moved closer
-# to first pitch than the 4am board every mature strategy sees, so a newcomer's first day
+# to first pitch than the 8:30 board every mature strategy sees, so a newcomer's first day
 # is not strictly like-for-like with its own later days. It is bounded at 24h for exactly
 # that reason.
 NEW_STRATEGY_GRACE_S = 24 * 3600
@@ -164,7 +187,8 @@ def strategy_age_s(name, now=None):
 # date its own scoreboard requests and cannot import this one without a cycle. Re-exported
 # here so `dk_book.slate_date()` keeps working for every caller that already uses it, and
 # so there is exactly one copy of the DST rule. What stays in this module is the POLICY --
-# BET_HOUR_ET and in_bet_window below -- rather than the calendar arithmetic.
+# BET_HOUR_ET/BET_MINUTE_ET and in_bet_window below -- rather than the calendar
+# arithmetic.
 eastern_now = dk_odds.eastern_now
 slate_date = dk_odds.slate_date
 
@@ -172,16 +196,16 @@ slate_date = dk_odds.slate_date
 def in_bet_window(last_slate_date, now=None, age_s=None):
     """(should_place, slate_date): is it time to strike today's board?
 
-    Normally True once the Eastern clock has passed BET_HOUR_ET on a date this strategy
-    has not already placed. Deliberately "past 4am" rather than "at 4am": a monitor cycle,
-    a container restart or a smoke test can leave a strategy's first tick of the day at
-    4:07, and a rule that fired only inside one tick's width would skip the whole slate for
-    the day. The last_slate_date check is what keeps it to once per day.
+    Normally True once the Eastern clock has passed BET_HOUR_ET:BET_MINUTE_ET on a date
+    this strategy has not already placed. Deliberately "past 8:30" rather than "at 8:30":
+    a monitor cycle, a container restart or a smoke test can leave a strategy's first tick
+    of the day at 8:37, and a rule that fired only inside one tick's width would skip the
+    whole slate for the day. The last_slate_date check is what keeps it to once per day.
 
     `age_s` (from strategy_age_s) opens the one exception: for its first
     NEW_STRATEGY_GRACE_S a strategy strikes whatever is open on every tick, so a newcomer
-    starts generating evidence within a tick instead of waiting for the next 4am. See that
-    constant for what it does and does not buy. An unknown age is NOT young -- the
+    starts generating evidence within a tick instead of waiting for the next 8:30. See
+    that constant for what it does and does not buy. An unknown age is NOT young -- the
     permissive branch requires positive proof that the strategy is new.
     """
     today = slate_date(now)
@@ -189,7 +213,10 @@ def in_bet_window(last_slate_date, now=None, age_s=None):
         return True, today
     if last_slate_date == today:
         return False, today
-    return eastern_now(now).hour >= BET_HOUR_ET, today
+    # Compared as (hour, minute) rather than an hour alone: the placement time carries a
+    # minute now, and `now_et.hour >= 8` would fire half an hour early every morning.
+    now_et = eastern_now(now)
+    return (now_et.hour, now_et.minute) >= (BET_HOUR_ET, BET_MINUTE_ET), today
 
 
 def discover_target_leagues():

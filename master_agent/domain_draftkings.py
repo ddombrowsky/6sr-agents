@@ -16,7 +16,7 @@ the moment a bet is struck. tools/dk_settle.py is a second supervised daemon tha
 bets whose game is final and appends the result. tools/dk_backtest.py is the offline
 replay over slates that have already been played.
 
-A strategy strikes its whole board once a day, on the first tick at or after 4am Eastern,
+A strategy strikes its whole board once a day, on the first tick at or after 8:30am Eastern,
 and then ticks every 5 minutes reading back whatever has settled. The clock lives in
 dk_book.in_bet_window(), not in the strategy -- see that function for why a revision must
 not own its own bet time.
@@ -97,7 +97,7 @@ TEMPLATE_REPO = os.environ.get('DK_TEMPLATE_REPO', 'file:///opt/template_repo_dr
 
 STARTING_SCORE = 1000.0
 
-# A strategy spawned at noon does not place a bet until 4am the next morning, and those
+# A strategy spawned at noon does not place a bet until 8:30 the next morning, and those
 # games are not final until that evening -- so roughly 36 hours pass before its score is
 # anything but bare STARTING_SCORE, and a couple of days more before it is a record rather
 # than one slate. domain_kalshi's comment describes the identical trap (an hourly
@@ -561,7 +561,7 @@ def sanitize_config(cfg_path, obs=None):
         never match a real game, so it is silent dead weight inside the
         MAX_TEAM_BIAS_ENTRIES budget that a real hypothesis could be using.
       * `force_slate`, which DOMAIN.prepare_smoke_config sets for a 120-second smoke run
-        so it does not have to wait for 4am. In a live config it means "ignore the
+        so it does not have to wait for 8:30. In a live config it means "ignore the
         schedule", and the schedule is the one thing every strategy in the population has
         to share for their records to be comparable. It is removed here rather than
         clamped because there is no correct live value for it.
@@ -577,7 +577,7 @@ def sanitize_config(cfg_path, obs=None):
     removed = []
     if 'force_slate' in cfg:
         cfg.pop('force_slate')
-        removed.append('force_slate (a smoke-test-only override; the 4am schedule is '
+        removed.append('force_slate (a smoke-test-only override; the 8:30 schedule is '
                        'shared by the whole population)')
     known = _known_teams()
     bias = cfg.get('team_bias')
@@ -888,7 +888,7 @@ def prepare_smoke_config(cfg, obs):
     """Make the config runnable inside a 120-second smoke test.
 
     A smoke run happens whenever monitor decides to test a candidate, which is essentially
-    never 4am Eastern -- so without this the strategy would tick, correctly decline to
+    never 8:30am Eastern -- so without this the strategy would tick, correctly decline to
     place anything, and prove only that its loop does not crash. `force_slate` makes it
     strike the board immediately. sanitize_config removes the key from any live config for
     the same reason it is set here: the schedule is shared by the whole population, and a
@@ -1157,7 +1157,8 @@ def prompt_facts():
         'confidence_prior_n': CONFIDENCE_PRIOR_N,
         'confidence_cap': CONFIDENCE_CAP,
         'stake': getattr(book, 'STAKE', 10.0),
-        'bet_hour_eastern': getattr(book, 'BET_HOUR_ET', 4),
+        'bet_time_eastern': '%d:%02d' % (getattr(book, 'BET_HOUR_ET', 8),
+                                          getattr(book, 'BET_MINUTE_ET', 30)),
         'leagues': _known_leagues() or list(DEFAULTS['leagues']),
         'max_bets_per_day': MAX_BETS_PER_DAY,
         'max_edge_threshold': MAX_EDGE_THRESHOLD,

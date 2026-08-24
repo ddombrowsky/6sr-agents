@@ -22,7 +22,7 @@ this module for a replay never starts it.
 
 `main()` wakes every TICK_SECONDS (5 minutes) and does two things:
 
-  * Once a day, on the first tick at or after 4am Eastern, it strikes the whole day's
+  * Once a day, on the first tick at or after 8:30am Eastern, it strikes the whole day's
     board: read every bettable game, ask decide() about each, and place up to
     `max_bets_per_day` paper bets of $10 each.
   * Every tick, it reads its own settled book out of the ledger and writes it to
@@ -56,7 +56,7 @@ not-yet-started game at a time and returns 'home', 'away' or None to pass.
           `spread`, `start_ts` and `league`.
   record  this strategy's own settled history, keyed 'LEAGUE:TEAM' ->
           {'bets', 'wins', 'pnl', 'edge'}. In the backtest it contains only games from
-          days strictly before this one, because a 4am board is struck before any of that
+          days strictly before this one, because the board is struck before any of that
           day's games have been played.
   state   a mutable dict that persists across ticks.
   config  config.json.
@@ -153,7 +153,20 @@ def decide(game, record, state, config):
 
 
 def place_slate(name, config, state, verbose=True):
-    """Strike today's board. Returns how many bets were placed.
+    """Strike today's board. Returns (bets placed, games that were on the board).
+
+    THE SECOND NUMBER IS NOT COSMETIC -- main() needs it to tell two situations apart
+    that a placement count alone collapses into "0":
+
+        * the board was there and this strategy passed on all of it. A real decision;
+          today is done.
+        * the board was EMPTY -- DraftKings had not posted the day's lines yet, or the
+          feed hiccuped. No decision was made at all, and today must stay open.
+
+    Stamping the day in the second case is what cost the population 2026-08-24: the 4am
+    pass ran before any line was posted, every strategy struck nothing, and each one
+    recorded the day as placed and then sat out the real board that appeared at 08:08.
+    See dk_book.BET_HOUR_ET for the measurement that moved the hour.
 
     `verbose` only controls the closing summary line. A strategy inside its first 24h
     runs this every tick (see main()), and an unconditional summary would put 288 lines a
@@ -188,7 +201,7 @@ def place_slate(name, config, state, verbose=True):
               f"vs {bet['opponent']} -- book's fair price {bet['fair_prob']:.3f}")
     if verbose or placed:
         print(f'{len(games)} game(s) on the board, {placed} bet(s) struck')
-    return placed
+    return placed, len(games)
 
 
 def book(name, state):
@@ -215,16 +228,16 @@ def main():
     save_state(state)
 
     while True:
-        # Two things widen the 4am rule, and neither is a knob this file should invent.
+        # Two things widen the 8:30 rule, and neither is a knob this file should invent.
         #
         # `age_s` lets a strategy in its first 24 hours strike whatever is open on every
-        # tick instead of waiting for the next 4am -- otherwise a newcomer spawned at 5am
+        # tick instead of waiting for the next 8:30 -- otherwise a newcomer spawned at 9am
         # does nothing for 23 hours. The age comes from dk_book, which reads it from the
         # git clone rather than from state.json, so this loop cannot claim to be younger
         # than it is.
         #
         # `force_slate` is set by DOMAIN.prepare_smoke_config for a 120-second smoke run,
-        # which will almost never happen to land in the 4am window. It is not a knob a
+        # which will almost never happen to land in the 8:30 window. It is not a knob a
         # revision should set: outside a smoke test it just makes the strategy re-strike a
         # board it has already bet, and place_bet() refuses those anyway.
         age_s = dk_book.strategy_age_s(agent_name)
@@ -232,9 +245,13 @@ def main():
         should_place, today = dk_book.in_bet_window(state.get('last_slate_date'),
                                                     age_s=age_s)
         if should_place or config.get('force_slate'):
-            placed = place_slate(agent_name, config, state, verbose=not young)
+            placed, seen = place_slate(agent_name, config, state, verbose=not young)
             state['bets_placed'] = state.get('bets_placed', 0) + placed
-            state['last_slate_date'] = today
+            # Only an EMPTY board leaves today open; passing on a real one is a decision
+            # and closes the day like any placement. See place_slate's docstring for the
+            # day this distinction cost the whole population.
+            if seen:
+                state['last_slate_date'] = today
         book(agent_name, state)
         save_state(state)
         time.sleep(TICK_SECONDS)

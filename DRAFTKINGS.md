@@ -1,7 +1,7 @@
 # DRAFTKINGS.md — sports moneylines as a domain
 
 **Written 2026-08-23.** The engineering record for `DOMAIN=draftkings`: $10 paper
-moneyline bets struck on a 4am Eastern board across MLB, NFL and NBA, settled every five
+moneyline bets struck on an 8:30am Eastern board across MLB, NFL and NBA, settled every five
 minutes as games finish, and scored against what the book's own price said those bets were
 worth. Grounded in the `master_agent/domain.py` contract and shaped after
 `domain_kalshi.py`, which is the closest existing domain and the one whose closing
@@ -72,7 +72,7 @@ and NBA 2026-01-15.
 | file | role | analogue |
 | --- | --- | --- |
 | `tools/dk_odds.py` | keyless read layer, odds arithmetic, devigging | `kalshi_api.py` |
-| `tools/dk_book.py` | single-writer slate daemon **and** the paper ledger; owns the stake and the 4am clock | `kalshi_recorder.py` |
+| `tools/dk_book.py` | single-writer slate daemon **and** the paper ledger; owns the stake and the 8:30am clock | `kalshi_recorder.py` |
 | `tools/dk_settle.py` | supervised daemon that finds finished games and appends results | `kalshi_reconcile.py` |
 | `tools/dk_backtest.py` | offline replay over already-played slates | `kalshi_backtest.py` |
 | `template_repo_draftkings/` | the seed genome: `decide()` plus a 5-minute tick loop | `template_repo_kalshi/` |
@@ -123,12 +123,12 @@ available improvement would be to bet more, and rank would sort the population b
 rather than by skill. `selftest_domain.py` pins that no stake key appears in the domain's
 config defaults.
 
-### The 4am clock lives in the tool, not in the strategy
+### The placement clock lives in the tool, not in the strategy
 
 `dk_book.in_bet_window()` decides when a board may be struck. A revision that moved its own
 window to just before first pitch would be betting a board hours more informed than the
 rest of the population saw, and rank would be measuring lateness. `prepare_smoke_config`
-sets `force_slate` so a 120-second smoke run does not have to wait until 4am, and
+sets `force_slate` so a 120-second smoke run does not have to wait until 8:30, and
 `sanitize_config` strips that key back out of any live config — the two halves are a pair,
 and `selftest_domain.py` checks both.
 
@@ -137,18 +137,50 @@ Eastern time is computed rather than looked up: a container without `tzdata` mak
 timezone database would look exactly like a strategy that chose not to bet. `zoneinfo` is
 tried first; the fallback implements the post-2007 US rule.
 
-### A strategy's first 24 hours are exempt from the 4am rule
+### Why the clock is 8:30 and not 4am — measured on 2026-08-24
+
+The original hour rested on "the whole day's board is up and nothing has started". The
+second half is true; the first half was not. DraftKings has not priced the day's games at
+4am, and the slate daemon's own recording shows it: at 04:00 and 04:05 Eastern on
+2026-08-24 the board carried 16 NFL and 15 MLB games all in state `post` with every
+moneyline dropped — the *previous* day's slate — and the first pre-game row carrying a
+DraftKings line did not appear until 08:08. Every strategy awake across that window ran
+its once-a-day placement pass against an unpriced board and struck nothing.
+
+Two separate faults produced that outcome and both are fixed:
+
+* `dk_odds._scoreboard` was asking ESPN for the undated scoreboard, which answered with
+  yesterday's board. Fixed at 08:06 that morning — `dates` is now always sent.
+* `main()` stamped `last_slate_date` after a pass that saw an **empty** board, so a
+  strategy that had merely failed to find a board recorded the day as placed and sat out
+  the real one when it appeared. `place_slate` now returns what it *saw* as well as what
+  it did, and only a non-empty board closes the day. Passing on a real board still closes
+  it — that is a decision, not a miss.
+
+8:30 is deliberately later than the observed 08:08 rather than equal to it: one sighting
+is not a posting schedule, and the costs are asymmetric — being early loses the entire
+day, being late costs a board slightly further from the opening line.
+
+**This does not make a partial board impossible.** If a day's lines post in waves, a
+strategy at 8:30 spends `max_bets_per_day` on whichever games posted first, which is
+arrival order rather than skill. Nobody has yet measured the fill curve. ESPN publishes
+the full game list for a date long before DraftKings prices any of it (15 games listed for
+2026-08-25 with zero moneylines at 13:51 the day before), so that denominator is available
+if the cap ever needs to unlock in proportion to how much of the board has actually
+posted.
+
+### A strategy's first 24 hours are exempt from the placement clock
 
 `dk_book.NEW_STRATEGY_GRACE_S` (24h): a newly cloned strategy strikes whatever is open on
-**every** tick rather than once a day. Without it, a strategy provisioned at 5am does
+**every** tick rather than once a day. Without it, a strategy provisioned at 9am does
 nothing for 23 hours, and one provisioned in the evening spends its single daily placement
 on a board that has mostly already started — either way its first real evidence is two days
 out, which is most of `RANK_GRACE_S` spent proving nothing.
 
 The daily cap still binds, so this buys a newcomer **timing, not volume**: it fills its five
-bets across the day as games become available instead of in one 4am burst. That is also the
+bets across the day as games become available instead of in one 8:30 burst. That is also the
 cost and it is worth stating plainly — bets struck at 7pm are priced on a board that has
-moved closer to first pitch than the 4am board every mature strategy sees, so a newcomer's
+moved closer to first pitch than the 8:30 board every mature strategy sees, so a newcomer's
 first day is not strictly like-for-like with its own later days. Bounded at 24h for exactly
 that reason.
 
@@ -184,7 +216,7 @@ falsifiable rather than permanently inert.
 
 ### `RANK_GRACE_S` is 72 hours
 
-A strategy spawned at noon does not bet until 4am, and those games are not final until that
+A strategy spawned at noon does not bet until 8:30 the next morning, and those games are not final until that
 evening: roughly 36 hours before its score is anything but `STARTING_SCORE`. Bets also
 arrive in one daily batch rather than continuously, so a 24-hour grace (kalshi's) can still
 expire on a strategy that has bet exactly once. 72 hours is three boards.
@@ -223,7 +255,7 @@ sorted on a 3h idle rule looks completely normal.
 
 ### The backtest prices at the OPEN, not the close
 
-The live domain bets a 4am board, which is far closer to the opening number than to the
+The live domain bets a morning board, which is far closer to the opening number than to the
 price a game closes at after the market has absorbed lineups, weather and money. Replaying
 against the close would flatter every strategy, because the closing line is the better
 forecast — the replay would be scoring picks against a price no strategy in this domain can
