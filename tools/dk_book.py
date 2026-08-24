@@ -432,6 +432,11 @@ def format_open_bets(name, now=None):
     Deliberately prints the book's fair price next to the odds: "is this bet good" is not
     answerable from the price alone, and the whole domain is built around the difference
     between the two.
+
+    The matchup is written in the usual `away @ home` order and the team wagered on is
+    named after "bet", because the row stores the pick (`team`) and the pick's home/away
+    role (`side`) rather than a matchup: printing "team vs opponent (side)" reads as if
+    `side` described the game, and leaves which of the two names is the wager ambiguous.
     """
     rows = open_bets(name)
     if not rows:
@@ -448,9 +453,10 @@ def format_open_bets(name, now=None):
             when = f'started {int((now - start) // 60)}m ago, awaiting final'
         american = row.get('american')
         fair = row.get('fair_prob')
+        team, opponent, side = row.get('team'), row.get('opponent'), row.get('side')
+        matchup = f'{team} @ {opponent}' if side == 'away' else f'{opponent} @ {team}'
         lines.append(
-            f"  {row.get('league')} {row.get('team')} vs {row.get('opponent')} "
-            f"({row.get('side')}) {american:+d} "
+            f"  {row.get('league')} {matchup} | bet {team} ({side}) {american:+d} "
             f"${float(row.get('stake') or STAKE):.2f} to win "
             f"${dk_odds.profit_on_win(american, row.get('stake') or STAKE):.2f} "
             f"| book's fair price {fair:.3f} | {when}")
