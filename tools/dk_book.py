@@ -193,7 +193,8 @@ eastern_now = dk_odds.eastern_now
 slate_date = dk_odds.slate_date
 
 
-def in_bet_window(last_slate_date, now=None, age_s=None):
+def in_bet_window(last_slate_date, now=None, age_s=None, leagues=None,
+                  board_open=None):
     """(should_place, slate_date): is it time to strike today's board?
 
     Normally True once the Eastern clock has passed BET_HOUR_ET:BET_MINUTE_ET on a date
@@ -207,6 +208,27 @@ def in_bet_window(last_slate_date, now=None, age_s=None):
     starts generating evidence within a tick instead of waiting for the next 8:30. See
     that constant for what it does and does not buy. An unknown age is NOT young -- the
     permissive branch requires positive proof that the strategy is new.
+
+    AN EMPTY BOARD IS NOT A PLACEMENT OPPORTUNITY, and that check lives here rather than
+    in the strategy. Every genome stamps `last_slate_date` inside `if should_place`, so a
+    True returned over an empty board is what burns a whole day: the strategy places
+    nothing, records the day as done, and sits out the real board when it appears (see
+    BET_HOUR_ET for the morning that cost). template_repo_draftkings/main.py also refuses
+    to stamp a board it never saw, but that fix only reaches genomes cloned from the
+    template -- a `clone_*` copies its PARENT's main.py, so on 2026-08-24 it had reached
+    exactly one of twenty-six live strategies. Answering it here reaches all of them at
+    once, and is where the rest of the schedule already lives precisely so a revision
+    cannot rewrite it.
+
+    Deliberately checked LAST, after the clock: the board read is the only part of this
+    function that touches the filesystem, and this ordering means it happens once a day
+    per strategy on a normal day -- and repeatedly only while the board is genuinely
+    missing, which is the case it exists to catch. The newcomer grace above is untouched
+    for the same reason: it returns before this point, so a newborn keeps striking every
+    tick and pays nothing for the check.
+
+    `board_open` overrides the lookup (True/False) and exists so a test can pin the
+    schedule without depending on whatever is on the real board at the moment it runs.
     """
     today = slate_date(now)
     if age_s is not None and age_s < NEW_STRATEGY_GRACE_S:
@@ -216,7 +238,32 @@ def in_bet_window(last_slate_date, now=None, age_s=None):
     # Compared as (hour, minute) rather than an hour alone: the placement time carries a
     # minute now, and `now_et.hour >= 8` would fire half an hour early every morning.
     now_et = eastern_now(now)
-    return (now_et.hour, now_et.minute) >= (BET_HOUR_ET, BET_MINUTE_ET), today
+    if (now_et.hour, now_et.minute) < (BET_HOUR_ET, BET_MINUTE_ET):
+        return False, today
+    if board_open is None:
+        board_open = board_is_open(leagues)
+    return bool(board_open), today
+
+
+def board_is_open(leagues=None):
+    """Is there at least one bettable game right now? The question in_bet_window asks
+    before letting a strategy spend its one placement of the day.
+
+    Never raises, and a failure reads as EMPTY rather than as open. "I could not read the
+    board" and "there is nothing on the board" are the same situation from the caller's
+    side -- neither is a decision, and both must leave the day open to be retried on the
+    next tick. Reading them as open is what stamps the day on no evidence.
+
+    `leagues` defaults to the population's own target leagues (current_slate's default),
+    not to one strategy's config: the question is "has the day's board appeared at all",
+    and a strategy whose own leagues are out of season would otherwise never stamp a day
+    and re-read the board on every tick forever.
+    """
+    try:
+        return bool(current_slate(leagues))
+    except Exception as e:
+        print(f'[dk_book] could not read the board ({e}); treating it as empty')
+        return False
 
 
 def discover_target_leagues():

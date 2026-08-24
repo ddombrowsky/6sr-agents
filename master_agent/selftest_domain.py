@@ -516,10 +516,34 @@ else:
               '20260824', now=_DK_PRE_DAWN,
               age_s=_dk_book.NEW_STRATEGY_GRACE_S + 1)[0] is False)
     check('draftkings grace does not break the mature once-a-day rule',
-          _dk_book.in_bet_window(None, now=_DK_AFTERNOON,
+          _dk_book.in_bet_window(None, now=_DK_AFTERNOON, board_open=True,
                                  age_s=_dk_book.NEW_STRATEGY_GRACE_S + 1)[0] is True
           and _dk_book.in_bet_window('20260824', now=_DK_AFTERNOON,
                                      age_s=_dk_book.NEW_STRATEGY_GRACE_S + 1)[0] is False)
+
+    # An EMPTY board must not consume the day's placement. Every genome stamps
+    # last_slate_date inside `if should_place`, so a True here is what burns a whole day:
+    # the strategy places nothing, records the day as done, and sits out the real board
+    # when it appears. That happened to the whole population on 2026-08-24 (see
+    # dk_book.BET_HOUR_ET). The check lives in dk_book rather than in main.py because a
+    # `clone_*` strategy copies its PARENT's main.py -- a template-only fix had reached
+    # one of twenty-six live strategies -- and `board_open` is passed explicitly so these
+    # stay deterministic instead of depending on whatever is on the real board right now.
+    _MATURE = _dk_book.NEW_STRATEGY_GRACE_S + 1
+    check('draftkings: an empty board does not consume the day, however late it is',
+          _dk_book.in_bet_window(None, now=_DK_AFTERNOON, age_s=_MATURE,
+                                 board_open=False)[0] is False)
+    check('draftkings: a board that IS there past the clock places',
+          _dk_book.in_bet_window(None, now=_DK_AFTERNOON, age_s=_MATURE,
+                                 board_open=True)[0] is True)
+    check('draftkings: the empty-board check never overrides the clock',
+          _dk_book.in_bet_window(None, now=_DK_PRE_DAWN, age_s=_MATURE,
+                                 board_open=True)[0] is False)
+    check('draftkings: a newborn still strikes every tick, board check or not',
+          _dk_book.in_bet_window('20260824', now=_DK_PRE_DAWN, age_s=60.0,
+                                 board_open=False)[0] is True)
+    check('draftkings: a board with nothing on it reads False and never raises',
+          _dk_book.board_is_open(leagues=['__no_such_league__']) is False)
     check('draftkings reads the birth marker strat_manager actually writes',
           _dk_book.BIRTH_FILE == strat_manager_birth_file(),
           f'{_dk_book.BIRTH_FILE} vs {strat_manager_birth_file()}')

@@ -125,7 +125,8 @@ config defaults.
 
 ### The placement clock lives in the tool, not in the strategy
 
-`dk_book.in_bet_window()` decides when a board may be struck. A revision that moved its own
+`dk_book.in_bet_window()` decides when a board may be struck — both *when* (the 8:30
+clock) and *whether* (there has to be a board; see below). A revision that moved its own
 window to just before first pitch would be betting a board hours more informed than the
 rest of the population saw, and rank would be measuring lateness. `prepare_smoke_config`
 sets `force_slate` so a 120-second smoke run does not have to wait until 8:30, and
@@ -156,6 +157,18 @@ Two separate faults produced that outcome and both are fixed:
   the real one when it appeared. `place_slate` now returns what it *saw* as well as what
   it did, and only a non-empty board closes the day. Passing on a real board still closes
   it — that is a decision, not a miss.
+
+The second fix is in the template, and **a template fix does not reach the population**:
+a `clone_*` strategy copies its *parent's* `main.py`, not the template, so only newly
+minted `seed_*` strategies pick it up. Measured the same afternoon, it had reached one of
+twenty-six live strategies. So the real guard is one layer down — `in_bet_window()`
+returns False when the clock has passed but the board is empty. Every genome stamps
+`last_slate_date` inside `if should_place`, so answering it there fixes all of them at
+once without touching a single strategy repo, and puts it where the rest of the schedule
+already lives so a revision cannot rewrite it. `board_is_open()` fails **closed**: an
+unreadable board and an empty one are the same situation from the caller's side, neither
+is a decision, and both leave the day open to be retried. The board read is deliberately
+the last check in the function, so on a normal day it happens once per strategy per day.
 
 8:30 is deliberately later than the observed 08:08 rather than equal to it: one sighting
 is not a posting schedule, and the costs are asymmetric — being early loses the entire
