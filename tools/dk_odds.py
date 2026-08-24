@@ -29,9 +29,11 @@ ESPN publishes DraftKings' line as a named odds provider (`provider.id == '100'`
 numbers are DraftKings' -- moneyline, run/point spread and total -- not a consensus or a
 competitor's. Two endpoints, for two different jobs:
 
-  * site.api.espn.com .../scoreboard[?dates=YYYYMMDD] -- the day's slate: teams, start
+  * site.api.espn.com .../scoreboard?dates=YYYYMMDD -- the day's slate: teams, start
     times, status, live scores, and (for games that have NOT started yet) the current DK
-    line. This is what the 4am placement pass and the settlement daemon read.
+    line. This is what the 4am placement pass and the settlement daemon read. `dates` is
+    ALWAYS sent and is always an Eastern calendar date -- see _scoreboard() for what
+    happens when you let ESPN pick the day instead.
   * sports.core.api.espn.com .../events/<id>/competitions/<id>/odds -- one game's DK
     line including `open` and `close`, AND IT SURVIVES THE GAME. The scoreboard drops the
     odds block the moment a game goes in-progress (verified: every 'post' game on
@@ -100,6 +102,75 @@ _TEAMS_TTL = 7 * 24 * 3600 # franchises move on the order of years
 _MIN_INTERVAL = 0.12
 _MAX_RETRIES = 3
 _last_request_ts = [0.0]
+
+
+# --------------------------------------------------------------------------------------
+# The Eastern clock. A US sports slate belongs to an Eastern calendar date and to nothing
+# else -- not to UTC, and above all not to ESPN's own idea of what day it is.
+#
+# These live HERE, in the lowest layer, rather than beside the rest of the domain's clock
+# rules in dk_book (BET_HOUR_ET, in_bet_window): dk_book imports this module, so the
+# dependency can only run one way, and two copies of a DST rule is a thing that drifts.
+# dk_book re-exports eastern_now/slate_date, so its own callers are unchanged. What stayed
+# in dk_book is the part that is domain POLICY -- when to bet -- rather than calendar fact.
+# --------------------------------------------------------------------------------------
+
+def _eastern_offset(now_utc):
+    """Hours to add to UTC for US Eastern at `now_utc`. -4 during EDT, -5 during EST.
+
+    Computed rather than looked up because a container without tzdata makes
+    zoneinfo.ZoneInfo('America/New_York') raise, and a slate read that failed on a missing
+    timezone database would look exactly like a day with no games on it. zoneinfo is still
+    tried first -- it is right about every historical rule change; this is the fallback,
+    implementing the post-2007 US rule (EDT from the second Sunday in March to the first
+    Sunday in November).
+    """
+    try:
+        from zoneinfo import ZoneInfo
+        offset = now_utc.replace(tzinfo=datetime.timezone.utc).astimezone(
+            ZoneInfo('America/New_York')).utcoffset()
+        if offset is not None:
+            return offset.total_seconds() / 3600.0
+    except Exception:
+        pass
+    year = now_utc.year
+    march = datetime.datetime(year, 3, 8)
+    dst_start = march + datetime.timedelta(days=(6 - march.weekday()) % 7, hours=7)
+    november = datetime.datetime(year, 11, 1)
+    dst_end = november + datetime.timedelta(days=(6 - november.weekday()) % 7, hours=6)
+    return -4.0 if dst_start <= now_utc.replace(tzinfo=None) < dst_end else -5.0
+
+
+def eastern_now(now=None):
+    """`now` (a UTC datetime, default: this moment) as naive US Eastern wall-clock."""
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    now = now.replace(tzinfo=None) if now.tzinfo is None else now.astimezone(
+        datetime.timezone.utc).replace(tzinfo=None)
+    return now + datetime.timedelta(hours=_eastern_offset(now))
+
+
+def slate_date(now=None):
+    """The 'YYYYMMDD' board key for `now` -- the Eastern calendar date, which is the day
+    a US sports slate belongs to."""
+    return eastern_now(now).strftime('%Y%m%d')
+
+
+def _immutable_before():
+    """The newest 'YYYYMMDD' board old enough that everything on it has certainly finished.
+
+    A slate may only be cached for _PAST_TTL once nothing on it can still change, and
+    "earlier than today" does NOT establish that. A west-coast night game struck on the
+    23rd is in the fourth inning at 00:30 Eastern on the 24th; freezing that board for a
+    week hands dk_settle.py a permanently non-final payload and the bet never settles.
+    (The pre-Eastern version of this check compared against a UTC date, which rolls at 8pm
+    Eastern and so froze boards while the evening's first pitches were still being thrown.)
+
+    One day of cushion covers it -- no game runs twenty-four hours -- and costs only that
+    yesterday's board is re-fetched on the 120s TTL for one extra day. dk_backtest.py, the
+    only caller that walks many past slates, is always further back than that and keeps
+    the cheap path.
+    """
+    return (eastern_now() - datetime.timedelta(days=1)).strftime('%Y%m%d')
 
 
 def _cache_read(key, ttl):
@@ -329,34 +400,46 @@ def _normalize_game(league, event, odds_entry):
 
 
 def _scoreboard(league, date=None):
-    """Raw scoreboard payload for `league` on `date` (a 'YYYYMMDD' string, or None for
-    today). {} on any failure -- never raises."""
+    """Raw scoreboard payload for `league` on `date` (a 'YYYYMMDD' string, default: today's
+    Eastern board). {} on any failure -- never raises.
+
+    `dates` IS ALWAYS SENT, AND date=None MEANS "TODAY IN EASTERN", NOT "LET ESPN DECIDE".
+    Omitting the parameter asks ESPN which day it thinks it is, and ESPN's answer is not
+    the Eastern calendar date. Observed live 2026-08-24 at 07:56 Eastern: the undated MLB
+    scoreboard still returned `day: {'date': '2026-08-23'}` -- fifteen finished games with
+    every moneyline dropped -- while `dates=20260824` returned the ten unstarted,
+    DraftKings-priced games that were genuinely on the board. The 4am placement pass had
+    run against the empty answer a few hours earlier and the entire population struck
+    nothing that day, which reads in the logs exactly like a population that chose not to
+    bet. Never restore the undated request as an optimization.
+
+    The cache key is the resolved date for the same reason: 'sb:MLB:today' names a
+    different board depending on when it was written, so a row cached at 23:55 could be
+    served against the next morning's request.
+    """
     paths = LEAGUES.get(league)
     if not paths:
         return {}
     sport, lg = paths
-    key = f'sb:{league}:{date or "today"}'
-    ttl = _PAST_TTL if date and date < _today_str() else _SLATE_TTL
+    date = date or slate_date()
+    key = f'sb:{league}:{date}'
+    ttl = _PAST_TTL if date < _immutable_before() else _SLATE_TTL
     cached = _cache_read(key, ttl)
     if cached is not None:
         return cached
-    params = {'dates': date} if date else {}
     try:
-        data = _get(f'{_SITE}/{sport}/{lg}/scoreboard', params)
+        data = _get(f'{_SITE}/{sport}/{lg}/scoreboard', {'dates': date})
     except Exception as e:
-        print(f'[dk_odds] scoreboard {league} {date or "today"}: {e}')
+        print(f'[dk_odds] scoreboard {league} {date}: {e}')
         return {}
     _cache_write(key, data)
     return data
 
 
-def _today_str():
-    return datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d')
-
-
 def slate(league, date=None):
-    """Every game in `league` on `date` ('YYYYMMDD', default today), normalized. [] on
-    failure OR on a genuinely empty day -- see the module docstring's note on seasons."""
+    """Every game in `league` on `date` ('YYYYMMDD', default: today's Eastern board),
+    normalized. [] on failure OR on a genuinely empty day -- see the module docstring's
+    note on seasons."""
     data = _scoreboard(league, date)
     out = []
     for event in data.get('events') or []:

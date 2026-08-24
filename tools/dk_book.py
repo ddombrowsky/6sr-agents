@@ -55,7 +55,6 @@ normalized game shape.
   {'type': 'settlement', 'timestamp', 'event_id', 'winner': 'home'|'away'|'push',
    'home_score', 'away_score'}
 """
-import datetime
 import json
 import os
 import sys
@@ -161,45 +160,13 @@ def strategy_age_s(name, now=None):
     return max(0.0, (now or time.time()) - born)
 
 
-def _eastern_offset(now_utc):
-    """Hours to subtract from UTC for US Eastern at `now_utc`. -4 during EDT, -5 during
-    EST.
-
-    Computed rather than looked up because a container without tzdata makes
-    zoneinfo.ZoneInfo('America/New_York') raise, and a placement pass that fails on a
-    missing timezone database would look exactly like a strategy that decided not to bet.
-    zoneinfo is still tried first -- it is right about every historical rule change; this
-    is the fallback, implementing the post-2007 US rule (EDT from the second Sunday in
-    March to the first Sunday in November).
-    """
-    try:
-        from zoneinfo import ZoneInfo
-        offset = now_utc.replace(tzinfo=datetime.timezone.utc).astimezone(
-            ZoneInfo('America/New_York')).utcoffset()
-        if offset is not None:
-            return offset.total_seconds() / 3600.0
-    except Exception:
-        pass
-    year = now_utc.year
-    march = datetime.datetime(year, 3, 8)
-    dst_start = march + datetime.timedelta(days=(6 - march.weekday()) % 7, hours=7)
-    november = datetime.datetime(year, 11, 1)
-    dst_end = november + datetime.timedelta(days=(6 - november.weekday()) % 7, hours=6)
-    return -4.0 if dst_start <= now_utc.replace(tzinfo=None) < dst_end else -5.0
-
-
-def eastern_now(now=None):
-    """`now` (a UTC datetime, default: this moment) as naive US Eastern wall-clock."""
-    now = now or datetime.datetime.now(datetime.timezone.utc)
-    now = now.replace(tzinfo=None) if now.tzinfo is None else now.astimezone(
-        datetime.timezone.utc).replace(tzinfo=None)
-    return now + datetime.timedelta(hours=_eastern_offset(now))
-
-
-def slate_date(now=None):
-    """The 'YYYYMMDD' board key for `now` -- the Eastern calendar date, which is the day
-    a US sports slate belongs to."""
-    return eastern_now(now).strftime('%Y%m%d')
+# The Eastern clock itself lives in dk_odds, one layer down, because that module has to
+# date its own scoreboard requests and cannot import this one without a cycle. Re-exported
+# here so `dk_book.slate_date()` keeps working for every caller that already uses it, and
+# so there is exactly one copy of the DST rule. What stays in this module is the POLICY --
+# BET_HOUR_ET and in_bet_window below -- rather than the calendar arithmetic.
+eastern_now = dk_odds.eastern_now
+slate_date = dk_odds.slate_date
 
 
 def in_bet_window(last_slate_date, now=None, age_s=None):
