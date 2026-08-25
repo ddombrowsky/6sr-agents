@@ -701,6 +701,64 @@ def cumulative_pnl(name):
     return count, pnl_sum, staked_sum, expected_sum, edge_sum / count
 
 
+def closed_bets(name):
+    """`name`'s settled bets joined with their settlement rows, soonest game first.
+
+    cumulative_pnl() does the same join numerically and throws the pairs away; this
+    keeps them, because the question a person asks of a finished game is "what did each
+    pick do", and that is not readable from a total. Each item is (bet, settlement,
+    pnl, expected) with pnl/expected exactly as bet_pnl computes them -- None for a
+    push, which bet_pnl declines to score (see there for why) but whose bet still
+    happened and whose result is still worth showing.
+    """
+    rows = _read_rows(name)
+    outcomes = {r['event_id']: r for r in rows
+                if r.get('type') == 'settlement' and r.get('event_id')}
+    out = []
+    for bet in [r for r in rows if r.get('type') == 'bet']:
+        settlement = outcomes.get(bet.get('event_id'))
+        if settlement is None:
+            continue
+        pnl, expected = bet_pnl(bet, settlement.get('winner'))
+        out.append((bet, settlement, pnl, expected))
+    return sorted(out, key=lambda item: item[0].get('start_ts') or 0)
+
+
+def format_closed_bets(name):
+    """`closed_bets(name)` as printable lines. [] if nothing has settled.
+
+    The matchup is `away @ home` and the wagered team is named after "bet", the same
+    convention format_open_bets uses, and the devigged-null value prints next to the
+    result for its reason too: "was this pick good" is not answerable from the
+    win/loss alone.
+    """
+    rows = closed_bets(name)
+    if not rows:
+        return []
+    lines = []
+    for bet, settlement, pnl, expected in rows:
+        team, opponent, side = bet.get('team'), bet.get('opponent'), bet.get('side')
+        matchup = f'{team} @ {opponent}' if side == 'away' else f'{opponent} @ {team}'
+        home = team if side == 'home' else opponent
+        away = opponent if side == 'home' else team
+        h_score, a_score = settlement.get('home_score'), settlement.get('away_score')
+        score = (f' | final {away} {a_score} - {home} {h_score}'
+                 if a_score is not None and h_score is not None else '')
+        winner = settlement.get('winner')
+        if winner == 'push':
+            result = f'push, ${float(bet.get("stake") or STAKE):.2f} back'
+        elif winner == side:
+            result = f'won ${pnl:+.2f}'
+        else:
+            result = f'lost ${pnl:+.2f}'
+        null = '' if expected is None else f' (null ${expected:+.2f})'
+        lines.append(
+            f"  {bet.get('league')} {matchup} | bet {team} ({side}) "
+            f"{bet.get('american'):+d} ${float(bet.get('stake') or STAKE):.2f} | "
+            f"{result}{null} | {bet.get('slate_date')}{score}")
+    return lines
+
+
 def team_record(name):
     """{'MLB:ATL': {'bets', 'wins', 'pnl', 'edge'}, ...} over settled bets.
 
@@ -820,13 +878,19 @@ if __name__ == '__main__':
         wanted = [a for a in sys.argv[1:] if not a.startswith('-')]
         _print_open(wanted or registered_names())
     elif '--book' in sys.argv:
-        wanted = [a for a in sys.argv[1:] if not a.startswith('-')] or registered_names()
-        for name in wanted:
+        # The per-bet breakdown prints only when names were given explicitly: over the
+        # whole registered population it would bury the one-line summaries it sits
+        # under, and "show me this strategy" is the question that wants the detail.
+        given = [a for a in sys.argv[1:] if not a.startswith('-')]
+        for name in (given or registered_names()):
             count, pnl, staked, expected, mean_edge = cumulative_pnl(name)
             edge = 'n/a' if mean_edge is None else f'{mean_edge * 100:+.2f}%/bet'
             print(f'{name}: {bets_made(name)} bet(s), {len(open_bets(name))} open, '
                   f'{count} settled, ${pnl:+.2f} on ${staked:.0f} staked '
                   f'(null ${expected:+.2f}, edge {edge})')
+            if given:
+                for line in format_closed_bets(name):
+                    print(line)
     else:
         print('usage: dk_book.py [--daemon [--interval N] | --record | '
               '--open [name ...] | --book [name ...]]')
