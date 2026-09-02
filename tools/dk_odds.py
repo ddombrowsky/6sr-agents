@@ -155,8 +155,9 @@ def slate_date(now=None):
     return eastern_now(now).strftime('%Y%m%d')
 
 
-def _immutable_before():
-    """The newest 'YYYYMMDD' board old enough that everything on it has certainly finished.
+def _immutable_before(now=None):
+    """The newest 'YYYYMMDD' board old enough that, at `now`, everything on it has
+    certainly finished.
 
     A slate may only be cached for _PAST_TTL once nothing on it can still change, and
     "earlier than today" does NOT establish that. A west-coast night game struck on the
@@ -169,14 +170,27 @@ def _immutable_before():
     yesterday's board is re-fetched on the 120s TTL for one extra day. dk_backtest.py, the
     only caller that walks many past slates, is always further back than that and keeps
     the cheap path.
+
+    `now` IS A PARAMETER BECAUSE THE ANSWER IS ASKED OF THE PAST AS WELL AS OF NOW.
+    A cached board is only entitled to the long TTL if it was already immutable AT THE
+    MOMENT IT WAS WRITTEN -- see _scoreboard. Evaluating this against the read clock
+    instead retroactively promotes a snapshot taken while the board was still moving.
     """
-    return (eastern_now() - datetime.timedelta(days=1)).strftime('%Y%m%d')
+    return (eastern_now(now) - datetime.timedelta(days=1)).strftime('%Y%m%d')
+
+
+def _cache_entry(key):
+    """The raw {'ts', 'value'} row for `key`, or None. Callers whose TTL depends on when
+    the row was written (only _scoreboard, so far) need the timestamp, not just the value."""
+    try:
+        return json.loads(_CACHE_PATH.read_text()).get(key) or None
+    except Exception:
+        return None
 
 
 def _cache_read(key, ttl):
+    entry = _cache_entry(key)
     try:
-        data = json.loads(_CACHE_PATH.read_text())
-        entry = data.get(key)
         if entry and time.time() - entry['ts'] < ttl:
             return entry['value']
     except Exception:
@@ -425,10 +439,24 @@ def _scoreboard(league, date=None):
     sport, lg = paths
     date = date or slate_date()
     key = f'sb:{league}:{date}'
-    ttl = _PAST_TTL if date < _immutable_before() else _SLATE_TTL
-    cached = _cache_read(key, ttl)
-    if cached is not None:
-        return cached
+    # THE TTL IS A PROPERTY OF THE WRITE, NOT OF THE READ.
+    # _PAST_TTL says "nothing on this board can change again", and that is only true of a
+    # payload FETCHED after the board went immutable. Choosing the TTL from the read clock
+    # alone promotes an in-flight snapshot: a board fetched at 23:10 Eastern on its own
+    # slate date, with the west-coast games in the sixth inning, is written under
+    # _SLATE_TTL, but two days later `date < _immutable_before()` is suddenly true and the
+    # same row is served for a week as if final. dk_settle.py then never sees those games
+    # finish and the bets stay open forever. Observed exactly that way when the container
+    # was stopped overnight across the boundary: 4 of 12 MLB games on 20260831 frozen at
+    # completed=False while ESPN had reported all 12 final for a day and a half.
+    entry = _cache_entry(key)
+    try:
+        written = datetime.datetime.fromtimestamp(entry['ts'], datetime.timezone.utc)
+        ttl = _PAST_TTL if date < _immutable_before(written) else _SLATE_TTL
+        if time.time() - entry['ts'] < ttl:
+            return entry['value']
+    except Exception:
+        pass                # no row, or a row this version cannot read: fetch it again
     try:
         data = _get(f'{_SITE}/{sport}/{lg}/scoreboard', {'dates': date})
     except Exception as e:
