@@ -167,11 +167,27 @@ REPLAY_DAYS = 45
 #     strategy cannot buy `count` (and with it score weight) by betting everything.
 #   * MAX_TEAM_BIAS_ENTRIES keeps team_bias a hypothesis about a few teams rather than a
 #     lookup table over the whole league, which is where it would start fitting noise.
+#   * FLAT_BIAS_MARGIN is the width of the gate itself. `home_bias` and `underdog_bias`
+#     are UNCONDITIONAL: every underdog gets underdog_bias, every home side gets
+#     home_bias, in every game, before anything about the particular matchup is
+#     consulted. So if edge_threshold is not strictly greater than what those two can
+#     contribute together, the threshold is not a gate at all -- every dog (or every home
+#     side) clears it by existing, and `edge >= threshold` is satisfied before any real
+#     hypothesis (team_bias, or whatever signal a revision has invented) has said
+#     anything. A strategy in that state is not testing a view; it is betting the whole
+#     board, and whatever selects the bets it actually strikes is then max_bets_per_day
+#     resolving against slate order -- i.e. game start time, which prices nothing. This
+#     was live: 33 of 71 strategies had underdog_bias >= edge_threshold, including four of
+#     the top five by score, and the population-wide fix is _enforce_flat_bias_gate below.
+#     The margin is FLAT_BIAS_MARGIN and not zero because a gate a conditional signal
+#     clears by 0.0 is still not a gate; 0.005 is tweak_config's own jitter width, the
+#     smallest difference this genome can express.
 MAX_BETS_PER_DAY = 15
 MIN_EDGE_THRESHOLD = 0.0
 MAX_EDGE_THRESHOLD = 0.25
 MAX_BIAS = 0.20
 MAX_TEAM_BIAS_ENTRIES = 20
+FLAT_BIAS_MARGIN = 0.005
 
 TRADES_DIR = domain.TRADES_DIR
 
@@ -600,6 +616,78 @@ def _clamp(value, low, high):
     return min(high, max(low, value))
 
 
+def _flat_bias_floor(cfg):
+    """How much edge the unconditional biases hand every qualifying side for free.
+
+    home_bias applies to one side of every game and underdog_bias to whichever side is
+    priced under 0.5, so a single side can collect both. Absolute values: a negative
+    home_bias is worth just as much to the away side.
+    """
+    total = 0.0
+    for key in ('home_bias', 'underdog_bias'):
+        try:
+            total += abs(float(cfg.get(key, 0.0)))
+        except (TypeError, ValueError):
+            continue
+    return total
+
+
+def _enforce_flat_bias_gate(cfg):
+    """Make edge_threshold strictly exceed the flat biases. Returns repair strings.
+
+    Raising the threshold is preferred to shrinking the biases: the biases are the
+    genome's hypothesis and the threshold is only how convinced it wants to be, so this
+    keeps what the strategy believes and changes what it demands before acting on it.
+    Only when no legal threshold could gate the biases (they sum past
+    MAX_EDGE_THRESHOLD, reachable since MAX_BIAS is 0.20 apiece) do the biases give way,
+    scaled down together so their ratio -- the actual shape of the view -- survives.
+
+    Deliberately does NOT try to make the gate selective, only real: how far above the
+    floor a strategy sits is its own genome's business and the loop's to search. Picking a
+    cutoff here would impose one hyperparameter on the whole population, which is the
+    error this function exists to undo.
+
+    Note the limit of a config-level invariant: a main.py that derives its own per-game
+    threshold from this knob (several do -- see _vig_adaptive_threshold in the population)
+    can still dip under the floor on an individual game. This guarantees the genome, not
+    every line of every strategy's arithmetic.
+    """
+    repairs = []
+    floor = _flat_bias_floor(cfg)
+    try:
+        threshold = float(cfg.get('edge_threshold'))
+    except (TypeError, ValueError):
+        threshold = DEFAULTS['edge_threshold']
+    if threshold > floor:
+        return repairs
+
+    wanted = round(floor + FLAT_BIAS_MARGIN, 4)
+    if wanted <= MAX_EDGE_THRESHOLD:
+        old = cfg.get('edge_threshold')
+        cfg['edge_threshold'] = wanted
+        repairs.append(f'edge_threshold {old!r} -> {wanted} (did not exceed the flat '
+                       f'home_bias+underdog_bias floor of {round(floor, 4)}, so every '
+                       f'biased side cleared it unconditionally)')
+        return repairs
+
+    budget = MAX_EDGE_THRESHOLD - FLAT_BIAS_MARGIN
+    scale = budget / floor if floor else 0.0
+    for key in ('home_bias', 'underdog_bias'):
+        try:
+            value = float(cfg.get(key, 0.0))
+        except (TypeError, ValueError):
+            continue
+        if value:
+            cfg[key] = round(value * scale, 4)
+            repairs.append(f'{key} {value!r} -> {cfg[key]} (flat biases summed past '
+                           f'MAX_EDGE_THRESHOLD, so no legal gate could hold them)')
+    old = cfg.get('edge_threshold')
+    cfg['edge_threshold'] = MAX_EDGE_THRESHOLD
+    repairs.append(f'edge_threshold {old!r} -> {MAX_EDGE_THRESHOLD} (raised to the '
+                   f'maximum alongside the bias scale-down above)')
+    return repairs
+
+
 def repair_config(cfg_path, name, obs):
     """Fix what the domain can derive. Everything here is a clamp or a substitution back
     to a default -- a config that cannot be repaired into a legal one is caught by
@@ -659,6 +747,10 @@ def repair_config(cfg_path, name, obs):
             old = cfg.get(key)
             cfg[key] = 0.0
             repairs.append(f'{key} {old!r} -> 0.0 (outside [-{MAX_BIAS}, {MAX_BIAS}])')
+
+    # After the individual clamps, never before: this reads home_bias/underdog_bias and
+    # edge_threshold and needs all three already inside their own legal ranges.
+    repairs.extend(_enforce_flat_bias_gate(cfg))
 
     bias = cfg.get('team_bias')
     if not isinstance(bias, dict):
@@ -801,17 +893,27 @@ def seed_config(cfg_path, name, obs):
         candidates = sorted(t for t in teams if t.split(':', 1)[0] in leagues)
         for team in random.sample(candidates, k=min(3, len(candidates))):
             bias[team] = round(random.uniform(-MAX_BIAS, MAX_BIAS), 4)
+    # The two flat biases are drawn FIRST so edge_threshold can be drawn above them.
+    # Drawing all three independently -- which this did -- puts a large slice of the
+    # distribution in the state where underdog_bias alone clears edge_threshold and the
+    # gate stops gating; see FLAT_BIAS_MARGIN's note for what that did to the population.
+    home_bias = round(random.uniform(-0.03, 0.03), 4)
+    underdog_bias = round(random.uniform(-0.03, 0.03), 4)
+    floor = abs(home_bias) + abs(underdog_bias)
+    low = max(0.01, round(floor + FLAT_BIAS_MARGIN, 4))
+    high = max(0.08, round(low + 0.07, 4))
     new_cfg = dict(existing)
     new_cfg.update({
         'name': name,
         'leagues': sorted(leagues),
-        'edge_threshold': round(random.uniform(0.01, 0.08), 4),
+        'edge_threshold': round(random.uniform(low, high), 4),
         'max_bets_per_day': existing.get('max_bets_per_day',
                                          DEFAULTS['max_bets_per_day']),
-        'home_bias': round(random.uniform(-0.03, 0.03), 4),
-        'underdog_bias': round(random.uniform(-0.03, 0.03), 4),
+        'home_bias': home_bias,
+        'underdog_bias': underdog_bias,
         'team_bias': bias or existing.get('team_bias') or {},
     })
+    _enforce_flat_bias_gate(new_cfg)
     new_cfg.pop('force_slate', None)
     json.dump(new_cfg, open(cfg_path, 'w'), indent=2)
 
@@ -848,6 +950,12 @@ def tweak_config(parent_cfg_path, new_cfg_path, new_name):
         new_cfg[key] = round(_clamp(value * random.uniform(0.9, 1.1) +
                                     random.uniform(-0.005, 0.005),
                                     -MAX_BIAS, MAX_BIAS), 4)
+    # Both knobs were just jittered independently, so a parent that satisfied the
+    # invariant can have a child that does not -- which is how a lineage random-walks
+    # into a dead gate and then stays there, because betting the whole board looks like
+    # activity to the ranker.
+    _enforce_flat_bias_gate(new_cfg)
+
     bias = parent.get('team_bias')
     if isinstance(bias, dict):
         jittered = {}
