@@ -23,7 +23,9 @@ fi
 
 case "$1" in
     start)
-        supervisorctl start stable_recorder stable_maker
+        supervisorctl status stable_recorder | grep -q RUNNING \
+            || supervisorctl start stable_recorder
+        supervisorctl start stable_maker
         ;;
     stop)
         supervisorctl stop stable_maker
