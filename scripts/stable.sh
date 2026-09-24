@@ -7,6 +7,7 @@
 #   /opt/stable.sh status     supervisor status, the maker's state and latest net-worth row
 #   /opt/stable.sh dry-run    one maker pass that prints its orders and submits nothing
 #   /opt/stable.sh log        follow the maker's log
+#   /opt/stable.sh report [H] are the parameters right for the market? (last H hours, 24)
 #
 # The recorder starts with the container and never signs anything; it is only ever
 # stopped by hand (`supervisorctl stop stable_recorder`). The maker never autostarts.
@@ -40,8 +41,11 @@ case "$1" in
     log)
         tail -n 50 -F /opt/stable/stable_maker.log
         ;;
+    report)
+        "$PYTHON" /opt/tools/stable_report.py --hours "${2:-24}"
+        ;;
     *)
-        echo "usage: $0 start|stop|status|dry-run|log" >&2
+        echo "usage: $0 start|stop|status|dry-run|log|report [hours]" >&2
         exit 2
         ;;
 esac

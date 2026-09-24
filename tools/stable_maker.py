@@ -518,11 +518,20 @@ def run_pass(cfg, dry_run=False, force=False):
             elif result['reason'] != 'nothing to submit':
                 log(f'not submitted: {result["reason"]}')
             acct = st.account(address)
+            if result['submitted']:
+                resting = st.open_offers(base, quote, address) or resting
 
     if dry_run or state is None:
         return
     row = account_pass(state, cfg, acct, mid)
-    row.update({'offers': len(resting), 'orders': len(orders), 'halted': bool(halted)})
+    # The external touch and our own inner quotes AS THEY REST after this pass, so
+    # stable_report can say whether we were at the top of the book or behind it.
+    bids = [o['price'] for o in resting if o['side'] == 'bid']
+    asks = [o['price'] for o in resting if o['side'] == 'ask']
+    row.update({'offers': len(resting), 'orders': len(orders), 'halted': bool(halted),
+                'ext_bid': ext['bids'][0][0], 'ext_ask': ext['asks'][0][0],
+                'our_bid': max(bids) if bids else None,
+                'our_ask': min(asks) if asks else None})
     _write_json(STATE_PATH, state)
     _append(NETWORTH_PATH, row)
     log(f'mid {mid:.7f} value {row["value"]:.4f} score {row["score"]:+.4f} '

@@ -87,8 +87,10 @@ two programs: `stable_recorder`, which autostarts and never signs anything, and
 `stable_maker`, which never autostarts — going live is always an explicit
 `docker exec $(cat .containername) /opt/stable.sh start`, after which supervisor
 restarts it if it dies. `/opt/stable.sh dry-run` prints a pass's orders and submits
-nothing. The code is `tools/stable_trader.py` (its own money boundary and caps, separate
-from `stellar_trader.py`), `tools/stable_maker.py` and `tools/stable_recorder.py`; its
+nothing; `/opt/stable.sh report [hours]` (`tools/stable_report.py`) says whether the
+config still fits the market, since nothing retunes it automatically. The code is
+`tools/stable_trader.py` (its own money boundary and caps, separate from
+`stellar_trader.py`), `tools/stable_maker.py` and `tools/stable_recorder.py`; its
 runtime files live in `/opt/stable/`, outside every watched repo. It gets its own
 container rather than running beside a domain because it quotes real money whenever it
 runs, and should not share a machine with an agent that runs `exec` as root and may

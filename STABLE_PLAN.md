@@ -108,6 +108,11 @@ transaction.
   * `tools/stable_maker.py` -- the bot; `--dry-run`, `--once`, `--status`,
     `--resume`
   * `tools/stable_recorder.py` -- the book and tape recorder below
+  * `tools/stable_report.py` -- `/opt/stable.sh report [hours]`: whether the
+    parameters still fit the market (flow reaching us, how often our inner
+    quotes are the best on the book, markouts at +1/5/15 min, spread vs
+    offset, inventory), with plain warnings.  Nothing retunes the config on
+    its own; this is how a stale parameter gets noticed until the sweep exists
   * `scripts/stable.sh` -- `/opt/stable.sh start|stop|status|dry-run|log`, in a
     container built by `./create.sh stable` (recorder autostarts, maker never does)
 
