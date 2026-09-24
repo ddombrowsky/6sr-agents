@@ -209,17 +209,21 @@ def desired_ladder(cfg, center, acct, ext):
     return out, imbalance
 
 
-def diff_orders(cfg, desired, resting, allow_new=True):
+def diff_orders(cfg, desired, resting, allow_new=True, force=False):
     """The orders that turn `resting` into `desired`, in a safe submission order.
 
     Levels are paired inner-to-outer by rank. An offer is replaced only when its price
     moved more than requote_tolerance_bp or its size more than requote_size_pct (a
-    partial fill shrinks it, so this is also what refills). Order:
+    partial fill shrinks it, so this is also what refills). `force` drops both to a hair:
+    the tolerances exist to ignore noise in the mid, not a deliberate config edit, and a
+    0.5bp change to offset_bp is otherwise swallowed whole by a 1bp tolerance. Order:
       cancels, then replaces moving AWAY from the other side (bids down, asks up), then
       replaces moving toward it, then new offers
     Stellar applies operations in sequence, so this is what keeps a bid from ever being
     raised through an ask that has not yet moved up.
     """
+    tol_bp = 0.01 if force else cfg['requote_tolerance_bp']
+    tol_pct = 0.1 if force else cfg['requote_size_pct']
     cancels, away, toward, creates = [], [], [], []
     for side in ('bid', 'ask'):
         mine = sorted((o for o in resting if o['side'] == side),
@@ -232,7 +236,7 @@ def diff_orders(cfg, desired, resting, allow_new=True):
             price, amount = want[i]
             moved_bp = abs(offer['price'] - price) / price * 1e4
             resized = abs(offer['amount'] - amount) / amount * 100 if amount else 100
-            if moved_bp <= cfg['requote_tolerance_bp'] and resized <= cfg['requote_size_pct']:
+            if moved_bp <= tol_bp and resized <= tol_pct:
                 continue
             order = {'op': 'place', 'side': side, 'price': price, 'amount': amount,
                      'offer_id': offer['id']}
@@ -439,7 +443,7 @@ def account_pass(state, cfg, acct, mid):
 
 # --- one pass -------------------------------------------------------------------------
 
-def run_pass(cfg, dry_run=False):
+def run_pass(cfg, dry_run=False, force=False):
     base, quote = cfg['base'], cfg['quote']
     address = st.source_address()
 
@@ -490,7 +494,10 @@ def run_pass(cfg, dry_run=False):
         if not allow_new:
             log(f'spendable XLM {st.spendable_xlm(acct):.4f} is under xlm_floor '
                 f'{cfg["xlm_floor"]}; no new offers')
-        orders = diff_orders(cfg, desired, resting, allow_new)
+        orders = diff_orders(cfg, desired, resting, allow_new, force)
+        if force and orders:
+            log(f'config changed or first pass: re-quoting {len(orders)} offer(s) '
+                f'regardless of tolerance')
         if dry_run:
             log(f'mid {mid:.7f} center {center:.7f} imbalance {imbalance:+.3f}')
             for side in ('bid', 'ask'):
@@ -557,9 +564,10 @@ def main(argv):
     cfg = load_config()
     log(f'stable_maker {assets.display(cfg["base"])}/{assets.display(cfg["quote"])} '
         f'as {st.source_address()}')
+    force = True     # the first pass re-quotes to the current config, whatever is resting
     while True:
         try:
-            run_pass(cfg)
+            run_pass(cfg, force=force)
         except SystemExit:
             raise
         except Exception as e:
@@ -567,7 +575,10 @@ def main(argv):
         if '--once' in argv:
             break
         time.sleep(cfg['interval_s'])
-        cfg = load_config(previous=cfg)
+        previous, cfg = cfg, load_config(previous=cfg)
+        force = cfg != previous
+        if force:
+            log('config changed')
     del lock
 
 
