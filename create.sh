@@ -108,6 +108,16 @@ for arg in "$@" ; do
 done
 DOMAIN_NAME=${DOMAIN_NAME:-sdex}
 
+# `stable` is not a domain. It is the standalone stable-pair market maker
+# (STABLE_PLAN.md): live-only, no population, no LLM, so none of the domain machinery
+# applies. It still gets its own container and volume, for the reason the domains do and
+# one more -- a bot that quotes real money whenever it runs should not share a machine
+# with a self-modifying agent that runs `exec` as root and may edit /opt/tools. The
+# emperor is left permanently inert (v/emperor.sh.UNMANAGED is never removed), and the
+# recorder and bot run as supervisor programs instead. See section 7b.
+STANDALONE=0
+[ "$DOMAIN_NAME" = stable ] && STANDALONE=1
+
 cd "$REPO"
 
 # ------------------------------------------------------- 1. can we do this at all
@@ -117,6 +127,10 @@ if [ -e $CONTAINERNAME ] ; then
     echo "       names) first, or use another worktree." >&2
     exit 1
 fi
+
+PACING_LINES=
+TEMPLATE_URL=
+if [ "$STANDALONE" -eq 0 ] ; then
 
 DOMAIN_SRC="master_agent/domain_${DOMAIN_NAME}.py"
 if [ ! -f "$DOMAIN_SRC" ] ; then
@@ -171,7 +185,6 @@ fi
 # the contract, and a domain that fails it is refused HERE, before anything is created:
 # these lines are sourced as root by emperor.sh, and a half-built volume is easier to
 # explain than an env.sh with someone else's shell in it.
-PACING_LINES=
 if command -v python3 >/dev/null 2>&1 ; then
     PACING_LINES=$(python3 -c '
 import sys
@@ -189,6 +202,8 @@ else
     echo "         will not reach v/env.sh: this container will run at the image's" >&2
     echo "         cadence. Add the exports to v/env.sh by hand if that matters." >&2
 fi
+
+fi  # STANDALONE -eq 0
 
 if [ "$REUSE_VOLUME" -eq 0 ] && [ -d v ] && [ -n "$(ls -A v 2>/dev/null)" ] ; then
     echo "ERROR: ./v already exists and is not empty. That is a live volume -- this" >&2
@@ -215,7 +230,7 @@ if [ -z "$API_KEY" ] ; then
         [ -n "$API_KEY" ] && break
     done
 fi
-if [ -z "$API_KEY" ] ; then
+if [ -z "$API_KEY" ] && [ "$STANDALONE" -eq 0 ] ; then
     echo "WARNING: no OLLAMA_API_KEY found (not in the environment, not in ./env.sh)." >&2
     echo "         v/env.sh will be written with an empty key: the population will run" >&2
     echo "         and be scored, but every revision will fail. Fill it in before start." >&2
@@ -240,7 +255,11 @@ if [ -z "$name" ]; then
     exit 1
 fi
 
-echo "domain:    $DOMAIN_NAME  (seeds from $TEMPLATE_URL)"
+if [ "$STANDALONE" -eq 1 ] ; then
+    echo "mode:      stable (standalone market maker; emperor permanently inert)"
+else
+    echo "domain:    $DOMAIN_NAME  (seeds from $TEMPLATE_URL)"
+fi
 echo "container: $name"
 echo "image:     $IMAGE"
 echo ""
@@ -260,7 +279,7 @@ trap on_error ERR
 
 # --------------------------------------------------------- 3. lay out the volume
 echo "--- laying out ./v"
-mkdir -p v v/agents v/strategies v/trades v/emperor_logs
+mkdir -p v v/agents v/strategies v/trades v/emperor_logs v/stable
 
 # The kill switch goes in BEFORE the container is ever started, so supervisor's emperor
 # comes up inert and cannot run a cycle against a volume that has no venv, no repos and
@@ -287,6 +306,14 @@ export CLAUDE_CODE_DISABLE_MOUSE=1
 export OLLAMA_API_KEY=$API_KEY
 export DOMAIN=$DOMAIN_NAME
 ENV_EOF
+if [ "$STANDALONE" -eq 1 ] ; then
+    cat >> v/env.sh <<'ENV_EOF'
+
+# DOMAIN=stable names no domain module, on purpose: if v/emperor.sh.UNMANAGED is ever
+# removed from this volume, monitor.py fails at domain.get() instead of running a
+# population against the account the market maker is quoting on.
+ENV_EOF
+fi
 if [ -n "$PACING_LINES" ] ; then
     {
         echo ""
@@ -340,6 +367,11 @@ init_repo() {
 echo "--- git repos"
 init_repo v/master_agent watched
 init_repo v/tools watched
+
+# A stable container clones nothing and runs no self-test, so it needs neither the
+# template repos nor the baseline branch. /opt/tools stays a repo: it holds the money
+# boundary, and its history is how an unexpected edit there would be noticed.
+if [ "$STANDALONE" -eq 0 ] ; then
 
 # EVERY template repo copy.sh deployed, not just this domain's. Only $TEMPLATE_DIR is
 # needed to spawn strategies today, but the others are all sitting in /opt as ordinary
@@ -402,6 +434,8 @@ else
     echo "    domain-baseline -> ${c:0:12} (mirror ${baseline_commit:0:12})"
 fi
 
+fi  # STANDALONE -eq 0
+
 # ------------------------------------------------------------- 6. the container
 echo ""
 echo "--- starting container $name (emperor inert: v/emperor.sh.UNMANAGED)"
@@ -453,47 +487,120 @@ docker exec "$name" sh -c '
 docker exec "$name" chown -R "$(id -u):$(id -g)" /opt
 
 # ------------------------------------------------------------ 7. prove it works
-echo "--- verifying"
-docker exec "$name" /opt/agents/venv/bin/python -c 'import ollama' \
-    || { echo "ERROR: the venv cannot import ollama" >&2 ; false ; }
-echo "    venv can import ollama"
+if [ "$STANDALONE" -eq 0 ] ; then
+    echo "--- verifying"
+    docker exec "$name" /opt/agents/venv/bin/python -c 'import ollama' \
+        || { echo "ERROR: the venv cannot import ollama" >&2 ; false ; }
+    echo "    venv can import ollama"
 
-# The shim above is the whole reason the models' `apply_patch <<'PATCH'` reflex works, and
-# a broken one is invisible until it costs an emperor window -- the failure looks exactly
-# like the "not found" it was built to fix. Prove the name resolves and the parser runs.
-docker exec "$name" sh -c 'command -v apply_patch >/dev/null && apply_patch --help >/dev/null' \
-    || { echo "ERROR: apply_patch is not callable in the container" >&2 ; false ; }
-echo "    apply_patch resolves on PATH"
+    # The shim above is the whole reason the models' `apply_patch <<'PATCH'` reflex works, and
+    # a broken one is invisible until it costs an emperor window -- the failure looks exactly
+    # like the "not found" it was built to fix. Prove the name resolves and the parser runs.
+    docker exec "$name" sh -c 'command -v apply_patch >/dev/null && apply_patch --help >/dev/null' \
+        || { echo "ERROR: apply_patch is not callable in the container" >&2 ; false ; }
+    echo "    apply_patch resolves on PATH"
 
-container_template=$(docker exec -e "DOMAIN=$DOMAIN_NAME" -w /opt/master_agent "$name" \
-    /opt/agents/venv/bin/python -c "
+    container_template=$(docker exec -e "DOMAIN=$DOMAIN_NAME" -w /opt/master_agent "$name" \
+        /opt/agents/venv/bin/python -c "
+    import sys
+    sys.path.insert(0, '/opt/tools')
+    import domain
+    mod = domain.get()
+    problems = domain.check(mod)
+    for p in problems:
+        print('CONTRACT ' + p, file=sys.stderr)
+    sys.exit(1) if problems else print(mod.TEMPLATE_REPO)
+    ")
+    echo "    domain_$DOMAIN_NAME imports and satisfies the contract"
+
+    if [ "$container_template" != "$TEMPLATE_URL" ] ; then
+        echo "ERROR: the domain module in the container seeds from $container_template," >&2
+        echo "       but this script git-inited $TEMPLATE_URL. The template override env" >&2
+        echo "       var is probably set, or v/ is out of date." >&2
+        false
+    fi
+    echo "    seed genome $TEMPLATE_URL is a git repo with a commit"
+else
+    echo "--- verifying"
+    docker exec "$name" /opt/agents/venv/bin/python -c 'import requests, stellar_sdk' \
+        || { echo "ERROR: the venv cannot import requests and stellar_sdk" >&2 ; false ; }
+    echo "    venv can import requests and stellar_sdk"
+
+    # The signing identity is baked into the image (/root/.config/stellar), not built
+    # here. `keys address` proves it is present without ever printing the secret.
+    address=$(docker exec "$name" stellar keys address claudio) \
+        || { echo "ERROR: the image has no 'claudio' stellar identity" >&2 ; false ; }
+    echo "    signing identity claudio -> $address"
+
+    docker exec -e STABLE_DIR=/tmp/stable-verify "$name" /opt/agents/venv/bin/python -c "
 import sys
 sys.path.insert(0, '/opt/tools')
-import domain
-mod = domain.get()
-problems = domain.check(mod)
-for p in problems:
-    print('CONTRACT ' + p, file=sys.stderr)
-sys.exit(1) if problems else print(mod.TEMPLATE_REPO)
-")
-echo "    domain_$DOMAIN_NAME imports and satisfies the contract"
+import stable_maker
+cfg, reason = stable_maker.validate_config({})
+sys.exit(reason) if reason else print('    stable_maker imports; default config is valid')
+"
 
-if [ "$container_template" != "$TEMPLATE_URL" ] ; then
-    echo "ERROR: the domain module in the container seeds from $container_template," >&2
-    echo "       but this script git-inited $TEMPLATE_URL. The template override env" >&2
-    echo "       var is probably set, or v/ is out of date." >&2
-    false
+    # ------------------------------------------------------- 7b. supervisor programs
+    # Written into the container's own filesystem, which survives stop/start and is
+    # rebuilt by this script on recreate -- the image's emperor.conf lives there too.
+    #
+    # The recorder autostarts: it never signs anything, and a day it does not record is
+    # a day that cannot be recovered. The maker does NOT: while it runs it quotes real
+    # money, so going live is always an explicit `/opt/stable.sh start`. Once started,
+    # supervisor restarts it if it dies, because a dead maker leaves its offers resting
+    # with nothing watching them. A container restart does not bring it back; offers rest
+    # until it is started again, which is the stop behaviour STABLE_PLAN.md chose.
+    echo "--- supervisor programs for the recorder and the maker"
+    docker exec -i "$name" sh -c 'cat > /etc/supervisor/conf.d/stable.conf' <<'SUPERVISOR_EOF'
+[program:stable_recorder]
+command=/opt/agents/venv/bin/python -u /opt/tools/stable_recorder.py --daemon
+directory=/opt
+autostart=true
+autorestart=true
+startsecs=5
+stdout_logfile=/opt/stable/stable_recorder.log
+stdout_logfile_maxbytes=10MB
+stdout_logfile_backups=3
+redirect_stderr=true
+stopsignal=TERM
+
+[program:stable_maker]
+command=/opt/agents/venv/bin/python -u /opt/tools/stable_maker.py
+directory=/opt
+autostart=false
+autorestart=true
+startsecs=10
+stdout_logfile=/opt/stable/stable_maker.log
+stdout_logfile_maxbytes=10MB
+stdout_logfile_backups=3
+redirect_stderr=true
+stopsignal=TERM
+SUPERVISOR_EOF
+    echo "    /etc/supervisor/conf.d/stable.conf"
 fi
-echo "    seed genome $TEMPLATE_URL is a git repo with a commit"
 
 # --------------------------------------------------------------- 8. leave it stopped
 echo ""
-echo "--- stopping container (the emperor kill switch is removed after the stop, so"
-echo "    it never gets a chance to run a cycle before you ask for one)"
 docker stop "$name" >/dev/null
+trap - ERR
+echo ""
+
+if [ "$STANDALONE" -eq 1 ] ; then
+    # v/emperor.sh.UNMANAGED is deliberately left in place, forever: this container
+    # runs no emperor and no population.
+    echo "$name is ready (stable market maker; the recorder starts with the container,"
+    echo "the maker does not). Start it, then:"
+    echo "    docker start $name"
+    echo "    docker exec $name /opt/stable.sh dry-run     # prints orders, submits nothing"
+    echo "    docker exec $name /opt/stable.sh start       # LIVE from here on"
+    echo "    docker exec $name /opt/stable.sh status"
+    exit 0
+fi
+
+echo "--- stopped container (the emperor kill switch is removed after the stop, so"
+echo "    it never gets a chance to run a cycle before you ask for one)"
 rm -f v/emperor.sh.UNMANAGED
 
-trap - ERR
 echo ""
 echo "$name is ready. Start it with:"
 echo "    docker start $name"

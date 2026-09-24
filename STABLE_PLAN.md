@@ -26,10 +26,11 @@ The strategy's order state is stored entirely on chain.  Each pass, in order:
   * confirm trustlines to the tokens we're trading, and that XLM is above
     the reserve floor (each offer and trustline locks 0.5 XLM)
   * read the state of any open orders on this pair
-  * compute the center; if it is outside the depeg band, cancel every offer
-    on the pair and do not re-quote
+  * compute the center from the external book (our own offers removed); if
+    the external mid is outside the depeg band, cancel every offer on the
+    pair and latch halted -- only `stable_maker.py --resume` clears it
   * adjust orders as needed -- replace only those whose price or size has
-    drifted past the re-quote tolerance
+    drifted past the re-quote tolerance, all in ONE atomic transaction
 
 The same depeg check runs first on startup, since offers may have been
 resting unattended while the bot was down.
@@ -51,8 +52,9 @@ resting unattended while the bot was down.
 
 Quoting:
 
-  * `center_source` -- `fixed` (1.0), `mid` (book mid excluding our own
-    offers), or `clamped_mid` (mid clamped to the depeg band)
+  * `center_source` -- `fixed` or `mid` (book mid excluding our own offers).
+    `clamped_mid` was dropped: the depeg check already halts whenever the mid
+    leaves the band, so clamping to it would never change anything
   * `center` -- the fixed center, when `center_source` is `fixed`
   * `offset_bp` -- distance from center to the first level on each side
   * `step_bp` -- spacing between levels (levels at offset, offset+step,
@@ -71,11 +73,17 @@ Operating bounds:
 
 ## Caps
 
-`stellar_trader`'s existing caps are sized for XLM/USDC at ~$8 and will
-block this strategy (`MAX_OPEN_OFFERS=4`, `MAX_RESTING_USD_TOTAL=$8`, the
-non-XLM per-trade and per-asset caps, `MAX_SYSTEM_TRUSTLINES=3`).  They have
-to be raised for a stable/stable pair to cover ~$100 and 6+ offers, and must
-still live outside the strategy's reach.
+`stellar_trader`'s caps are sized for XLM/USDC at ~$8, are shared with
+sdex_maker, and its asset gate refuses clawback-enabled assets -- which PYUSD
+is.  So rather than raising them there, the stable pair has its own money
+boundary, `tools/stable_trader.py`, with its own caps (module constants, not
+config): an asset/pair allowlist with issuers verified against each issuer's
+stellar.toml, `HARD_BAND_BP=100` (no offer priced >1% from 1.0),
+`MAX_OPEN_OFFERS=8`, `MAX_OFFER_USD=$60`, `MAX_RESTING_USD_TOTAL=$150`,
+`MIN_XLM_BUFFER=1.0`, post-only (never cross the external book) and no
+self-cross.  Every pass's orders are validated in submission order against a
+simulation of the book and balances, then signed with the stellar SDK as one
+transaction.
 
 ## Scoring
 
@@ -93,6 +101,26 @@ still live outside the strategy's reach.
 * Realized spread capture is recorded separately (per fill: edge vs the
   mid at fill time).  That is the number to use when judging parameters;
   the net-worth score also moves with inventory.
+
+## Implementation
+
+  * `tools/stable_trader.py` -- the money boundary above
+  * `tools/stable_maker.py` -- the bot; `--dry-run`, `--once`, `--status`,
+    `--resume`
+  * `tools/stable_recorder.py` -- the book and tape recorder below
+  * `scripts/stable.sh` -- `/opt/stable.sh start|stop|status|dry-run|log`, in a
+    container built by `./create.sh stable` (recorder autostarts, maker never does)
+
+Runtime files live in `/opt/stable/` (config.json, state.json,
+networth.jsonl, fills.jsonl, logs), outside every watched git repo.  Levels
+worth under $1 are left out of the ladder, so a one-sided inventory quotes
+one side only.  Spread capture is measured against the external mid of the
+pass that first saw the fill.
+
+Known gap: the score only sees classic payments as deposits/withdrawals.  A
+Soroban contract call (e.g. the yield domain moving USDC into Blend) or a
+claimed claimable balance changes the balance without a payment record, and
+would read as P&L.  Don't run those on the same account.
 
 ## Data
 

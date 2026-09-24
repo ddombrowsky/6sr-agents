@@ -1,0 +1,45 @@
+#!/bin/bash
+# Operate the stable-pair market maker and its recorder (STABLE_PLAN.md), inside a
+# container made by `./create.sh stable`, where both are supervisor programs.
+#
+#   /opt/stable.sh start      start the maker -- LIVE from here on
+#   /opt/stable.sh stop       stop the maker; resting offers are LEFT on the book, by design
+#   /opt/stable.sh status     supervisor status, the maker's state and latest net-worth row
+#   /opt/stable.sh dry-run    one maker pass that prints its orders and submits nothing
+#   /opt/stable.sh log        follow the maker's log
+#
+# The recorder starts with the container and never signs anything; it is only ever
+# stopped by hand (`supervisorctl stop stable_recorder`). The maker never autostarts.
+
+PYTHON=/opt/agents/venv/bin/python
+
+# `supervisorctl status` exits non-zero for a merely STOPPED program, so the exit code
+# cannot tell "stopped" from "not configured"; the message can.
+if supervisorctl status stable_maker 2>&1 | grep -qi 'no such process\|refused\|no such file' ; then
+    echo "stable_maker is not a supervisor program here. This script is for a" >&2
+    echo "container made by './create.sh stable'." >&2
+    exit 1
+fi
+
+case "$1" in
+    start)
+        supervisorctl start stable_recorder stable_maker
+        ;;
+    stop)
+        supervisorctl stop stable_maker
+        ;;
+    status)
+        supervisorctl status stable_recorder stable_maker
+        "$PYTHON" /opt/tools/stable_maker.py --status
+        ;;
+    dry-run)
+        "$PYTHON" /opt/tools/stable_maker.py --dry-run
+        ;;
+    log)
+        tail -n 50 -F /opt/stable/stable_maker.log
+        ;;
+    *)
+        echo "usage: $0 start|stop|status|dry-run|log" >&2
+        exit 2
+        ;;
+esac

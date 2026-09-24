@@ -78,6 +78,22 @@ an emperor cycle, not its length. Two other settings ride along for the same rea
 count, so 48 is under four hours at this window). `domain_null.RANK_GRACE_S` is scaled the
 same way, in the module itself, since it is already a domain-owned constant.
 
+`./create.sh stable` is not a domain. It builds a container for the standalone
+stable-pair market maker (`STABLE_PLAN.md`): live-only, no population, no LLM. The
+emperor stays inert forever (`v/emperor.sh.UNMANAGED` is never removed, and
+`DOMAIN=stable` names no module, so monitor.py would fail at `domain.get()` if it ever
+ran), and create.sh writes `/etc/supervisor/conf.d/stable.conf` into the container with
+two programs: `stable_recorder`, which autostarts and never signs anything, and
+`stable_maker`, which never autostarts — going live is always an explicit
+`docker exec $(cat .containername) /opt/stable.sh start`, after which supervisor
+restarts it if it dies. `/opt/stable.sh dry-run` prints a pass's orders and submits
+nothing. The code is `tools/stable_trader.py` (its own money boundary and caps, separate
+from `stellar_trader.py`), `tools/stable_maker.py` and `tools/stable_recorder.py`; its
+runtime files live in `/opt/stable/`, outside every watched repo. It gets its own
+container rather than running beside a domain because it quotes real money whenever it
+runs, and should not share a machine with an agent that runs `exec` as root and may
+edit `/opt/tools`.
+
 Every other domain declares no `PACING` and runs at the image's cadence, unchanged. The
 dict is read off the domain module's *source* by `ast.literal_eval` on the host — never
 imported, so `create.sh` cannot fail on a dependency — and its values are validated by
