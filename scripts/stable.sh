@@ -5,6 +5,7 @@
 #   /opt/stable.sh start      start the maker -- LIVE from here on
 #   /opt/stable.sh stop       stop the maker; resting offers are LEFT on the book, by design
 #   /opt/stable.sh status     supervisor status, the maker's state and latest net-worth row
+#   /opt/stable.sh orders     our open offers: size in both tokens, price as b/a and a/b
 #   /opt/stable.sh dry-run    one maker pass that prints its orders and submits nothing
 #   /opt/stable.sh log        follow the maker's log
 #   /opt/stable.sh report [H] are the parameters right for the market? (last H hours, 24)
@@ -35,6 +36,9 @@ case "$1" in
         supervisorctl status stable_recorder stable_maker
         "$PYTHON" /opt/tools/stable_maker.py --status
         ;;
+    orders)
+        "$PYTHON" /opt/tools/stable_maker.py --orders
+        ;;
     dry-run)
         "$PYTHON" /opt/tools/stable_maker.py --dry-run
         ;;
@@ -45,7 +49,7 @@ case "$1" in
         "$PYTHON" /opt/tools/stable_report.py --hours "${2:-24}"
         ;;
     *)
-        echo "usage: $0 start|stop|status|dry-run|log|report [hours]" >&2
+        echo "usage: $0 start|stop|status|orders|dry-run|log|report [hours]" >&2
         exit 2
         ;;
 esac

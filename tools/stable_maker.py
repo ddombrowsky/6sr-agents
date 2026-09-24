@@ -37,6 +37,7 @@ Files, all in STABLE_DIR (default /opt/stable, outside every watched git repo):
     stable_maker.py --once       one pass
     stable_maker.py --dry-run    one pass that prints the orders and submits nothing
     stable_maker.py --status     print state and the latest net-worth row
+    stable_maker.py --orders     list our open offers: sizes, and the price both ways
     stable_maker.py --resume     clear the depeg latch
 """
 import calendar
@@ -538,6 +539,37 @@ def run_pass(cfg, dry_run=False, force=False):
         f'capture {row["spread_capture_usd"]:+.4f} fills {row["fills"]}')
 
 
+def print_orders(cfg):
+    """Our resting offers on the pair, straight from Horizon, as a table: size in both
+    tokens and the price both ways round, against the external book. Reads only."""
+    base, quote = cfg['base'], cfg['quote']
+    b, q = assets.parse(base)[0], assets.parse(quote)[0]
+    resting = st.open_offers(base, quote)
+    if resting is None:
+        raise SystemExit('could not read open offers')
+    book = st.order_book(base, quote, limit=20)
+    ext = st.external_book(book, resting) if book else None
+    mid = external_mid(ext) if ext else None
+    if ext and ext['bids'] and ext['asks']:
+        print(f'external bid {ext["bids"][0][0]:.7f}  ask {ext["asks"][0][0]:.7f}  '
+              f'mid {mid:.7f} {q}/{b}')
+    if not resting:
+        print(f'no open offers on {assets.display(base)}/{assets.display(quote)}')
+        return
+    # Asks above bids, highest price first, the way a book reads.
+    resting = sorted(resting, key=lambda o: -o['price'])
+    print(f'{"side":4} {"id":>12} {b:>12} {q:>12} {q + "/" + b:>12} {b + "/" + q:>12}'
+          f' {"vs mid":>8}')
+    for o in resting:
+        vs_mid = f'{(o["price"] / mid - 1) * 1e4:+7.2f}bp' if mid else ''
+        print(f'{o["side"]:4} {o["id"]:>12} {o["amount"]:12.4f} {o["amount"] * o["price"]:12.4f}'
+              f' {o["price"]:12.7f} {1 / o["price"]:12.7f} {vs_mid:>8}')
+    for side in ('bid', 'ask'):
+        mine = [o for o in resting if o['side'] == side]
+        print(f'{side}s: {len(mine)}, {sum(o["amount"] for o in mine):.4f} {b} / '
+              f'{sum(o["amount"] * o["price"] for o in mine):.4f} {q}')
+
+
 def _lock():
     handle = LOCK_PATH.open('w')
     try:
@@ -567,6 +599,9 @@ def main(argv):
         return
     if '--dry-run' in argv:
         run_pass(load_config(), dry_run=True)
+        return
+    if '--orders' in argv:
+        print_orders(load_config())
         return
 
     lock = _lock()
