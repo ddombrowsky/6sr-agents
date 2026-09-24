@@ -41,7 +41,11 @@ MARKOUTS_MIN = (1, 5, 15)
 # anything the bot does.
 MIN_FLOW_USD = 100.0          # tape volume on a side before "no fills" means anything
 MIN_TOP_SHARE = 0.5           # fraction of passes our inner quote should be the best
-MIN_MARKOUT_FILLS = 10        # fills on a side before its markout is worth a warning
+MIN_MARKOUT_FILLS = 10        # sized fills on a side before its markout is worth a warning
+# Fills worth less than this are dust: other bots routinely take 0.0001 of an offer, and
+# on the first live night they were ~90% of the fill count and ~0% of the money. Counted,
+# but left out of the edge and markout numbers, which are weighted by USD over the rest.
+DUST_FILL_USD = 0.10
 ONE_SIDED = 0.8               # |imbalance| treated as one-sided
 ONE_SIDED_HOURS = 3.0
 
@@ -69,8 +73,10 @@ def _pct(values, q):
     return values[min(len(values) - 1, int(q * len(values)))]
 
 
-def _mean(values):
-    return sum(values) / len(values) if values else None
+def _wmean(pairs):
+    """USD-weighted mean of (value, usd) pairs."""
+    total = sum(w for _, w in pairs)
+    return sum(v * w for v, w in pairs) / total if total else None
 
 
 def _fmt(value, spec='+.2f', none='  n/a'):
@@ -165,11 +171,14 @@ def report(hours=24.0):
         add(label)
         quoted = [r for r in rows if r.get(f'our_{side}')]
         side_fills = [f for f in fills if f.get('side') == side]
+        sized = [f for f in side_fills if (f.get('quote') or 0) >= DUST_FILL_USD]
+        dust = len(side_fills) - len(sized)
         flow = sum(r.get('c') or 0 for r in tape if r.get('s') == taker)
         ours = sum(f.get('quote') or 0 for f in side_fills)
         share = ours / flow * 100 if flow else None
         add(f'  flow      taker {taker}s ${flow:,.2f}; reached us ${ours:,.2f} '
-            f'({_fmt(share, ".1f")}%) in {len(side_fills)} fill(s)')
+            f'({_fmt(share, ".1f")}%) in {len(sized)} fill(s)'
+            + (f', plus {dust} dust fill(s) under ${DUST_FILL_USD:.2f}' if dust else ''))
         if not quoted and not side_fills:
             add(f'  not quoted in this window')
             continue
@@ -187,27 +196,28 @@ def report(hours=24.0):
             if top < MIN_TOP_SHARE:
                 warnings.append(f'inner {side} was the best on the book in only {top * 100:.0f}% '
                                 f'of passes -- being out-quoted; lower offset_bp')
-        if quoted and flow >= MIN_FLOW_USD and not side_fills:
+        if quoted and flow >= MIN_FLOW_USD and not sized:
             warnings.append(f'no {side} fills while ${flow:,.0f} of taker {taker}s traded')
 
-        if side_fills:
+        if sized:
             sign = 1 if side == 'bid' else -1       # a rising mid is good for a bid we filled
-            edges = [f['edge_bp'] for f in side_fills if f.get('edge_bp') is not None]
-            parts = [f'edge at fill {_fmt(_mean(edges))}bp']
+            edge = _wmean([(f['edge_bp'], f['quote']) for f in sized
+                           if f.get('edge_bp') is not None])
+            parts = [f'edge at fill {_fmt(edge)}bp']
             net5 = None
             for minutes in MARKOUTS_MIN:
                 drifts = []
-                for f in side_fills:
+                for f in sized:
                     later = mids.at_or_after(f['t'] + minutes * 60)
                     if later is not None and f.get('mid'):
-                        drifts.append(sign * (later - f['mid']) / f['mid'] * 1e4)
-                drift = _mean(drifts)
-                net = None if drift is None or not edges else _mean(edges) + drift
+                        drifts.append((sign * (later - f['mid']) / f['mid'] * 1e4, f['quote']))
+                drift = _wmean(drifts)
+                net = None if drift is None or edge is None else edge + drift
                 if minutes == 5:
                     net5 = net
                 parts.append(f'+{minutes}m drift {_fmt(drift)} net {_fmt(net)}')
-            add('  markout   ' + '   '.join(parts) + '   (bp, + is ours)')
-            if len(side_fills) >= MIN_MARKOUT_FILLS and net5 is not None and net5 < 0:
+            add('  markout   ' + '   '.join(parts) + '   (bp, USD-weighted, + is ours)')
+            if len(sized) >= MIN_MARKOUT_FILLS and net5 is not None and net5 < 0:
                 warnings.append(f'{side} fills are worth {net5:+.2f}bp five minutes later on '
                                 f'average: being picked off; widen offset_bp')
 
