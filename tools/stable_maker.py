@@ -424,8 +424,11 @@ def account_pass(state, cfg, acct, mid):
                'edge_usd': round(edge, 7), 'edge_bp': round(edge / fill['quote'] * 1e4, 3)
                if fill['quote'] else None, **fill}
         _append(FILLS_PATH, row)
-        log(f'fill {fill["side"]} {fill["base"]:.4f} @ {fill["price"]:.7f} '
-            f'edge {row["edge_bp"]}bp')
+        # price is None on a rounding-dust fill where one side is 0.0000000; that must
+        # not raise here, after the row is appended but before state.json is saved, or
+        # every later pass re-appends the same batch.
+        price = f'{fill["price"]:.7f}' if fill['price'] is not None else '-'
+        log(f'fill {fill["side"]} {fill["base"]:.4f} @ {price} edge {row["edge_bp"]}bp')
 
     state['cursors'] = {'payments': pay_cursor, 'transactions': tx_cursor,
                         'trades': trade_cursor}
