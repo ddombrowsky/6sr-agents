@@ -49,12 +49,14 @@ Every team gets the best of ~25 candidate rules, so the best rule's z is inflate
 construction -- with 100+ teams, a handful of |z| > 2.5 appear from pure luck. The
 honest check is the HOLDOUT column: the rule is re-chosen using only the first two-thirds
 of that team's games, then scored on the last third it never saw. A real mispricing keeps
-its sign out of sample; noise keeps it about half the time. The footer counts how many of
-the top findings held, against that coin-flip rate.
+its sign out of sample; noise keeps it about half the time. The table is sorted by |z|
+and hides failed holdouts by default (--all shows them); the footer counts how many of
+all findings held, against that coin-flip rate.
 
 CLI:
     python3 /opt/tools/dk_team_report.py [--update] [--league MLB] [--team NFL:NYG]
                                          [--price open|close] [--min-n N] [--top N]
+                                         [--all]
 """
 import argparse
 import datetime
@@ -367,7 +369,12 @@ HEADER = ('  team      bet  rule                      n wins    exp  resid shrun
           '     roi     z  holdout')
 
 
-def print_report(found, games, price, top):
+def print_report(found, games, price, top, show_all=False):
+    """The ranked table. Sorted by |z| -- how unlikely the result is if the book were
+    right -- rather than by |shrunk|, which is effect size and lets a 13-game rule outrank
+    a 60-game one. Rows whose holdout failed are hidden unless `show_all`; rows with too
+    few games for a holdout ('-') are kept. The footer's held/checked rate is over ALL
+    findings, before hiding, because that rate is the whole noise check."""
     leagues = {}
     for g in games:
         leagues[g['league']] = leagues.get(g['league'], 0) + 1
@@ -376,15 +383,21 @@ def print_report(found, games, price, top):
     print(f'{len(games)} DraftKings-priced games {first}..{last} '
           f'({", ".join(f"{k} {v}" for k, v in sorted(leagues.items()))}), '
           f'priced at the {price}. Units: resid/shrunk in probability points.')
+    rows = sorted(found, key=lambda f: -abs(f['z']))
+    if not show_all:
+        rows = [f for f in rows if (f.get('holdout') or {}).get('held') is not False]
     print(HEADER)
-    for f in found[:top]:
+    for f in rows[:top]:
         print(_row(f))
-    shown = [f for f in found[:top] if f.get('holdout')]
-    held = sum(f['holdout']['held'] for f in shown)
-    if shown:
-        print(f'\nHoldout: {held}/{len(shown)} of these kept their sign on games the rule '
-              f'was not chosen from. Noise alone keeps it about half the time '
-              f'(~{len(shown) / 2:.0f}); well above that is evidence, near it is not.')
+    checked = [f for f in found if f.get('holdout')]
+    held = sum(f['holdout']['held'] for f in checked)
+    if checked:
+        hidden = '' if show_all else (f' The {len(checked) - held} that failed are hidden '
+                                      f'(--all shows them).')
+        print(f'\nSorted by |z|. Holdout: {held}/{len(checked)} findings kept their sign on '
+              f'games the rule was not chosen from; noise alone keeps it about half the '
+              f'time (~{len(checked) / 2:.0f}), so well above that is evidence and near it '
+              f'is not.{hidden}')
     print('back = the book underrates them under that rule; fade = it overrates them '
           '(bet the opponent). Only roi > 0 beats the vig.')
 
@@ -434,6 +447,8 @@ def main(argv=None):
     ap.add_argument('--price', choices=('open', 'close'), default='open')
     ap.add_argument('--min-n', type=int, default=MIN_N)
     ap.add_argument('--top', type=int, default=25)
+    ap.add_argument('--all', action='store_true',
+                    help='also show findings whose holdout failed')
     args = ap.parse_args(argv)
 
     if args.update:
@@ -462,7 +477,7 @@ def main(argv=None):
     elif args.update:
         write_findings(findings(games), 'open')
     if not args.quiet:
-        print_report(found, games, args.price, args.top)
+        print_report(found, games, args.price, args.top, args.all)
     return 0
 
 
