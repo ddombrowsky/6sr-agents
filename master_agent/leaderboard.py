@@ -55,6 +55,26 @@ def borrowed_xlm_for(info):
         return None
 
 
+# The one domain-chosen column. A domain that declares LEADERBOARD_COLUMN and
+# leaderboard_cell(name) (domain.py group 9) gets its own; every other domain keeps
+# BORROWED, which predates the hook and is sdex's.
+EXTRA_HEADER = getattr(DOMAIN, 'LEADERBOARD_COLUMN', None) or 'BORROWED'
+
+
+def extra_cell(name, info):
+    """This row's text for EXTRA_HEADER. Fails open to N/A: read-only reporting."""
+    if EXTRA_HEADER == 'BORROWED':
+        # 0.00 (a real, checked zero) is left distinct from N/A (couldn't say, or this
+        # domain has no such thing) -- collapsing them would hide a state.json read
+        # failure behind what looks like a clean, debt-free strategy.
+        borrowed = borrowed_xlm_for(info)
+        return f'{borrowed:.2f}' if borrowed is not None else 'N/A'
+    try:
+        return str(DOMAIN.leaderboard_cell(name))
+    except Exception:
+        return 'N/A'
+
+
 def replay_blind(state):
     """Strategies whose main.py DOMAIN.importability() reports as not replayable.
 
@@ -102,9 +122,9 @@ def main():
                 score = None       # display-only; the raw -inf still sorts last below
         age_s = monitor.strategy_age_s(info)
         max_score = info.get('max_score')
-        borrowed = borrowed_xlm_for(info)
+        extra = extra_cell(name, info)
         rows.append((name, info.get('status'), info.get('pid'), score, count, age_s,
-                    max_score, borrowed))
+                    max_score, extra))
 
     # The same order monitor.run() ranks on: strategies that have ever acted first (see
     # monitor.IDLE_GRACE_S), then by score, then by action count as a tiebreak.
@@ -113,24 +133,21 @@ def main():
               reverse=True)
 
     name_w = max(len(r[0]) for r in rows) + 2
+    extra_w = max([10, len(EXTRA_HEADER)] + [len(r[7]) for r in rows]) + 2
     header = (f"    {'NAME':<{name_w}}{'STATUS':<10}{'PID':<8}{'SCORE':>16}{'MAX SCORE':>16}"
-              f"{'BORROWED':>12}{'ACTIONS':>10}{'AGE(h)':>9}  {'IDLE'}")
+              f"{EXTRA_HEADER:>{extra_w}}{'ACTIONS':>10}{'AGE(h)':>9}  {'IDLE'}")
     print(header)
     print('-' * len(header))
     rank=0
-    for name, status, pid, score, count, age_s, max_score, borrowed in rows[:30]:
+    for name, status, pid, score, count, age_s, max_score, extra in rows[:30]:
         rank += 1
         score_s = f'{score:.2f}' if score is not None else 'N/A'
         max_score_s = f'{max_score:.2f}' if max_score is not None else 'N/A'
-        # 0.00 (a real, checked zero) is left distinct from N/A (couldn't say, or this
-        # domain has no such thing) -- collapsing them would hide a state.json read
-        # failure behind what looks like a clean, debt-free strategy.
-        borrowed_s = f'{borrowed:.2f}' if borrowed is not None else 'N/A'
         pid_s = str(pid) if pid else '-'
         age_s_str = f'{age_s / 3600:.1f}' if age_s is not None else 'N/A'
         idle_s = 'yes' if name in idle_names else ''
         print(f'{rank:>2}: {name:<{name_w}}{status or "unknown":<10}{pid_s:<8}{score_s:>16}{max_score_s:>16}'
-              f'{borrowed_s:>12}{count:>10}{age_s_str:>9}  {idle_s}')
+              f'{extra:>{extra_w}}{count:>10}{age_s_str:>9}  {idle_s}')
 
     print(f'\nDomain: {DOMAIN.NAME}')
     if obs is not None:

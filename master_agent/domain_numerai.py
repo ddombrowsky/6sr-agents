@@ -370,6 +370,18 @@ def can_execute_live(name):
     return True, ''
 
 
+def _holdout(eng, name):
+    """(genome hash, reference hash, SELECT paired, HOLDOUT paired or None). Raises."""
+    h = eng.genome_hash(domain.STRATEGIES_DIR / name)
+    rh = eng.reference_hash()
+    sel = eng.paired(eng.result(h), eng.result(rh))
+    hold = eng._read_json(eng.holdout_path(h))
+    ref_hold = eng._read_json(eng.holdout_path(rh))
+    hp = eng.paired({**hold, 'status': 'ok'}, {**ref_hold, 'status': 'ok'}) \
+        if hold and ref_hold else None
+    return h, rh, sel, hp
+
+
 def live_track_record(name):
     """Should it go live? Only if its advantage over the template survives on the sealed
     HOLDOUT eras -- the evidence nothing in the loop was allowed to rank on. Fails closed."""
@@ -377,13 +389,7 @@ def live_track_record(name):
     if eng is None:
         return False, 'numerai_engine unavailable'
     try:
-        h = eng.genome_hash(domain.STRATEGIES_DIR / name)
-        rh = eng.reference_hash()
-        sel = eng.paired(eng.result(h), eng.result(rh))
-        hold = eng._read_json(eng.holdout_path(h))
-        ref_hold = eng._read_json(eng.holdout_path(rh))
-        hp = eng.paired({**hold, 'status': 'ok'}, {**ref_hold, 'status': 'ok'}) \
-            if hold and ref_hold else None
+        h, _rh, sel, hp = _holdout(eng, name)
     except Exception as e:
         return False, f'HOLDOUT check failed ({e})'
     if eng.result(h) is None:
@@ -397,6 +403,28 @@ def live_track_record(name):
                        f'(need {HOLDOUT_T_MIN})')
     return True, (f'HOLDOUT {hp["mean_diff"]:+.4f} vs template, t={hp["t"]:.1f} over '
                   f'{hp["eras"]} eras')
+
+
+# leaderboard.py's domain column (domain.py group 9): the HOLDOUT paired advantage over
+# the template and its t, with `pass` on the rows live_track_record would promote. Read-only
+# display -- it never feeds the ranking, which stays on SELECT.
+LEADERBOARD_COLUMN = 'HOLDOUT vs TEMPLATE'
+
+
+def leaderboard_cell(name):
+    eng = _engine()
+    if eng is None:
+        return 'N/A'
+    try:
+        h, rh, _sel, hp = _holdout(eng, name)
+    except Exception:
+        return 'N/A'
+    if h == rh:
+        return '(reference)'
+    if hp is None:
+        return 'pending' if eng.result(h) is not None else '-'
+    ok, _why = live_track_record(name)
+    return f'{hp["mean_diff"]:+.4f} t={hp["t"]:+.1f}' + (' pass' if ok else '')
 
 
 def promotion_sizing(name):
