@@ -61,7 +61,22 @@ SETTLE_INTERVAL = 300      # the 5-minute booking cadence the domain is specifie
 # fixture, an id ESPN dropped -- and asking forever would grow the daemon's per-pass cost
 # without bound as the population ages. Those bets simply stay unsettled and are never
 # scored, which is the honest outcome: nothing happened.
+#
+# The days are counted on the daemon's own clock, not the wall clock: time the daemon was
+# not running does not age a slate. Counting from the game date alone meant a container
+# left stopped for longer than this window stranded every bet open at shutdown, even
+# though each of those games finished normally and ESPN still had the result. That
+# happened -- three 2026-09-07 MLB bets came back from a 16-day outage past the window
+# and had to be settled by hand.
 MAX_SETTLE_AGE_DAYS = 7
+
+# The daemon's clock: when a pass last ran, and the stretches it was down. A gap between
+# passes longer than OUTAGE_GAP_S is recorded as an outage; anything shorter is just the
+# sleep between passes. Outages older than OUTAGE_KEEP_DAYS are dropped -- by then every
+# slate they could overlap has aged out on wall time plus far more than the window.
+CLOCK_PATH = TRADES_DIR / '.dk_settle_clock.json'
+OUTAGE_GAP_S = 3 * SETTLE_INTERVAL
+OUTAGE_KEEP_DAYS = 120
 
 
 # Files in /opt/trades that end in .log but are not a strategy ledger. Two sources:
@@ -87,15 +102,55 @@ def _strategy_names():
     return names
 
 
-def _fresh_enough(slate_date):
-    """Is `slate_date` ('YYYYMMDD') recent enough to still be worth a lookup?"""
+def _load_clock():
+    try:
+        clock = json.loads(CLOCK_PATH.read_text())
+        return {'last_run': float(clock.get('last_run') or 0) or None,
+                'outages': [[float(a), float(b)] for a, b in clock.get('outages', [])]}
+    except Exception:
+        return {'last_run': None, 'outages': []}
+
+
+def _tick_clock(now=None):
+    """Record that a pass is running now, and the outage before it if there was one.
+    Returns the outage list for _fresh_enough(). Never raises: a clock that cannot be
+    written costs only the downtime credit, which degrades to the old wall-clock window."""
+    now = now or time.time()
+    clock = _load_clock()
+    last = clock['last_run']
+    if last and now - last > OUTAGE_GAP_S:
+        clock['outages'].append([last, now])
+        print(f'[dk_settle] was down {round((now - last) / 3600, 1)}h; '
+              f'that time does not age open slates', flush=True)
+    clock['last_run'] = now
+    clock['outages'] = [o for o in clock['outages']
+                        if o[1] >= now - OUTAGE_KEEP_DAYS * 86400]
+    try:
+        tmp = CLOCK_PATH.with_suffix('.tmp')
+        tmp.write_text(json.dumps(clock))
+        os.replace(tmp, CLOCK_PATH)
+    except Exception as e:
+        print(f'[dk_settle] could not write {CLOCK_PATH} ({e})', flush=True)
+    return clock['outages']
+
+
+def _watched_s(since, now, outages):
+    """Seconds between `since` and `now` that the daemon was actually running."""
+    down = sum(max(0.0, min(end, now) - max(start, since)) for start, end in outages)
+    return (now - since) - down
+
+
+def _fresh_enough(slate_date, now=None, outages=()):
+    """Is `slate_date` ('YYYYMMDD') recent enough to still be worth a lookup? Age is
+    measured in daemon-running time since that date, so an outage does not use it up."""
     if not slate_date:
         return True         # unknown date: try today's board and let the lookup miss
     try:
         then = time.mktime(time.strptime(slate_date, '%Y%m%d'))
     except Exception:
         return True
-    return (time.time() - then) <= MAX_SETTLE_AGE_DAYS * 86400
+    now = now or time.time()
+    return _watched_s(then, now, outages) <= MAX_SETTLE_AGE_DAYS * 86400
 
 
 def _results_for(league, slate_date):
@@ -137,6 +192,8 @@ def settle_all():
     strategy's settlement, not the whole pass -- and the boards are fetched once and
     shared across the population.
     """
+    now = time.time()
+    outages = _tick_clock(now)
     pending_by_strategy = {}
     boards = set()
     for name in _strategy_names():
@@ -150,7 +207,7 @@ def settle_all():
         pending_by_strategy[name] = pending
         for info in pending.values():
             league = info.get('league')
-            if league in dk_odds.LEAGUES and _fresh_enough(info.get('slate_date')):
+            if league in dk_odds.LEAGUES and _fresh_enough(info.get('slate_date'), now, outages):
                 boards.add((league, info.get('slate_date')))
 
     results = {}
