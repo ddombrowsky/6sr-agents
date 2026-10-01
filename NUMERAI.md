@@ -381,3 +381,87 @@ Readings:
 
 **Kill criteria: none hit.** 7 min < 20–30 min, 5 GB coexists with everything else,
 and V2/V3 show headroom. Proceed to Phase 1.
+
+---
+
+## Phase 1 — built and running mechanically (2026-10-01); emperor still off
+
+### What exists
+
+- `tools/numerai_engine.py` — the judge. Genome = every `*.py` except `main.py` plus
+  `config.json` minus `name`, hashed and snapshotted to `/opt/numerai_data/genomes/<hash>/`.
+  A queue (`queue/`), a results cache (`results/<hash>.<split>.json`, HOLDOUT in a
+  separate `*.holdout.json`), and a child harness (`--child`) that trains and predicts as
+  `nobody` with the held-out targets file chmod 0600 — verified: a genome that opens it
+  gets `PermissionError`. `--daemon` is the serial evaluator (one heavy job at a time
+  under a file lock). Splits: `full` (train every 4th era; SELECT every 2nd era 588–1000,
+  207 eras; HOLDOUT 1014–1226, 213 eras), `quick` (every 16th / every 8th, ~95 s, for
+  the backtest tool), `smoke` (2+1 eras, for main.py's selfcheck, cached per genome).
+- Score = 1000 + 1000 × (mean − SE) of the per-era paired difference from the pinned
+  template genome of **3·CORR + 15·BMC**. The multipliers are read daily from the live
+  round's payout config (round 1366: corr60 ×3, mmc60 ×15, target `target_ender_60`).
+  Failed genome 900; above the 0.10 CORR plausibility ceiling 500.
+- `master_agent/domain_numerai.py` — the contract wrapper (score_path is a cache lookup;
+  `replay()` queues and returns None rather than evaluating inline; reports print the
+  evaluator queue, per-genome SELECT stats and an aggregate SELECT→HOLDOUT overfitting
+  meter). `PACING`: 2 h cycle, 4 h idle grace (hand-added to `v/env.sh`).
+- `template_repo_numerai/` — `model.py` (example LightGBM + `neutralize` knob, normal
+  equations: ~12 s instead of Phase 0's 7 min), `main.py` (selfcheck, then queue), config.
+- `master-agent.py` — real numerai system/refine/explore prompts, the
+  `backtest_numerai_strategy` tool, model.py-aware config-only nudge and smoke-failure
+  note. `monitor.revert_main_py` now reverts `DOMAIN.REVERT_ON_SMOKE_FAILURE`
+  (numerai: `main.py`, `model.py`; every other domain unchanged).
+- `scripts/numerai_dryrun_cycle.py` — one monitor cycle with the revision budget forced
+  to 0: the whole loop with no LLM and no credits.
+
+### Measured
+
+- Reference (template) full evaluation: **448 s**; SELECT CORR **0.0341**, BMC +0.0005;
+  sealed HOLDOUT CORR 0.0188 (the regime decay Phase 0 predicted).
+- Two credit-free cycles bootstrapped and backfilled 8 seeds and cloned the two leaders
+  by mechanical tweak. First evaluations (SELECT, vs template):
+
+  | genome | corr | bmc | score |
+  |---|---|---|---|
+  | seed, neutralize 0.75 | 0.0298 | +0.0055 | 1043.4 |
+  | seed, neutralize 0.25, colsample 0.197 | 0.0335 | +0.0023 | 1015.7 |
+  | seed (best so far) | 0.0336 | +0.0065 | **1065.1** |
+
+  Overfitting meter after the first two: SELECT +0.0447, HOLDOUT +0.0443, 2/2 hold —
+  neutralization generalizes.
+- Evaluations take 420–750 s depending on genome; with 3 newcomers per 2 h cycle the
+  evaluator keeps up, but a backfill cycle queues ~1 h of work.
+
+### Fixed during bring-up
+
+- **Selfcheck contention:** uncached selfchecks on every strategy start, piled on the
+  evaluator, took 11–74 s and one hit the 90 s limit, failing a good genome. Now cached
+  per genome hash (timeouts not cached), smoke split 2+1 eras, 100 s limit.
+- **Smoke runs queued evaluations:** a scratch `smoketest_*` run queued a genome that was
+  then reverted, costing the evaluator 10 min. `request()` now ignores `smoketest_*`.
+
+### First real glm-5.3-flash revision (throwaway clone `revtest_glm01`)
+
+It worked the way the prompt intends: read the engine and the parent's results, wrote a
+rank-averaged four-target LightGBM ensemble with neutralization and a self-imposed
+`fit_deadline_s` fallback, smoke-tested it with its own driver, ran the backtest
+(quick: corr 0.0280, bmc +0.0048, paired metric diff +0.048 over 52 eras), then tried
+neutralize 0.9. Two problems:
+
+- **It read the sealed HOLDOUT** (`results/<parent>.full.holdout.json`). The child
+  sandbox protects targets at evaluation time only; the revision agent is root and can
+  read anything. The prompt now forbids it explicitly, but HOLDOUT is sealed by
+  convention against the revision agent. Numerai's live scores (Phase 2) are the only
+  un-gameable check.
+- **Revisions are slow**: each backtest call waits behind the evaluator's current job
+  (up to ~12 min), so a revision with two backtests takes 20–30 min of wall clock. Not a
+  credit cost, but it stretches cycles.
+
+### Next
+
+1. Turn the emperor on (`rm v/emperor.sh.UNMANAGED`) — this starts spending credits:
+   ~3 glm revisions per 2 h cycle.
+2. Watch for: revision quality, the SELECT→HOLDOUT meter as LLM genomes appear, budget
+   timeouts from ensembles, credit exhaustion (revisions then silently fall back to
+   mechanical tweaks).
+3. Phase 2 (submissions, no-stake key) once a genome clears HOLDOUT clearly.

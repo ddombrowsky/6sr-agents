@@ -1,37 +1,48 @@
 #!/usr/bin/env python3
-"""The Numerai Classic tournament domain -- STEP 1 STUB. See NUMERAI.md.
+"""The Numerai Classic tournament domain. See NUMERAI.md before changing anything here.
 
-WHAT THIS IS TODAY
-==================
-A contract-conformant placeholder that exists so `./create.sh numerai` can bootstrap a
-container (create.sh refuses a domain with no module and no template repo) in which
-NUMERAI.md's Phase 0 -- download the data, build the cache, time a baseline fit -- can
-run against the real image, the real venv and the real disk.
+THE GAME
+========
+A strategy's genome is model.py -- `fit(X, y, eras, config, data=None)` and `predict(model,
+X, eras, config)` -- plus any other *.py beside it (except main.py) and config.json. The
+judge is /opt/tools/numerai_engine.py; this module is the thin contract wrapper around
+it, the same relationship domain_forecast.py has to forecast_engine.py.
 
-It deliberately cannot run the loop. `observe()` always returns None, so monitor.py
-prints OBSERVE_FAILURE_NOTE and sleeps every cycle: no bootstrap spawns, no clones, no
-revision calls, no credits spent on the revision model. That is the honest answer while
-there is no judge: the scoring engine (tools/numerai_engine.py) and the evaluator daemon
-do not exist yet, and a population ranked on nothing would be culled on tiebreaks and
-revised against an sdex-flavoured prompt (master-agent.py has no numerai prompt yet).
+  * A single evaluator daemon (`numerai_engine.py --daemon`, kept alive by
+    ensure_background_jobs) trains each genome on every 4th training era and predicts
+    held-out validation eras, one genome at a time, as an unprivileged user that cannot
+    read the held-out targets. ~6 minutes per genome.
+  * score_path() is a cache lookup by genome hash. Score is a property of the GENOME, not
+    of elapsed time: an unrevised clone inherits its parent's score instantly, and age
+    buys nothing. Not evaluated yet = STARTING_SCORE.
+  * The score is a lower confidence bound on the paired per-era difference, against the
+    pinned template genome, of CORR_MULT * CORR + MMC_MULT * BMC on the SELECT eras --
+    the live round's payout multipliers, with BMC standing in for MMC. See the engine
+    docstring.
+  * HOLDOUT (the most recent validation eras) is scored at evaluation time but written
+    to a separate file. Nothing ranks on it; report_experiments() prints it only as an
+    aggregate overfitting meter, and it is the bar a strategy will have to clear for
+    promotion in Phase 2.
 
-Every other member is the money-free answer domain_null/domain_forecast give, and none
-of them is ever reached while observe() is None. Phase 1 replaces observe(), score(),
-score_path(), replay(), the config members and the reports; the live members stay
-closed until Phase 2 (submissions, no-stake API key).
+ACTIVITY
+========
+activity(name) counts completed evaluations of a strategy's genomes (one JSON line each,
+written by the engine to /opt/trades/<name>.log). "Idle" therefore means "no genome of
+mine has finished evaluating", which after IDLE_GRACE_S means the queue is stuck or the
+genome never got queued -- both worth demoting.
 
-THE GAME, WHEN IT EXISTS
-========================
-A strategy's genome is model.py -- `fit(X, y, eras, config)` and `predict(model, X,
-eras)` -- plus config.json. A single evaluator (not the strategy) trains it on TRAIN
-eras and scores it on held-out SELECT eras by per-era BMC against Numerai's published
-benchmark; a sealed HOLDOUT split is scored only at promotion. Score is a property of
-the genome hash, not of elapsed time. See NUMERAI.md "Design problem 1/2".
+NO MONEY, NO SUBMISSIONS YET
+============================
+Phase 2 adds daily self-hosted submissions of the promoted genome to a Numerai model slot,
+with a no-stake API key. Until then live_enabled()/can_execute_live() are False and
+caps() is None, exactly like domain_forecast.
 
 Select it with DOMAIN=numerai.
 """
 import json
 import os
+import random
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -39,47 +50,76 @@ import domain
 
 NAME = 'numerai'
 
-# Overridable for the same reason domain_forecast's is: selftest and scratch runs. Read by
-# create.sh out of this file's source with a regex, so keep the literal on this line.
+# Read by create.sh out of this file's source with a regex: keep the literal on this line.
 TEMPLATE_REPO = os.environ.get('NUMERAI_TEMPLATE_REPO', 'file:///opt/template_repo_numerai')
 
 STARTING_SCORE = 1000.0
 
-# Where the engine will keep the int8 data cache and the per-genome score cache: in /opt
-# but outside every watched repo (/opt/master_agent, /opt/tools) and every strategy
-# directory, like /opt/stable/. Nothing reads it yet; named here so Phase 0's spike and
-# Phase 1's engine agree on one place.
-DATA_DIR = Path(os.environ.get('NUMERAI_DATA_DIR', '/opt/numerai_data'))
+# How fast this domain wants to be run (domain.py group 8; written into v/env.sh by
+# create.sh only). One evaluation is ~6 minutes and a cycle provisions three newcomers, so
+# a 2h cycle keeps the evaluator about a sixth busy and leaves room for revision tool
+# calls, which take the same lock. Revisions also spend LLM credits (glm-5.3-flash:cloud)
+# three times a cycle, which is the other reason not to run hourly.
+PACING = {
+    'CYCLE_SLEEP': '7200',
+    'IDLE_GRACE_S': '14400',
+}
 
-# Placeholder. In Phase 1 this is sized from the evaluator's measured time per genome and
-# the expected queue depth -- a strategy waiting for its first evaluation sits at
-# STARTING_SCORE with no evidence, and must not be rank-culled for that. Kept at the
-# value every domain shared before RANK_GRACE_S became domain-owned until there is a
-# measurement to replace it with.
-RANK_GRACE_S = 3 * 3600
+# A newcomer has a score as soon as its genome's evaluation lands -- normally within one
+# cycle, unless the queue is backed up. Two cycles of protection is enough to cover a
+# backlog without exempting anyone from the cull for long.
+RANK_GRACE_S = 2 * 7200
 
-# No money exists in this domain until Phase 3 (staking), and Phase 2's submissions go
-# through tools/ behind live_enabled()/can_execute_live(), never through a smoke run.
 SMOKE_ENV = {}
 
-OBSERVE_FAILURE_NOTE = ('numerai domain is a step-1 stub: no scoring engine yet '
-                        '(NUMERAI.md Phase 1), so the loop is idling on purpose')
+# Optional (monitor.revert_main_py): the genome lives in model.py, so a revision that
+# fails the smoke test -- usually because main.py's selfcheck could not fit/predict with
+# it -- must have model.py rolled back too, not just main.py.
+REVERT_ON_SMOKE_FAILURE = ('main.py', 'model.py')
+
+OBSERVE_FAILURE_NOTE = 'numerai data cache or engine unavailable'
 
 REPLAY_DAYS = 1
-REPLAY_WINDOW = 'held-out Numerai validation eras (not implemented yet)'
+REPLAY_WINDOW = 'held-out Numerai validation eras (SELECT split)'
+
+# The knobs the template's model.py reads, and what seed/tweak may set them to. A
+# revision may add any other key; these are only the ones the loop itself can mutate.
+TARGET_CHOICES = ('target', 'target_victor_60', 'target_xerxes_60', 'target_teager2b_60')
+NEUTRALIZE_RANGE = (0.0, 1.0)
+COLSAMPLE_RANGE = (0.02, 0.5)
 
 
 @dataclass
 class Observation:
-    """Which data version and round the engine is on. Unused until Phase 1."""
     data_version: str = 'v5.3'
-    round_number: int = 0
+    queued: int = 0
+    reference: str = ''
 
+
+def _engine():
+    try:
+        if '/opt/tools' not in sys.path:
+            sys.path.append('/opt/tools')
+        import numerai_engine
+        return numerai_engine
+    except Exception as e:
+        print(f'numerai_engine unavailable ({e})')
+        return None
+
+
+# --------------------------------------------------------------------- criterion 1
 
 def observe():
-    """Always None: see the module docstring. This is the switch that keeps the loop
-    idle until the engine exists -- replacing it is Phase 1's first change, not a fix."""
-    return None
+    eng = _engine()
+    if eng is None:
+        return None
+    ok, why = eng.ready()
+    if not ok:
+        print(why)
+        return None
+    st = eng.status()
+    return Observation(data_version=eng.manifest().get('version', 'v5.3'),
+                       queued=st['queued'], reference=st['reference'] or '')
 
 
 def observe_population(obs, state):
@@ -87,16 +127,17 @@ def observe_population(obs, state):
 
 
 def encode_observation(obs):
-    return json.dumps({'data_version': obs.data_version, 'round_number': obs.round_number})
+    return json.dumps({'data_version': obs.data_version, 'queued': obs.queued,
+                       'reference': obs.reference})
 
 
 def decode_observation(text):
     if not text:
         return None
     try:
-        data = json.loads(text)
-        return Observation(data_version=str(data['data_version']),
-                           round_number=int(data['round_number']))
+        d = json.loads(text)
+        return Observation(data_version=str(d['data_version']), queued=int(d['queued']),
+                           reference=str(d.get('reference', '')))
     except Exception:
         return None
 
@@ -104,18 +145,35 @@ def decode_observation(text):
 def observation_line(obs):
     if obs is None:
         return 'No observation for this cycle.\n'
-    return (f'Numerai data version {obs.data_version}, round {obs.round_number}. '
-            f'There is no price in this domain.\n')
+    return (f'Numerai data {obs.data_version}; {obs.queued} genome(s) waiting for '
+            f'evaluation. There is no price in this domain.\n')
+
+
+def _score_genome(h):
+    eng = _engine()
+    if eng is None or not h:
+        return None
+    return eng.score(eng.result(h))[0]
 
 
 def score(state_dict, obs):
-    """No judge yet, so nothing a strategy wrote can be believed. STARTING_SCORE for
-    everyone, and say so."""
-    return STARTING_SCORE, ['numerai engine not built']
+    """Fallback only: score_path() is authoritative. Reads the genome hash main.py wrote
+    and scores THAT from the engine's cache -- never a number the strategy wrote."""
+    s = _score_genome(state_dict.get('genome'))
+    if s is None:
+        return STARTING_SCORE, ['genome']
+    return s, []
 
 
 def score_path(strategy_path, obs):
-    return None
+    eng = _engine()
+    if eng is None:
+        return None
+    try:
+        return eng.score(eng.result(eng.genome_hash(strategy_path)))[0]
+    except Exception as e:
+        print(f'could not score {strategy_path}: {e}')
+        return None
 
 
 def activity_log_path(name):
@@ -123,24 +181,77 @@ def activity_log_path(name):
 
 
 def activity(name):
-    return 0, 0.0, 0.0
+    path = activity_log_path(name)
+    if not path.exists():
+        return 0, 0.0, 0.0
+    count, first, last = 0, 0.0, 0.0
+    try:
+        for line in path.read_text().splitlines():
+            try:
+                ts = json.loads(line).get('timestamp', 0.0)
+            except Exception:
+                continue
+            count += 1
+            first = first or ts
+            last = ts
+    except Exception:
+        pass
+    return count, first, last
 
 
 def config_signature(state_entry):
-    """Phase 1: the genome hash (model.py + config.json). Unscored until then."""
-    return None
+    """The genome hash: two strategies are the same strategy exactly when their model
+    code and config (name aside) are byte-identical."""
+    eng = _engine()
+    if eng is None:
+        return None
+    try:
+        return eng.genome_hash(state_entry['path'])
+    except Exception:
+        return None
 
+
+# --------------------------------------------------------------------- criterion 2
 
 def replay(strategy_dir):
-    return None
+    """The genome's cached evaluation, or None while it has not run yet -- in which case
+    it is queued right now, so the evaluator starts on it before main.py even starts.
+
+    monitor.py calls this synchronously while provisioning, twice per newcomer, so it
+    must never evaluate inline: that would be ~6 minutes per call. None is the
+    contract's fail-open "could not be measured", and main.py's selfcheck has already
+    stood in for "does this genome run at all" by then.
+    """
+    eng = _engine()
+    if eng is None:
+        return None
+    try:
+        h = eng.genome_hash(strategy_dir)
+        res = eng.result(h)
+        if res is None:
+            eng.request(Path(strategy_dir).name, strategy_dir)
+            return None
+        if res.get('status') != 'ok':
+            return {'trades': 0, 'beats_null': False, 'null_pct': 0.0, 'raw': res}
+        rh = eng.reference_hash()
+        p = eng.paired(res, eng.result(rh) if rh else None)
+        return {'trades': len(res.get('eras', [])),
+                'beats_null': bool(p and p['lcb'] > 0),
+                'null_pct': round(100 * p['mean_diff'], 3) if p else 0.0,
+                'raw': {k: res.get(k) for k in ('status', 'mean_corr', 'mean_bmc')}}
+    except Exception as e:
+        print(f'  numerai replay unavailable ({e}); not gating on it')
+        return None
 
 
 def importability(source_or_path):
     return None
 
 
+# --------------------------------------------------------------------- criterion 4
+
 def live_enabled():
-    return False, 'numerai domain is a stub: submissions are Phase 2 (NUMERAI.md)'
+    return False, 'numerai submissions are Phase 2 (NUMERAI.md); nothing is submitted yet'
 
 
 def caps():
@@ -148,7 +259,7 @@ def caps():
 
 
 def can_execute_live(name):
-    return False, 'numerai domain is a stub: submissions are Phase 2 (NUMERAI.md)'
+    return False, 'numerai submissions are Phase 2 (NUMERAI.md); nothing is submitted yet'
 
 
 def promotion_sizing(name):
@@ -163,15 +274,41 @@ def retire_live(old_name):
     return True, []
 
 
-def normalize_config(cfg_path, name):
+# --------------------------------------------------------------------- criterion 6
+
+def _load(cfg_path):
     try:
         cfg = json.load(open(cfg_path))
+        return cfg if isinstance(cfg, dict) else None
     except Exception:
-        return False
-    if not isinstance(cfg, dict) or cfg.get('name') == name:
-        return False
-    cfg['name'] = name
+        return None
+
+
+def _save(cfg_path, cfg):
     json.dump(cfg, open(cfg_path, 'w'), indent=2)
+
+
+def _known_targets():
+    eng = _engine()
+    m = eng.manifest() if eng else None
+    return set(m['targets']) if m else set(TARGET_CHOICES)
+
+
+def normalize_config(cfg_path, name):
+    cfg = _load(cfg_path)
+    if cfg is None:
+        return False
+    filled = {}
+    if cfg.get('name') != name:
+        filled['name'] = name
+    if 'target' not in cfg:
+        filled['target'] = 'target'
+    if not filled:
+        return False
+    cfg.update(filled)
+    _save(cfg_path, cfg)
+    print(f'  filled config keys for {name}: '
+          f'{", ".join(f"{k}={v!r}" for k, v in filled.items())}')
     return True
 
 
@@ -180,31 +317,87 @@ def sanitize_config(cfg_path, obs=None):
 
 
 def repair_config(cfg_path, name, obs):
-    return []
+    """Fix the two knobs the engine itself reads or the template interprets: an unknown
+    training target fails every evaluation, and a neutralization proportion outside
+    [0, 1] is not neutralization."""
+    cfg = _load(cfg_path)
+    if cfg is None:
+        return []
+    repairs = []
+    if cfg.get('target', 'target') not in _known_targets():
+        repairs.append(f'target {cfg.get("target")!r} -> \'target\' (not a cached target)')
+        cfg['target'] = 'target'
+    if 'neutralize' in cfg:
+        try:
+            v = float(cfg['neutralize'])
+            ok = NEUTRALIZE_RANGE[0] <= v <= NEUTRALIZE_RANGE[1]
+        except (TypeError, ValueError):
+            ok = False
+        if not ok:
+            repairs.append(f'neutralize {cfg["neutralize"]!r} -> 0.0 (outside [0, 1])')
+            cfg['neutralize'] = 0.0
+    if repairs:
+        _save(cfg_path, cfg)
+        for line in repairs:
+            print(f'  repaired config for {name}: {line}')
+    return repairs
 
 
 def config_is_sane(cfg, name, obs):
-    return isinstance(cfg.get('name'), str) and cfg['name'] == name
+    if not isinstance(cfg.get('name'), str) or cfg['name'] != name:
+        return False
+    if cfg.get('target', 'target') not in _known_targets():
+        return False
+    try:
+        v = float(cfg.get('neutralize', 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return False
+    return NEUTRALIZE_RANGE[0] <= v <= NEUTRALIZE_RANGE[1]
 
 
 def inject_experiments(cfg_path, obs):
-    return False
+    """Mechanical novelty for template spawns: a coin flip at training on one of the
+    alternative 60-day targets Numerai's own target-ensemble notebook uses."""
+    cfg = _load(cfg_path)
+    if cfg is None or cfg.get('target', 'target') != 'target' or random.random() >= 0.5:
+        return False
+    cfg['target'] = random.choice(TARGET_CHOICES[1:])
+    _save(cfg_path, cfg)
+    print(f'  seeded target={cfg["target"]}')
+    return True
 
 
 def seed_config(cfg_path, name, obs):
-    normalize_config(cfg_path, name)
+    cfg = _load(cfg_path) or {}
+    lgbm = dict(cfg.get('lgbm') or {})
+    lgbm['colsample_bytree'] = round(random.uniform(0.05, 0.2), 3)
+    cfg.update({'name': name, 'lgbm': lgbm,
+                'neutralize': round(random.choice([0.0, 0.25, 0.5, 0.75]), 2)})
+    cfg.setdefault('target', 'target')
+    _save(cfg_path, cfg)
 
 
 def tweak_config(parent_cfg_path, new_cfg_path, new_name):
+    cfg = _load(parent_cfg_path)
+    if cfg is None:
+        print(f'  could not read parent config {parent_cfg_path}')
+        return False
     try:
-        cfg = json.load(open(parent_cfg_path))
-    except Exception as e:
-        print(f'  could not read parent config {parent_cfg_path}: {e}')
-        return False
-    if not isinstance(cfg, dict):
-        return False
+        n = float(cfg.get('neutralize', 0.0) or 0.0)
+    except (TypeError, ValueError):
+        n = 0.0
+    cfg['neutralize'] = round(min(NEUTRALIZE_RANGE[1],
+                                  max(NEUTRALIZE_RANGE[0], n + random.uniform(-0.1, 0.1))), 3)
+    lgbm = cfg.get('lgbm')
+    if isinstance(lgbm, dict):
+        try:
+            c = float(lgbm.get('colsample_bytree', 0.1))
+            lgbm['colsample_bytree'] = round(min(COLSAMPLE_RANGE[1], max(
+                COLSAMPLE_RANGE[0], c * random.uniform(0.8, 1.25))), 4)
+        except (TypeError, ValueError):
+            pass
     cfg['name'] = new_name
-    json.dump(cfg, open(new_cfg_path, 'w'), indent=2)
+    _save(new_cfg_path, cfg)
     return True
 
 
@@ -217,15 +410,59 @@ def prepare_smoke_config(cfg, obs):
 
 
 def check_smoke_state(raw, cfg, obs):
-    return True, 'numerai stub: nothing to check'
+    """main.py runs numerai_engine.selfcheck() -- the genome's own fit() and predict()
+    on a few thousand rows -- before its first state.json. A genome that cannot train
+    or predict fails here rather than costing an evaluation slot."""
+    verdict = raw.get('selfcheck')
+    detail = raw.get('selfcheck_detail', '')
+    if verdict == 'ok':
+        return True, f'selfcheck ok ({detail})'
+    if verdict is None:
+        return False, 'main.py never ran the genome selfcheck'
+    return False, f'genome selfcheck failed: {detail}'
 
 
 def cleanup_scratch(scratch_name):
     activity_log_path(scratch_name).unlink(missing_ok=True)
 
 
+# --------------------------------------------------------------- criterion 5 reports
+
 def report_activity(performances, limit=None):
-    pass
+    eng = _engine()
+    if eng is None:
+        return
+    rh = eng.reference_hash()
+    ref = eng.result(rh) if rh else None
+    st = eng.status()
+    print(f'Numerai evaluator: {st["queued"]} queued; reference {rh or "not pinned"} '
+          f'({st["reference_status"] or "not evaluated"}); payout weights '
+          f'corr x{st["weights"]["corr"]}, mmc x{st["weights"]["mmc"]}')
+    if ref and ref.get('status') == 'ok':
+        print(f'  template on SELECT: corr {ref["mean_corr"]:.4f}, bmc {ref["mean_bmc"]:+.4f}')
+    rows = []
+    for name, _s in performances[:limit]:
+        path = domain.STRATEGIES_DIR / name
+        try:
+            h = eng.genome_hash(path)
+        except Exception:
+            continue
+        res = eng.result(h)
+        if res is None:
+            rows.append(f'  {name} [{h}]: queued')
+            continue
+        if res.get('status') != 'ok':
+            rows.append(f'  {name} [{h}]: {res.get("status")} -- {str(res.get("reason"))[:160]}')
+            continue
+        p = eng.paired(res, ref)
+        extra = (f', vs template {p["mean_diff"]:+.4f} (t {p["t"]:+.1f}, '
+                 f'dCORR {p["corr_diff"]:+.4f}, dBMC {p["bmc_diff"]:+.4f})') if p else ''
+        rows.append(f'  {name} [{h}]: corr {res["mean_corr"]:.4f}, bmc '
+                    f'{res["mean_bmc"]:+.4f}, {res.get("wall_s")}s{extra}')
+    if rows:
+        print('Numerai genomes (SELECT eras):')
+        for r in rows:
+            print(r)
 
 
 def stuck_report(performances, state, obs):
@@ -237,21 +474,98 @@ def report_regime(obs):
 
 
 def report_experiments():
-    pass
+    """The overfitting meter: across every evaluated genome that beats the template on
+    SELECT, does the advantage survive on the sealed HOLDOUT? Aggregate only -- per-
+    strategy HOLDOUT numbers are not printed, because this log feeds the emperor and the
+    point of a holdout is that nothing optimizes against it."""
+    eng = _engine()
+    if eng is None:
+        return
+    rh = eng.reference_hash()
+    if not rh:
+        return
+    ref_sel = eng.result(rh)
+    ref_hold = eng._read_json(eng.holdout_path(rh))
+    if not ref_sel or not ref_hold:
+        return
+    sel_diffs, hold_diffs = [], []
+    for p in eng.RESULTS_DIR.glob('*.full.json'):
+        res = eng._read_json(p)
+        if not res or res.get('status') != 'ok' or res.get('hash') == rh:
+            continue
+        sp = eng.paired(res, ref_sel)
+        hold = eng._read_json(eng.holdout_path(res['hash']))
+        if not sp or not hold or sp['lcb'] <= 0:
+            continue
+        hp = eng.paired({**hold, 'status': 'ok'}, {**ref_hold, 'status': 'ok'})
+        if hp:
+            sel_diffs.append(sp['mean_diff'])
+            hold_diffs.append(hp['mean_diff'])
+    if sel_diffs:
+        n = len(sel_diffs)
+        print(f'Overfitting meter: {n} genome(s) beat the template on SELECT by '
+              f'{sum(sel_diffs) / n:+.4f} on average; on the sealed HOLDOUT the same genomes '
+              f'average {sum(hold_diffs) / n:+.4f}, and {sum(d > 0 for d in hold_diffs)}/{n} '
+              f'still beat it there.')
 
 
 def report_live(live_name):
     pass
 
 
+def _pid_alive():
+    eng = _engine()
+    if eng is None:
+        return False
+    try:
+        pid = int(eng.PID_FILE.read_text().strip())
+        os.kill(pid, 0)
+        return 'numerai_engine' in Path(f'/proc/{pid}/cmdline').read_bytes().decode(
+            'utf-8', 'replace')
+    except Exception:
+        return False
+
+
 def ensure_background_jobs():
-    pass
+    """Keep the one evaluator daemon alive. Started detached (own session) so a TERM to
+    monitor's process group does not kill an evaluation halfway."""
+    if _pid_alive():
+        return
+    eng = _engine()
+    if eng is None:
+        return
+    import subprocess
+    eng.DATA_DIR.mkdir(parents=True, exist_ok=True)
+    logf = open(eng.LOG_FILE, 'a')
+    proc = subprocess.Popen([eng.PYTHON, '-u', '/opt/tools/numerai_engine.py', '--daemon'],
+                            stdout=logf, stderr=subprocess.STDOUT, preexec_fn=os.setsid)
+    eng.PID_FILE.write_text(str(proc.pid))
+    print(f'Started numerai evaluator (pid {proc.pid}) -> {eng.LOG_FILE}')
 
 
 def background_jobs_alive():
-    return True
+    return _pid_alive()
 
+
+# --------------------------------------------------------------------- group 7
 
 def prompt_facts():
-    return {'starting_score': STARTING_SCORE,
-            'null_baseline': "Numerai's published benchmark model (BMC = 0)"}
+    eng = _engine()
+    w = eng.weights() if eng else {'corr': 3.0, 'mmc': 15.0, 'target': 'target_ender_60'}
+    ref = None
+    if eng:
+        rh = eng.reference_hash()
+        ref = eng.result(rh) if rh else None
+    return {
+        'starting_score': STARTING_SCORE,
+        'score_scale': eng.SCORE_SCALE if eng else 1000.0,
+        'corr_mult': w['corr'],
+        'mmc_mult': w['mmc'],
+        'payout_target': w.get('target', 'target_ender_60'),
+        'eval_timeout_s': eng.EVAL_TIMEOUT_S['full'] if eng else 1800,
+        'plausible_corr_ceiling': eng.PLAUSIBLE_CORR_CEILING if eng else 0.10,
+        'template_corr': (ref or {}).get('mean_corr'),
+        'template_bmc': (ref or {}).get('mean_bmc'),
+        'null_baseline': ("the template genome (Numerai's example LightGBM model, which "
+                          "scores BMC ~0 because it is essentially Numerai's own benchmark)"),
+    }

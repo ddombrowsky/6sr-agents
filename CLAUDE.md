@@ -204,11 +204,15 @@ Everything that *is* about a specific way of making money sits behind one module
   `selftest_domain.py`'s differential tests pin `domain_null.py`'s exact behaviour as the
   minimal contract-conformance reference.
 - `master_agent/domain_numerai.py` — the Numerai Classic tournament (`DOMAIN=numerai`,
-  seeds from `template_repo_numerai`, whose genome is `model.py`'s `fit`/`predict`). **A
-  step-1 stub**: it satisfies the contract so `./create.sh --model glm numerai` can build
-  a container for `NUMERAI.md`'s Phase 0, but `observe()` always returns None, so the loop
-  idles (no spawns, no revisions, no credits spent) until the scoring engine exists. Read
-  `NUMERAI.md` before changing it.
+  seeds from `template_repo_numerai`). The genome is `model.py`'s `fit`/`predict` (every
+  `*.py` except `main.py`, plus `config.json`); the judge is `tools/numerai_engine.py`,
+  whose `--daemon` (kept alive by `ensure_background_jobs`) evaluates one genome at a time
+  in a child process run as `nobody`, which cannot read the chmod-0600 held-out targets.
+  Score is a cache lookup by genome hash: a lower confidence bound on the paired per-era
+  difference from the pinned template genome of `3·CORR + 15·BMC` (the live round's
+  payout multipliers, re-read daily) on SELECT eras; HOLDOUT is sealed. main.py only runs
+  a selfcheck (what the smoke test checks) and queues its genome. Data cache and results
+  live in `/opt/numerai_data/`. No submissions until Phase 2. Read `NUMERAI.md` first.
 - `master_agent/selftest_domain.py` — run this after touching any of the above. It loads
   the pre-refactor `monitor.py` out of git and requires the new domain members to give the
   same answers, so a behaviour change cannot pass unnoticed.

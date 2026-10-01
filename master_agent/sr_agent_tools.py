@@ -376,6 +376,24 @@ def backtest_forecast_strategy(strategy_path: str, n: int = 2000) -> str:
         return f'error: {type(e).__name__}: {e}'
 
 
+def backtest_numerai_strategy(strategy_path: str) -> str:
+    """QUICK evaluation of a numerai strategy, paired against the template genome.
+
+    The numerai-domain analogue of backtest_strategy. Runs the genome's own fit() and
+    predict() through /opt/tools/numerai_engine.py on the quick split (every 16th
+    training era, every 8th selection era) as an unprivileged user, and scores it the
+    way the domain does: per-era CORR and BMC, combined with the live payout multipliers,
+    minus the template's on the same eras. Synchronous and slow (~1.5-2 min, plus any
+    wait for the evaluator daemon's current job), which is why it is one call per real
+    change. Imported lazily for the same reason backtest_strategy is.
+    """
+    try:
+        from numerai_engine import backtest
+        return json.dumps(backtest(strategy_path))
+    except Exception as e:
+        return f'error: {type(e).__name__}: {e}'
+
+
 def backtest_yield_strategy(strategy_path: str) -> str:
     """Replay a yield-allocation strategy over the recorded venue rate history.
 
@@ -648,6 +666,7 @@ TOOLS = {
     'get_news_sentiment': get_news_sentiment,
     'backtest_strategy': backtest_strategy,
     'backtest_forecast_strategy': backtest_forecast_strategy,
+    'backtest_numerai_strategy': backtest_numerai_strategy,
     'backtest_yield_strategy': backtest_yield_strategy,
     'backtest_maker_strategy': backtest_maker_strategy,
     'sweep_maker_config': sweep_maker_config,

@@ -2,6 +2,7 @@
   "name": "template_agent",
   "schema_version": 1,
   "target": "target",
+  "neutralize": 0.0,
   "lgbm": {
     "n_estimators": 2000,
     "learning_rate": 0.01,

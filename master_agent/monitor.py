@@ -726,12 +726,19 @@ def revert_main_py(strategy_dir, before_head, name):
     Reverts to the commit the clone started at rather than HEAD, since the model may
     have already committed the broken main.py onto its own branch.
     """
-    _git(strategy_dir, 'stash', 'push', '--', 'main.py')
-    r = _git(strategy_dir, 'checkout', before_head, '--', 'main.py')
+    # Which files a failed gate rolls back is the domain's call: for most domains main.py
+    # IS the strategy, but where the logic lives elsewhere (numerai's model.py) restoring
+    # only main.py would leave the broken code in place to be started anyway.
+    paths = [p for p in getattr(DOMAIN, 'REVERT_ON_SMOKE_FAILURE', ('main.py',))
+             if _git(strategy_dir, 'cat-file', '-e', f'{before_head}:{p}').returncode == 0]
+    # Never an empty list: `git stash push --` with no paths stashes the whole tree.
+    paths = paths or ['main.py']
+    _git(strategy_dir, 'stash', 'push', '--', *paths)
+    r = _git(strategy_dir, 'checkout', before_head, '--', *paths)
     if r.returncode != 0:
-        print(f'Could not restore main.py for {name}: {r.stderr.strip()}')
+        print(f'Could not restore {", ".join(paths)} for {name}: {r.stderr.strip()}')
         return False
-    print(f"Restored {name}'s main.py to its parent's version")
+    print(f"Restored {name}'s {', '.join(paths)} to its parent's version")
     return True
 
 # Files a strategy rewrites constantly at runtime, which must never be committed:
