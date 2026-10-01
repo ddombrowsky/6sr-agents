@@ -34,11 +34,13 @@ genome never got queued -- both worth demoting.
 LIVE = SUBMITTING, UNSTAKED (Phase 2)
 ====================================
 Promotion (monitor.py's usual path) makes a strategy "live"; the evaluator daemon then
-submits that genome's predictions to Numerai's model slot (numerai_engine.MODEL_SLOT,
-`6sr_evolved`) once per round, trained on every 8th era of all resolved data. The bar
-for promotion is live_track_record(): beating the template on the sealed HOLDOUT by
-HOLDOUT_T_MIN standard errors. No money moves: the API key is refused if it has any
-staking scope. live_enabled() honours domain.live_switch() like every other domain.
+submits live_slate() once per round: the leader to `6sr_evolved`, the next two genomes
+that clear the same bar to `6sr_evolved_2/_3`, and the pinned template to `6sr_template`
+as a live baseline -- each trained on every 8th era of all resolved data. The bar is
+live_track_record(): beating the template on the sealed HOLDOUT by HOLDOUT_T_MIN
+standard errors. No money moves: the API key is refused if it has any staking scope.
+live_enabled() honours domain.live_switch() like every other domain, and every slot
+stops with the leader's live.flag.
 
 Select it with DOMAIN=numerai.
 """
@@ -253,8 +255,9 @@ def importability(source_or_path):
 
 # --------------------------------------------------------------------- criterion 4
 #
-# Phase 2: "live" means the evaluator daemon submits the promoted genome's predictions to
-# Numerai's MODEL_SLOT once per round (numerai_engine.submit_round). Unstaked. The cap is
+# Phase 2: "live" means the evaluator daemon submits live_slate() -- the promoted leader,
+# the next promotable genomes and the template baseline, each to its own Numerai slot --
+# once per round (numerai_engine.submit_slate). Unstaked. The cap is
 # the API key itself: numerai_engine.key_check refuses any key with a staking scope, so
 # nothing in this container can move NMR however its code is edited -- the venue enforces
 # it, not this file.
@@ -269,6 +272,63 @@ MIN_LIVE_AGE_S = 0
 # HOLDOUT is the only out-of-sample evidence there is, and Phase 0 showed a genome that
 # won on older eras and lost on the newest ones.
 HOLDOUT_T_MIN = 2.0
+
+
+# Which genomes the daemon submits each round, to which Numerai slots (all Classic, all
+# unstaked, all created on the account). The leader is monitor.py's promoted strategy;
+# the RANK slots take the next best tracked strategies that clear the same promotion bar
+# (live_track_record), one distinct genome per slot; the BASELINE slot always gets the
+# pinned template genome, so "does evolution beat the starting point" can be answered on
+# Numerai's own resolved scores, not only on HOLDOUT. A rank slot with no qualifying
+# genome simply sits out that round.
+LEADER_SLOT = '6sr_evolved'
+RANK_SLOTS = ('6sr_evolved_2', '6sr_evolved_3')
+BASELINE_SLOT = '6sr_template'
+
+
+def live_slate():
+    """[{slot, role, name, dir}] for this round. Empty when nothing is promoted: every
+    slot, baseline included, follows the leader's live.flag (see numerai_engine._gates)."""
+    eng = _engine()
+    if eng is None:
+        return []
+    p = eng.promoted()
+    if p is None:
+        return []
+    leader, leader_dir = p
+    slate = [{'slot': LEADER_SLOT, 'role': 'leader', 'name': leader, 'dir': str(leader_dir)}]
+    taken = {eng.genome_hash(leader_dir)}
+    try:
+        state = json.load(open(domain.STATE_FILE))
+    except Exception:
+        state = {}
+    candidates = []
+    for name in state:
+        path = domain.STRATEGIES_DIR / name
+        try:
+            h = eng.genome_hash(path)
+        except Exception:
+            continue
+        res = eng.result(h)
+        if not res or res.get('status') != 'ok':
+            continue
+        candidates.append((eng.score(res)[0], name, h, path))
+    for _score, name, h, path in sorted(candidates, reverse=True):
+        if len(slate) > len(RANK_SLOTS):
+            break
+        if h in taken:
+            continue
+        ok, _why = live_track_record(name)
+        if not ok:
+            continue
+        taken.add(h)
+        slate.append({'slot': RANK_SLOTS[len(slate) - 1], 'role': 'rank',
+                      'name': name, 'dir': str(path)})
+    rh = eng.reference_hash()
+    if rh and (eng.GENOMES_DIR / rh).exists():
+        slate.append({'slot': BASELINE_SLOT, 'role': 'baseline', 'name': 'template',
+                      'dir': str(eng.GENOMES_DIR / rh)})
+    return slate
 
 
 def live_enabled():
@@ -289,7 +349,7 @@ def caps():
     eng = _engine()
     if eng is None:
         return None
-    return {'model_slot': eng.MODEL_SLOT, 'stake': 0,
+    return {'model_slots': [LEADER_SLOT, *RANK_SLOTS, BASELINE_SLOT], 'stake': 0,
             'forbidden_key_scopes': list(eng.FORBIDDEN_SCOPES),
             'submissions_per_round': 1}
 
@@ -344,7 +404,7 @@ def promotion_sizing(name):
     if eng is None:
         return None
     try:
-        return {'model_slot': eng.MODEL_SLOT,
+        return {'model_slot': LEADER_SLOT,
                 'genome': eng.genome_hash(domain.STRATEGIES_DIR / name), 'stake': 0}
     except Exception:
         return None
@@ -597,22 +657,27 @@ def report_experiments():
 
 
 def report_live(live_name):
-    """One line on what was last submitted, and what Numerai has resolved so far."""
+    """Per slot: what was last submitted, and how many rounds Numerai has resolved."""
     eng = _engine()
     if eng is None:
         return
-    recs = sorted(eng.SUBMISSIONS_DIR.glob('*.json'))
-    if recs:
-        r = eng._read_json(recs[-1]) or {}
-        print(f'Numerai live: round {r.get("round")} {r.get("status")} for '
-              f'{r.get("strategy")} [{r.get("genome")}] to {r.get("slot")}'
-              f'{"" if r.get("status") == "submitted" else " -- " + str(r.get("reason"))}')
-    else:
+    rounds = sorted((d for d in eng.SUBMISSIONS_DIR.glob('*') if d.is_dir()),
+                    key=lambda d: int(d.name))
+    if not rounds:
         print(f'Numerai live: {live_name} is promoted; nothing submitted yet')
-    perf = eng.live_performance()
-    if perf:
-        resolved = [p for p in perf if p.get('resolved')]
-        print(f'  {eng.MODEL_SLOT}: {len(perf)} round(s) with scores, {len(resolved)} resolved')
+        return
+    latest = rounds[-1]
+    print(f'Numerai live, round {latest.name}:')
+    for slot in (LEADER_SLOT, *RANK_SLOTS, BASELINE_SLOT):
+        r = eng._read_json(latest / f'{slot}.json')
+        if not r:
+            print(f'  {slot}: nothing this round')
+            continue
+        tail = '' if r.get('status') == 'submitted' else f' -- {r.get("reason")}'
+        perf = eng.live_performance(slot) or []
+        resolved = sum(1 for x in perf if x.get('resolved'))
+        print(f'  {slot}: {r.get("status")} {r.get("strategy")} [{r.get("genome")}]; '
+              f'{resolved} round(s) resolved{tail}')
 
 
 def _pid_alive():

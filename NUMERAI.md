@@ -481,7 +481,7 @@ neutralize 0.9. Two problems:
 
 ## Phase 2 — live since round 1367 (2026-10-01)
 
-- **Pipeline** (`numerai_engine.submit_round`, run by the evaluator daemon every 10 min,
+- **Pipeline** (`numerai_engine.submit_slate`, run by the evaluator daemon every 10 min,
   before any evaluation job): promoted strategy with `live.flag` → `domain.live_switch()`
   → API key has `upload_submission` and **no** `stake`/`web3_staking` scope (refused
   otherwise — the money cap) → round open by its own `openTime..closeTime` → this genome
@@ -529,3 +529,29 @@ refits; upload failures are recorded. Second attempt: **submitted**, submission
 `fc208bd5-b02e-48fd-b642-0fc8cc374e35`, 6,914 rows, genome `c507782a2216d2ae`, live fit
 291 s on 855,754 rows. Confirmed by the API as `6sr_evolved`'s latest submission.
 Resolves ~2026-12-29.
+
+### Multi-slot slate with a live template baseline (2026-10-01)
+
+The account allows **25 model slots per tournament** (`maxModelSlots(tournament: 8)`);
+four are now this system's, all Classic, all unstaked:
+
+| slot | gets | id |
+|---|---|---|
+| `6sr_evolved` | monitor's promoted leader | `7b87063b-51c9-4e8a-b567-c026296da56a` |
+| `6sr_evolved_2` | next-best genome clearing the HOLDOUT bar | `5b65563c-d47d-44aa-98f5-47760aebacb7` |
+| `6sr_evolved_3` | the one after that | `33b462e1-4c12-4ad8-b5b3-ac7f35c653a8` |
+| `6sr_template` | the pinned template genome (live baseline) | `36555390-d5c8-49ec-8ae3-567b794465c2` |
+
+`domain_numerai.live_slate()` decides (policy in the domain); `numerai_engine.submit_slate()`
+executes, one live fit per distinct genome per round (cached), records in
+`submissions/<round>/<slot>.json`. Every slot follows the leader's `live.flag`, so the
+operator switch and the integrity halt stop all of them. A rank slot with no qualifying
+genome sits the round out — on round 1367 both did: only the leader clears HOLDOUT.
+`monitor.py` is unchanged: it still promotes one leader; the rank slots are chosen fresh
+from the cached results at each submission.
+
+Round 1367: `6sr_template` submitted (`573708db-6a32-46b6-a0af-190b67f5ec9f`). The
+leader's slot was **re-uploaded once** (`88e5034a-4c45-4ad1-ae5a-337bdfe6276e`, same
+genome, cached identical predictions) because the record file moved to the per-slot
+layout while the previous daemon, still on old code, was running and no longer found it.
+Harmless here; the lesson is to restart the daemon *before* migrating its state.

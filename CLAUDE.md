@@ -212,9 +212,11 @@ Everything that *is* about a specific way of making money sits behind one module
   difference from the pinned template genome of `3·CORR + 15·BMC` (the live round's
   payout multipliers, re-read daily) on SELECT eras; HOLDOUT is sealed. main.py only runs
   a selfcheck (what the smoke test checks) and queues its genome. Data cache and results
-  live in `/opt/numerai_data/`. "Live" means the daemon submits the promoted genome's
-  predictions to the `6sr_evolved` model slot once per round (unstaked, trained on every
-  8th era of all resolved data, as a separate uid). Promotion requires beating the
+  live in `/opt/numerai_data/`. "Live" means the daemon submits `live_slate()` once per
+  round (unstaked, each genome trained on every 8th era of all resolved data, as a
+  separate uid): the promoted leader to `6sr_evolved`, the next two genomes that clear
+  the same bar to `6sr_evolved_2/_3`, and the pinned template to `6sr_template` as a live
+  baseline. Every slot stops with the leader's `live.flag`. Promotion requires beating the
   template on the sealed HOLDOUT (`live_track_record`, t ≥ 2); the money cap is the API
   key (`NUMERAI_MCP_AUTH` in `v/env.sh`), refused if it has any staking scope. Monitor's
   action-count promotion bars are domain-overridable (`MIN_LIVE_TRADES`,

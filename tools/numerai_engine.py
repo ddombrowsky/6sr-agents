@@ -781,15 +781,17 @@ def selfcheck(strategy_dir):
 #
 # Phase 2. Once a cycle's leader clears the domain's gates, monitor.py writes
 # /opt/live_strategy.json and a live.flag in that strategy's directory. The daemon below
-# then, once per round: trains that genome on the `live` split, predicts Numerai's live
-# features, and uploads the ranked predictions to MODEL_SLOT. Unstaked. The gates, in
-# order, all fail closed:
+# then, once per round, submits the domain's SLATE (domain_numerai.live_slate): the leader
+# to MODEL_SLOT, the next promotable genomes to their own slots, and the pinned template
+# to a baseline slot. Each distinct genome is trained once on the `live` split, predicts
+# Numerai's live features, and the ranked predictions go up. Unstaked. The gates, in
+# order, all fail closed, and apply to the whole slate:
 #   * a promoted strategy with live.flag present (monitor clears it on the operator's
 #     switch and on a boundary-integrity halt);
 #   * domain.live_switch() -- /opt/.live_disabled or LIVE_TRADING=off;
 #   * the API key has upload_submission and NONE of FORBIDDEN_SCOPES -- a key that could
 #     stake is refused outright, which is this domain's money cap;
-#   * the round is open, and this genome has not already been submitted for it.
+#   * the round is open; per slot, this genome has not already been submitted for it.
 
 def _auth():
     """(public_id, secret_key) from NUMERAI_MCP_AUTH ("Token PUB$SECRET") or
@@ -836,12 +838,12 @@ def key_check(max_age_s=6 * 3600):
     return ok, reason
 
 
-def slot_id():
+def slot_id(slot=MODEL_SLOT):
     models = _napi().get_models()
-    if MODEL_SLOT not in models:
-        raise RuntimeError(f'model slot {MODEL_SLOT!r} not found on this account '
+    if slot not in models:
+        raise RuntimeError(f'model slot {slot!r} not found on this account '
                            f'({sorted(models)})')
-    return models[MODEL_SLOT]
+    return models[slot]
 
 
 def live_switch():
@@ -902,117 +904,153 @@ def current_round(napi=None):
     return r
 
 
-def submission_record(round_number):
-    return _read_json(SUBMISSIONS_DIR / f'{round_number}.json')
+def submission_record(round_number, slot=MODEL_SLOT):
+    return _read_json(SUBMISSIONS_DIR / str(round_number) / f'{slot}.json')
 
 
-def submit_round(strategy_dir=None, dry_run=False, force=False):
-    """Train the promoted genome on the live split, predict this round, upload. -> dict.
-
-    `strategy_dir` + `dry_run` is the test path: any directory, every gate but the key
-    check skipped, nothing uploaded. Without `dry_run` the promotion and live-switch gates
-    always apply, whatever `strategy_dir` says.
-    """
-    if strategy_dir is None or not dry_run:
-        p = promoted()
-        if p is None:
-            return {'status': 'skipped', 'reason': 'no promoted strategy with live.flag'}
-        name, strategy_dir = p
-        ok, why = live_switch()
-        if not ok:
-            return {'status': 'skipped', 'reason': f'live switch off: {why}'}
-    else:
-        name = Path(strategy_dir).name
+def _gates():
+    """(ok, reason) for submitting anything at all. Every slot -- the template baseline
+    included -- stops with the leader's live.flag, so the operator's switch and monitor's
+    integrity halt (both of which clear that flag) stop the whole slate at once."""
+    if promoted() is None:
+        return False, 'no promoted strategy with live.flag'
+    ok, why = live_switch()
+    if not ok:
+        return False, f'live switch off: {why}'
     ok, why = key_check()
     if not ok:
-        return {'status': 'refused', 'reason': why}
-    ok, why = ready()
-    if not ok:
-        return {'status': 'skipped', 'reason': why}
+        return False, why
+    return ready()
 
-    napi = _napi()
-    rnd = current_round(napi)
-    round_number = rnd['number']
-    if not rnd['open'] and not dry_run:
-        return {'status': 'skipped', 'reason': f'round {round_number} is not open '
-                                               f'({rnd["openTime"]} .. {rnd["closeTime"]})'}
-    h = snapshot(strategy_dir)
-    prev = submission_record(round_number)
-    if prev and prev.get('status') == 'submitted' and prev.get('genome') == h and not force:
-        return {'status': 'skipped', 'reason': f'genome {h} already submitted for round '
-                                               f'{round_number}'}
 
-    ids, X = _live_features(round_number)
-    # Cached per (round, genome): a failed upload must not cost another live fit on the
-    # retry ten minutes later -- the first real submission failed at upload and would
-    # otherwise have refit every 10 minutes until the round closed.
+def _live_predictions(h, round_number, ids, X):
+    """(pred, detail) for genome h this round, or (None, detail). One live fit per
+    (round, genome), cached: two slots holding the same genome, or an upload retry ten
+    minutes later, never pay for a second fit."""
     pred_cache = LIVE_DIR / str(round_number) / f'pred_{h}.npy'
     if pred_cache.exists():
-        pred = np.load(pred_cache)
-        rec = {'status': 'ready', 'cached_predictions': True}
-    else:
-        with open(HEAVY_LOCK, 'a') as lk:
-            fcntl.flock(lk, fcntl.LOCK_EX)
-            good, detail, out = run_child(h, 'live', live_X=X)
-            try:
-                if not good:
-                    rec = {'status': 'error', 'reason': detail.get('reason')}
-                else:
-                    pred = np.load(out / 'pred_live.npy')
-                    if (pred.shape[0] != len(ids) or not np.isfinite(pred).all()
-                            or np.std(pred) == 0):
-                        rec = {'status': 'error', 'reason': 'live predictions are the wrong '
-                                                            'length, non-finite or constant'}
-                    else:
-                        rec = {'status': 'ready', **detail}
-                        np.save(pred_cache, pred)
-            finally:
-                shutil.rmtree(out, ignore_errors=True)
-    rec.update({'round': round_number, 'strategy': name, 'genome': h, 'slot': MODEL_SLOT,
-                'rows': int(len(ids)), 'time': time.time()})
-    if rec['status'] != 'ready':
-        if not dry_run:
-            _write_json(SUBMISSIONS_DIR / f'{round_number}.json', rec)
-        return rec
-    import pandas as pd
-    from scipy.stats import rankdata
-    ranked = (rankdata(pred, method='ordinal') - 0.5) / len(pred)
-    # `id` as a COLUMN: numerapi serialises with df.to_csv(index=False), so an id index is
-    # silently dropped and Numerai rejects the file (invalid_submission_headers) -- which
-    # is how the first real submission failed after a dry run that printed reset_index().
-    df = pd.DataFrame({'id': ids, 'prediction': ranked})
-    if dry_run:
-        rec.update(status='dry-run', pred_std=float(np.std(pred)), columns=list(df.columns),
-                   head=df.head(3).to_dict('records'))
-        return rec
-    try:
-        rec['submission_id'] = napi.upload_predictions(df=df, model_id=slot_id())
-        rec['status'] = 'submitted'
-    except Exception as e:
+        return np.load(pred_cache), {'cached_predictions': True}
+    with open(HEAVY_LOCK, 'a') as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        if pred_cache.exists():
+            return np.load(pred_cache), {'cached_predictions': True}
+        good, detail, out = run_child(h, 'live', live_X=X)
+        try:
+            if not good:
+                return None, {'reason': detail.get('reason')}
+            pred = np.load(out / 'pred_live.npy')
+            if pred.shape[0] != len(ids) or not np.isfinite(pred).all() or np.std(pred) == 0:
+                return None, {'reason': 'live predictions are the wrong length, non-finite '
+                                        'or constant'}
+            np.save(pred_cache, pred)
+            return pred, detail
+        finally:
+            shutil.rmtree(out, ignore_errors=True)
+
+
+def _submit_one(napi, rnd, entry, ids, X, dry_run=False, force=False):
+    """Submit one slate entry {slot, role, name, dir}. -> record dict."""
+    round_number = rnd['number']
+    slot = entry['slot']
+    h = snapshot(entry['dir'])
+    prev = submission_record(round_number, slot)
+    if prev and prev.get('status') == 'submitted' and prev.get('genome') == h and not force:
+        return {'status': 'skipped', 'slot': slot,
+                'reason': f'genome {h} already submitted for round {round_number}'}
+    pred, detail = _live_predictions(h, round_number, ids, X)
+    rec = {'round': round_number, 'slot': slot, 'role': entry['role'],
+           'strategy': entry['name'], 'genome': h, 'rows': int(len(ids)),
+           'time': time.time(), **detail}
+    if pred is None:
         rec['status'] = 'error'
-        rec['reason'] = f'upload failed: {type(e).__name__}: {e}'
-    _write_json(SUBMISSIONS_DIR / f'{round_number}.json', rec)
+    else:
+        import pandas as pd
+        from scipy.stats import rankdata
+        ranked = (rankdata(pred, method='ordinal') - 0.5) / len(pred)
+        # `id` as a COLUMN: numerapi serialises with df.to_csv(index=False), so an id
+        # index is silently dropped and Numerai rejects the file
+        # (invalid_submission_headers) -- how the first real submission failed.
+        df = pd.DataFrame({'id': ids, 'prediction': ranked})
+        if dry_run:
+            rec.update(status='dry-run', pred_std=float(np.std(pred)),
+                       head=df.head(3).to_dict('records'))
+            return rec
+        try:
+            rec['submission_id'] = napi.upload_predictions(df=df, model_id=slot_id(slot))
+            rec['status'] = 'submitted'
+        except Exception as e:
+            rec['status'] = 'error'
+            rec['reason'] = f'upload failed: {type(e).__name__}: {e}'
+    if not dry_run:
+        _write_json(SUBMISSIONS_DIR / str(round_number) / f'{slot}.json', rec)
     return rec
 
 
-def live_performance(max_age_s=12 * 3600):
-    """The slot's resolved round scores from Numerai (cached). -> list of dicts, or None."""
-    cache = DATA_DIR / 'live_performance.json'
+def _slate():
+    """The domain's slate: which genome goes to which slot this round. Policy lives in
+    domain_numerai.live_slate(); this module only executes it."""
+    if '/opt/master_agent' not in sys.path:
+        sys.path.append('/opt/master_agent')
+    import domain
+    return domain.get('numerai').live_slate()
+
+
+def submit_slate(dry_run=False, force=False):
+    """Submit every slot on the domain's slate for the current round. -> list of records,
+    or [record] describing why nothing was submitted."""
+    ok, why = _gates()
+    if not ok:
+        return [{'status': 'skipped', 'reason': why}]
+    napi = _napi()
+    rnd = current_round(napi)
+    if not rnd['open'] and not dry_run:
+        return [{'status': 'skipped', 'reason': f'round {rnd["number"]} is not open '
+                                                f'({rnd["openTime"]} .. {rnd["closeTime"]})'}]
+    slate = _slate()
+    if not slate:
+        return [{'status': 'skipped', 'reason': 'empty slate'}]
+    ids, X = _live_features(rnd['number'])
+    out = []
+    for entry in slate:
+        try:
+            out.append(_submit_one(napi, rnd, entry, ids, X, dry_run=dry_run, force=force))
+        except Exception as e:
+            out.append({'status': 'error', 'slot': entry.get('slot'),
+                        'reason': f'{type(e).__name__}: {e}'})
+    return out
+
+
+def submit_dry_run(strategy_dir):
+    """Test path: one directory, nothing uploaded, only the key check applied."""
+    ok, why = key_check()
+    if not ok:
+        return {'status': 'refused', 'reason': why}
+    napi = _napi()
+    rnd = current_round(napi)
+    ids, X = _live_features(rnd['number'])
+    return _submit_one(napi, rnd, {'slot': MODEL_SLOT, 'role': 'dry-run',
+                                   'name': Path(strategy_dir).name, 'dir': strategy_dir},
+                       ids, X, dry_run=True)
+
+
+def live_performance(slot=MODEL_SLOT, max_age_s=12 * 3600):
+    """A slot's resolved round scores from Numerai (cached). -> list of dicts, or None."""
+    cache = DATA_DIR / f'live_performance_{slot}.json'
     c = _read_json(cache)
     if c and time.time() - c.get('fetched', 0) < max_age_s:
         return c['rounds']
     try:
-        rows = _napi().round_model_performances_v2(slot_id())
+        rows = _napi().round_model_performances_v2(slot_id(slot))
         out = []
         for r in rows or []:
-            scores = {s.get('displayName'): s.get('value')
-                      for s in (r.get('submissionScores') or [])}
+            scores = {sc.get('displayName'): sc.get('value')
+                      for sc in (r.get('submissionScores') or [])}
             out.append({'round': r.get('roundNumber'), 'resolved': r.get('roundResolved'),
                         'scores': scores})
         _write_json(cache, {'fetched': time.time(), 'rounds': out})
         return out
     except Exception as e:
-        log(f'could not fetch live performance ({e})')
+        log(f'could not fetch live performance for {slot} ({e})')
         return c['rounds'] if c else None
 
 
@@ -1038,12 +1076,13 @@ def daemon(poll_s=15):
         if time.time() - last_submit_check >= SUBMIT_CHECK_EVERY_S:
             last_submit_check = time.time()
             try:
-                rec = submit_round() if promoted() is not None else None
+                recs = submit_slate() if promoted() is not None else []
                 # Logged when the outcome changes, not every 10 minutes: a closed round
                 # on a weekend would otherwise be 144 identical lines a day.
-                outcome = (rec or {}).get('status'), (rec or {}).get('reason')
-                if rec is not None and outcome != last_outcome:
-                    log(f'submission: {json.dumps(rec, default=str)}')
+                outcome = [(r.get('slot'), r.get('status'), r.get('reason')) for r in recs]
+                if recs and outcome != last_outcome:
+                    for r in recs:
+                        log(f'submission: {json.dumps(r, default=str)}')
                 last_outcome = outcome
             except Exception:
                 log('submission error:\n' + traceback.format_exc())
@@ -1094,7 +1133,9 @@ if __name__ == '__main__':
     elif len(sys.argv) >= 3 and sys.argv[1] == '--backtest':
         print(json.dumps(backtest(sys.argv[2]), indent=1))
     elif len(sys.argv) >= 3 and sys.argv[1] == '--submit-dry-run':
-        print(json.dumps(submit_round(sys.argv[2], dry_run=True), indent=1, default=str))
+        print(json.dumps(submit_dry_run(sys.argv[2]), indent=1, default=str))
+    elif len(sys.argv) >= 2 and sys.argv[1] == '--slate-dry-run':
+        print(json.dumps(submit_slate(dry_run=True), indent=1, default=str))
     elif len(sys.argv) >= 2 and sys.argv[1] == '--key-check':
         print(key_check(max_age_s=0))
     elif len(sys.argv) >= 3 and sys.argv[1] == '--selfcheck':
