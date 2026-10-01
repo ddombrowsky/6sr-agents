@@ -479,7 +479,7 @@ neutralize 0.9. Two problems:
 
 ---
 
-## Phase 2 — built and dry-run tested (2026-10-01); nothing submitted yet
+## Phase 2 — live since round 1367 (2026-10-01)
 
 - **Pipeline** (`numerai_engine.submit_round`, run by the evaluator daemon every 10 min,
   before any evaluation job): promoted strategy with `live.flag` → `domain.live_switch()`
@@ -516,3 +516,16 @@ neutralize 0.9. Two problems:
 — the usual gates apply — then the daemon submits within ~10 minutes. With the emperor
 on, monitor does this itself each cycle for whichever leader clears the HOLDOUT bar.
 Resolved live scores arrive ~89 days after each round (`report_live` prints them).
+
+### First submission — round 1367, 2026-10-01 14:32 UTC
+
+Promoted by hand (`monitor.py --promote seed_f9d509f8d566`; gates passed: HOLDOUT
++0.0526, t 2.1). The daemon's first upload was **rejected**:
+`invalid_submission_headers: headers must be one of ['id'] and one of ['prediction',
+'probability']` -- numerapi serialises `df.to_csv(index=False)`, so an `id` *index* is
+silently dropped, and the dry run had masked it by printing `reset_index()`. Fixed: `id`
+is a column; live predictions are cached per (round, genome) so an upload retry never
+refits; upload failures are recorded. Second attempt: **submitted**, submission
+`fc208bd5-b02e-48fd-b642-0fc8cc374e35`, 6,914 rows, genome `c507782a2216d2ae`, live fit
+291 s on 855,754 rows. Confirmed by the API as `6sr_evolved`'s latest submission.
+Resolves ~2026-12-29.

@@ -943,21 +943,31 @@ def submit_round(strategy_dir=None, dry_run=False, force=False):
                                                f'{round_number}'}
 
     ids, X = _live_features(round_number)
-    with open(HEAVY_LOCK, 'a') as lk:
-        fcntl.flock(lk, fcntl.LOCK_EX)
-        good, detail, out = run_child(h, 'live', live_X=X)
-        try:
-            if not good:
-                rec = {'status': 'error', 'reason': detail.get('reason')}
-            else:
-                pred = np.load(out / 'pred_live.npy')
-                if pred.shape[0] != len(ids) or not np.isfinite(pred).all() or np.std(pred) == 0:
-                    rec = {'status': 'error',
-                           'reason': 'live predictions are the wrong length, non-finite or constant'}
+    # Cached per (round, genome): a failed upload must not cost another live fit on the
+    # retry ten minutes later -- the first real submission failed at upload and would
+    # otherwise have refit every 10 minutes until the round closed.
+    pred_cache = LIVE_DIR / str(round_number) / f'pred_{h}.npy'
+    if pred_cache.exists():
+        pred = np.load(pred_cache)
+        rec = {'status': 'ready', 'cached_predictions': True}
+    else:
+        with open(HEAVY_LOCK, 'a') as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            good, detail, out = run_child(h, 'live', live_X=X)
+            try:
+                if not good:
+                    rec = {'status': 'error', 'reason': detail.get('reason')}
                 else:
-                    rec = {'status': 'ready', **detail}
-        finally:
-            shutil.rmtree(out, ignore_errors=True)
+                    pred = np.load(out / 'pred_live.npy')
+                    if (pred.shape[0] != len(ids) or not np.isfinite(pred).all()
+                            or np.std(pred) == 0):
+                        rec = {'status': 'error', 'reason': 'live predictions are the wrong '
+                                                            'length, non-finite or constant'}
+                    else:
+                        rec = {'status': 'ready', **detail}
+                        np.save(pred_cache, pred)
+            finally:
+                shutil.rmtree(out, ignore_errors=True)
     rec.update({'round': round_number, 'strategy': name, 'genome': h, 'slot': MODEL_SLOT,
                 'rows': int(len(ids)), 'time': time.time()})
     if rec['status'] != 'ready':
@@ -967,13 +977,20 @@ def submit_round(strategy_dir=None, dry_run=False, force=False):
     import pandas as pd
     from scipy.stats import rankdata
     ranked = (rankdata(pred, method='ordinal') - 0.5) / len(pred)
-    df = pd.DataFrame({'prediction': ranked}, index=pd.Index(ids, name='id'))
+    # `id` as a COLUMN: numerapi serialises with df.to_csv(index=False), so an id index is
+    # silently dropped and Numerai rejects the file (invalid_submission_headers) -- which
+    # is how the first real submission failed after a dry run that printed reset_index().
+    df = pd.DataFrame({'id': ids, 'prediction': ranked})
     if dry_run:
-        rec.update(status='dry-run', pred_std=float(np.std(pred)),
-                   head=df.head(3).reset_index().to_dict('records'))
+        rec.update(status='dry-run', pred_std=float(np.std(pred)), columns=list(df.columns),
+                   head=df.head(3).to_dict('records'))
         return rec
-    rec['submission_id'] = napi.upload_predictions(df=df, model_id=slot_id())
-    rec['status'] = 'submitted'
+    try:
+        rec['submission_id'] = napi.upload_predictions(df=df, model_id=slot_id())
+        rec['status'] = 'submitted'
+    except Exception as e:
+        rec['status'] = 'error'
+        rec['reason'] = f'upload failed: {type(e).__name__}: {e}'
     _write_json(SUBMISSIONS_DIR / f'{round_number}.json', rec)
     return rec
 
