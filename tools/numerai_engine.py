@@ -73,6 +73,19 @@ TRADES_DIR = Path(os.environ.get('NUMERAI_TRADES_DIR', '/opt/trades'))
 TEMPLATE_DIR = Path(os.environ.get('NUMERAI_TEMPLATE_DIR', '/opt/template_repo_numerai'))
 PYTHON = os.environ.get('STRATEGY_PYTHON', '/opt/agents/venv/bin/python')
 
+# Phase 2: live submissions (see the LIVE SUBMISSION section below).
+LIVE_DIR = DATA_DIR / 'live'
+SUBMISSIONS_DIR = DATA_DIR / 'submissions'
+KEY_CHECK_FILE = DATA_DIR / 'key_check.json'
+LIVE_STRATEGY_FILE = Path(os.environ.get('NUMERAI_LIVE_STRATEGY_FILE', '/opt/live_strategy.json'))
+STRATEGIES_DIR = Path(os.environ.get('NUMERAI_STRATEGIES_DIR', '/opt/strategies'))
+MODEL_SLOT = os.environ.get('NUMERAI_MODEL_SLOT', '6sr_evolved')
+LIVE_UID = 65000            # not `nobody`: see run_child
+LIVE_ERA = 9999             # the era number predict() sees for live rows
+SUBMIT_CHECK_EVERY_S = 600
+# A key holding any of these could move NMR. The submission path refuses to run with one.
+FORBIDDEN_SCOPES = ('stake', 'web3_staking')
+
 REFERENCE_REQUESTER = '__reference__'
 SMOKE_PREFIX = 'smoketest_'     # monitor.main_py_is_sane's scratch-run names
 BMC_BENCHMARK = 'v53_lgbm_ender60'
@@ -81,13 +94,17 @@ SPLITS = {
     'full': {'train_every': 4, 'select': (588, 1000, 2), 'holdout': (1014, 1226, 1)},
     'quick': {'train_every': 16, 'select': (588, 1000, 8), 'holdout': None},
     'smoke': {'train_eras': (420, 540), 'select': (900, 900, 1), 'holdout': None},
+    # Live: every 8th era of ALL resolved eras, train and validation alike -- the model
+    # that predicts today must have seen the last decade, not just eras 1-574. ~850k rows,
+    # about the evaluation's training size, so a genome that fits its budget fits this.
+    'live': {'train_every': 8, 'select': None, 'holdout': None},
 }
 
 # Hard limits on one child run. Every genome gets the same budget, so the loop cannot
 # select for "uses more CPU". Phase 0: the example model takes ~6 min on the full split.
 EVAL_TIMEOUT_S = {'full': int(os.environ.get('NUMERAI_EVAL_TIMEOUT_S', 1800)),
-                  'quick': 600, 'smoke': 100}
-EVAL_THREADS = {'full': 8, 'quick': 8, 'smoke': 2}
+                  'quick': 600, 'smoke': 100, 'live': 2400}
+EVAL_THREADS = {'full': 8, 'quick': 8, 'smoke': 2, 'live': 8}
 
 # Payout multipliers for round 1366 (read from the API 2026-10-01: corr60 x3.0,
 # mmc60 x15.0, target_ender_60). Fallback only -- refresh_payout_weights() replaces them
@@ -340,35 +357,69 @@ def _split_eras(split, train_eras_all):
     return train, parts
 
 
+def _live_rows():
+    """(train_rows, val_rows) for the live split: every 8th era of each cache whose payout
+    target has resolved. One function, called by the parent (to extract the validation
+    targets the child may not read itself) and by the child, so their row orders agree."""
+    every = SPLITS['live']['train_every']
+    out = []
+    for part in ('train', 'validation'):
+        E = np.asarray(np.load(CACHE_DIR / part / 'era.npy', mmap_mode='r'))
+        out.append(_rows_for(E, np.unique(E)[::every]))
+    return out[0], out[1]
+
+
 def child_main(genome_dir, split, out_dir):
-    """Runs as `nobody`. Train on the split's training rows, predict its held-out
-    features, write pred_<part>.npy. Never sees a held-out target."""
+    """Runs unprivileged. Train on the split's training rows, predict its held-out
+    features, write pred_<part>.npy. For every split but `live` it never sees a held-out
+    target: it runs as `nobody` and that file is 0600. For `live`, training on validation
+    eras is the point, so the parent hands it exactly those targets in its private out
+    directory (see run_child)."""
     import importlib
     import inspect
     out = Path(out_dir)
     t0 = time.time()
     m = manifest()
     cfg = _read_json(Path(genome_dir) / 'config.json', {}) or {}
-    tr = CACHE_DIR / 'train'
-    E = np.load(tr / 'era.npy', mmap_mode='r')
-    train_eras, parts = _split_eras(split, np.unique(E))
-    rows = _rows_for(np.asarray(E), train_eras)
     targets = m['targets']
     tname = cfg.get('target', 'target')
     if tname not in targets:
         raise ValueError(f'config target {tname!r} is not one of the {len(targets)} '
                          f'cached targets')
+    tr = CACHE_DIR / 'train'
+    E = np.load(tr / 'era.npy', mmap_mode='r')
     T = np.load(tr / 'targets.npy', mmap_mode='r')
-    y = np.asarray(T[rows, targets.index(tname)], dtype=np.float32)
-    keep = ~np.isnan(y)
-    rows, y = rows[keep], y[keep]
-    X = np.asarray(np.load(tr / 'X.npy', mmap_mode='r')[rows])
-    eras = np.asarray(E[rows])
+    if split == 'live':
+        trows, vrows = _live_rows()
+        VT = np.load(out / 'val_targets.npy')        # (len(vrows), n_targets), from parent
+        Tall = np.concatenate([np.asarray(T[trows]), VT]).astype(np.float32)
+        Xall = np.concatenate([np.asarray(np.load(tr / 'X.npy', mmap_mode='r')[trows]),
+                               np.asarray(np.load(CACHE_DIR / 'validation' / 'X.npy',
+                                                  mmap_mode='r')[vrows])])
+        Eall = np.concatenate([np.asarray(E[trows]),
+                               np.asarray(np.load(CACHE_DIR / 'validation' / 'era.npy',
+                                                  mmap_mode='r')[vrows])])
+        y = Tall[:, targets.index(tname)]
+        keep = ~np.isnan(y)
+        X, y, eras, Tkeep = Xall[keep], y[keep], Eall[keep], Tall[keep]
+        del Xall, Tall
 
-    def train_target(name):
-        """Any cached target for exactly the training rows fit() was given (NaN where
-        that target has not resolved)."""
-        return np.asarray(T[rows, targets.index(name)], dtype=np.float32)
+        def train_target(name):
+            return Tkeep[:, targets.index(name)]
+        parts = {'live': None}
+    else:
+        train_eras, parts = _split_eras(split, np.unique(E))
+        rows = _rows_for(np.asarray(E), train_eras)
+        y = np.asarray(T[rows, targets.index(tname)], dtype=np.float32)
+        keep = ~np.isnan(y)
+        rows, y = rows[keep], y[keep]
+        X = np.asarray(np.load(tr / 'X.npy', mmap_mode='r')[rows])
+        eras = np.asarray(E[rows])
+
+        def train_target(name):
+            """Any cached target for exactly the training rows fit() was given (NaN
+            where that target has not resolved)."""
+            return np.asarray(T[rows, targets.index(name)], dtype=np.float32)
 
     data = {'feature_names': m['features'], 'target_names': targets,
             'train_target': train_target}
@@ -382,15 +433,28 @@ def child_main(genome_dir, split, out_dir):
             kwargs['data'] = data
     except (TypeError, ValueError):
         pass
+    n_train = len(y)
     model = fit(X, y, eras, cfg, **kwargs)
     fit_s = time.time() - t0
     del X, y
-    print(f'fit {fit_s:.0f}s on {len(rows)} rows', flush=True)
+    print(f'fit {fit_s:.0f}s on {n_train} rows', flush=True)
+
+    timings = {'fit_s': round(fit_s), 'train_rows': int(n_train)}
+    if split == 'live':
+        LX = np.load(out / 'live_X.npy')
+        t1 = time.time()
+        pred = np.asarray(predict(model, LX, np.full(len(LX), LIVE_ERA, dtype=np.int16), cfg),
+                          dtype=np.float32).reshape(-1)
+        if pred.shape[0] != LX.shape[0]:
+            raise ValueError(f'predict() returned {pred.shape[0]} values for {LX.shape[0]} rows')
+        np.save(out / 'pred_live.npy', pred)
+        timings['predict_live_s'] = round(time.time() - t1)
+        _write_json(out / 'done.json', timings)
+        return
 
     va = CACHE_DIR / 'validation'
     VE = np.asarray(np.load(va / 'era.npy', mmap_mode='r'))
     VX = np.load(va / 'X.npy', mmap_mode='r')
-    timings = {'fit_s': round(fit_s), 'train_rows': int(len(rows))}
     for part, wanted in parts.items():
         t1 = time.time()
         prow = _rows_for(VE, wanted)
@@ -405,12 +469,15 @@ def child_main(genome_dir, split, out_dir):
     _write_json(out / 'done.json', timings)
 
 
-def _drop_privileges():
-    os.setsid()
-    if os.getuid() == 0:
-        os.setgroups([])
-        os.setgid(65534)
-        os.setuid(65534)
+def _drop_privileges(uid=65534):
+    def preexec():
+        os.setsid()
+        os.umask(0o077 if uid == LIVE_UID else 0o022)
+        if os.getuid() == 0:
+            os.setgroups([])
+            os.setgid(uid)
+            os.setuid(uid)
+    return preexec
 
 
 def protect_targets():
@@ -424,12 +491,36 @@ def protect_targets():
         log(f'could not protect {p}: {e}')
 
 
-def run_child(h, split):
-    """-> (ok, detail_dict, out_dir). Caller removes out_dir."""
+def run_child(h, split, live_X=None):
+    """-> (ok, detail_dict, out_dir). Caller removes out_dir.
+
+    Every split but `live` runs as `nobody` (65534), which cannot read the 0600 held-out
+    targets. `live` must train on validation eras, so the parent extracts exactly those
+    targets into the out directory and the child runs as a DIFFERENT uid (LIVE_UID) with
+    umask 077 and a 0700 out directory: whatever it writes, including anything derived
+    from those targets, is unreadable to a later `nobody` evaluation. A genome that
+    deliberately chmods a stash world-readable defeats this; that is the same
+    "convention, audited later" threat model as the revision agent reading files as root,
+    and only promoted genomes -- which already cleared HOLDOUT -- ever reach this split.
+    """
     protect_targets()
     genome_dir = GENOMES_DIR / h
     out = Path(tempfile.mkdtemp(prefix=f'eval_{h}_{split}_'))
-    os.chmod(out, 0o777)
+    uid = LIVE_UID if split == 'live' else 65534
+    if split == 'live':
+        _, vrows = _live_rows()
+        VT = np.load(CACHE_DIR / 'validation' / 'targets.npy', mmap_mode='r')
+        np.save(out / 'val_targets.npy', np.asarray(VT[vrows]))
+        np.save(out / 'live_X.npy', live_X)
+        for f in out.iterdir():
+            os.chmod(f, 0o600)
+            if os.getuid() == 0:
+                os.chown(f, uid, uid)
+        os.chmod(out, 0o700)
+        if os.getuid() == 0:
+            os.chown(out, uid, uid)
+    else:
+        os.chmod(out, 0o777)
     threads = str(EVAL_THREADS[split])
     env = {'PATH': '/usr/local/bin:/usr/bin:/bin', 'HOME': '/tmp',
            'OMP_NUM_THREADS': threads, 'OPENBLAS_NUM_THREADS': threads,
@@ -440,7 +531,7 @@ def run_child(h, split):
     t0 = time.time()
     proc = subprocess.Popen(cmd, cwd=str(out), env=env, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True,
-                            preexec_fn=_drop_privileges)
+                            preexec_fn=_drop_privileges(uid))
     try:
         output, _ = proc.communicate(timeout=EVAL_TIMEOUT_S[split])
     except subprocess.TimeoutExpired:
@@ -686,6 +777,228 @@ def selfcheck(strategy_dir):
     return verdict
 
 
+# -------------------------------------------------------------- LIVE SUBMISSION
+#
+# Phase 2. Once a cycle's leader clears the domain's gates, monitor.py writes
+# /opt/live_strategy.json and a live.flag in that strategy's directory. The daemon below
+# then, once per round: trains that genome on the `live` split, predicts Numerai's live
+# features, and uploads the ranked predictions to MODEL_SLOT. Unstaked. The gates, in
+# order, all fail closed:
+#   * a promoted strategy with live.flag present (monitor clears it on the operator's
+#     switch and on a boundary-integrity halt);
+#   * domain.live_switch() -- /opt/.live_disabled or LIVE_TRADING=off;
+#   * the API key has upload_submission and NONE of FORBIDDEN_SCOPES -- a key that could
+#     stake is refused outright, which is this domain's money cap;
+#   * the round is open, and this genome has not already been submitted for it.
+
+def _auth():
+    """(public_id, secret_key) from NUMERAI_MCP_AUTH ("Token PUB$SECRET") or
+    NUMERAI_PUBLIC_ID/NUMERAI_SECRET_KEY, or None."""
+    v = os.environ.get('NUMERAI_MCP_AUTH', '')
+    if v.startswith('Token ') and '$' in v:
+        pub, sec = v[len('Token '):].split('$', 1)
+        return pub, sec
+    pub, sec = os.environ.get('NUMERAI_PUBLIC_ID'), os.environ.get('NUMERAI_SECRET_KEY')
+    return (pub, sec) if pub and sec else None
+
+
+def _napi():
+    from numerapi import NumerAPI
+    a = _auth()
+    if a is None:
+        raise RuntimeError('no Numerai API key in the environment (NUMERAI_MCP_AUTH)')
+    return NumerAPI(public_id=a[0], secret_key=a[1], verbosity='warning')
+
+
+def key_check(max_age_s=6 * 3600):
+    """(ok, reason): may this key submit, and can it NOT stake? Cached; fails closed."""
+    if _auth() is None:
+        return False, 'no Numerai API key in the environment (NUMERAI_MCP_AUTH)'
+    c = _read_json(KEY_CHECK_FILE)
+    if c and time.time() - c.get('checked', 0) < max_age_s:
+        return bool(c['ok']), c['reason']
+    try:
+        info = _napi().raw_query('{ apiTokenInfo { name scopes } }',
+                                 authorization=True)['data']['apiTokenInfo']
+        scopes = set(info['scopes'])
+        bad = sorted(scopes & set(FORBIDDEN_SCOPES))
+        if bad:
+            ok, reason = False, (f'API key {info["name"]!r} has {bad}: it could move NMR, so '
+                                 f'this system refuses to submit with it. Use a key without '
+                                 f'staking scopes.')
+        elif 'upload_submission' not in scopes:
+            ok, reason = False, f'API key {info["name"]!r} lacks upload_submission'
+        else:
+            ok, reason = True, f'key {info["name"]!r}: {sorted(scopes)}, no staking scope'
+    except Exception as e:
+        return False, f'could not verify the API key ({type(e).__name__}: {e})'
+    _write_json(KEY_CHECK_FILE, {'ok': ok, 'reason': reason, 'checked': time.time()})
+    return ok, reason
+
+
+def slot_id():
+    models = _napi().get_models()
+    if MODEL_SLOT not in models:
+        raise RuntimeError(f'model slot {MODEL_SLOT!r} not found on this account '
+                           f'({sorted(models)})')
+    return models[MODEL_SLOT]
+
+
+def live_switch():
+    """domain.live_switch(), imported from /opt/master_agent. Fails closed."""
+    try:
+        if '/opt/master_agent' not in sys.path:
+            sys.path.append('/opt/master_agent')
+        import domain
+        return domain.live_switch()
+    except Exception as e:
+        return False, f'could not consult domain.live_switch ({e})'
+
+
+def promoted():
+    """(name, path) of the strategy monitor.py has made live, or None. Requires its
+    live.flag: monitor clears that on every halt, and this must stop with it."""
+    live = _read_json(LIVE_STRATEGY_FILE)
+    name = live.get('name') if isinstance(live, dict) else None
+    if not name:
+        return None
+    path = STRATEGIES_DIR / name
+    if not (path / 'live.flag').exists():
+        return None
+    return name, path
+
+
+def _live_features(round_number):
+    """(ids, int8 X in the cache's feature order) for this round's live file."""
+    import pandas as pd
+    d = LIVE_DIR / str(round_number)
+    d.mkdir(parents=True, exist_ok=True)
+    path = d / 'live.parquet'
+    if not path.exists():
+        from numerapi import NumerAPI
+        NumerAPI(verbosity='warning').download_dataset(
+            f'{manifest()["version"]}/live.parquet', dest_path=str(path))
+    feats = manifest()['features']
+    df = pd.read_parquet(path, columns=feats)
+    X = df.to_numpy(dtype=np.int8, na_value=2)
+    return df.index.to_numpy(), X
+
+
+def current_round(napi=None):
+    """The current Classic round and whether it accepts submissions NOW.
+
+    Not numerapi.check_round_open(): that answers for the STAKING window
+    (closeStakingTime, about an hour after the round opens), and observed on round 1367
+    it said "not open" an hour into a round that accepts submissions for another 22.
+    An unstaked slot's deadline is closeTime.
+    """
+    from datetime import datetime, timezone
+    napi = napi or _napi()
+    r = napi.raw_query('{ rounds(tournament: 8, number: 0) '
+                       '{ number openTime closeTime closeStakingTime } }')['data']['rounds'][0]
+    parse = lambda t: datetime.fromisoformat(t.replace('Z', '+00:00'))
+    now = datetime.now(timezone.utc)
+    r['open'] = parse(r['openTime']) <= now < parse(r['closeTime'])
+    return r
+
+
+def submission_record(round_number):
+    return _read_json(SUBMISSIONS_DIR / f'{round_number}.json')
+
+
+def submit_round(strategy_dir=None, dry_run=False, force=False):
+    """Train the promoted genome on the live split, predict this round, upload. -> dict.
+
+    `strategy_dir` + `dry_run` is the test path: any directory, every gate but the key
+    check skipped, nothing uploaded. Without `dry_run` the promotion and live-switch gates
+    always apply, whatever `strategy_dir` says.
+    """
+    if strategy_dir is None or not dry_run:
+        p = promoted()
+        if p is None:
+            return {'status': 'skipped', 'reason': 'no promoted strategy with live.flag'}
+        name, strategy_dir = p
+        ok, why = live_switch()
+        if not ok:
+            return {'status': 'skipped', 'reason': f'live switch off: {why}'}
+    else:
+        name = Path(strategy_dir).name
+    ok, why = key_check()
+    if not ok:
+        return {'status': 'refused', 'reason': why}
+    ok, why = ready()
+    if not ok:
+        return {'status': 'skipped', 'reason': why}
+
+    napi = _napi()
+    rnd = current_round(napi)
+    round_number = rnd['number']
+    if not rnd['open'] and not dry_run:
+        return {'status': 'skipped', 'reason': f'round {round_number} is not open '
+                                               f'({rnd["openTime"]} .. {rnd["closeTime"]})'}
+    h = snapshot(strategy_dir)
+    prev = submission_record(round_number)
+    if prev and prev.get('status') == 'submitted' and prev.get('genome') == h and not force:
+        return {'status': 'skipped', 'reason': f'genome {h} already submitted for round '
+                                               f'{round_number}'}
+
+    ids, X = _live_features(round_number)
+    with open(HEAVY_LOCK, 'a') as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        good, detail, out = run_child(h, 'live', live_X=X)
+        try:
+            if not good:
+                rec = {'status': 'error', 'reason': detail.get('reason')}
+            else:
+                pred = np.load(out / 'pred_live.npy')
+                if pred.shape[0] != len(ids) or not np.isfinite(pred).all() or np.std(pred) == 0:
+                    rec = {'status': 'error',
+                           'reason': 'live predictions are the wrong length, non-finite or constant'}
+                else:
+                    rec = {'status': 'ready', **detail}
+        finally:
+            shutil.rmtree(out, ignore_errors=True)
+    rec.update({'round': round_number, 'strategy': name, 'genome': h, 'slot': MODEL_SLOT,
+                'rows': int(len(ids)), 'time': time.time()})
+    if rec['status'] != 'ready':
+        if not dry_run:
+            _write_json(SUBMISSIONS_DIR / f'{round_number}.json', rec)
+        return rec
+    import pandas as pd
+    from scipy.stats import rankdata
+    ranked = (rankdata(pred, method='ordinal') - 0.5) / len(pred)
+    df = pd.DataFrame({'prediction': ranked}, index=pd.Index(ids, name='id'))
+    if dry_run:
+        rec.update(status='dry-run', pred_std=float(np.std(pred)),
+                   head=df.head(3).reset_index().to_dict('records'))
+        return rec
+    rec['submission_id'] = napi.upload_predictions(df=df, model_id=slot_id())
+    rec['status'] = 'submitted'
+    _write_json(SUBMISSIONS_DIR / f'{round_number}.json', rec)
+    return rec
+
+
+def live_performance(max_age_s=12 * 3600):
+    """The slot's resolved round scores from Numerai (cached). -> list of dicts, or None."""
+    cache = DATA_DIR / 'live_performance.json'
+    c = _read_json(cache)
+    if c and time.time() - c.get('fetched', 0) < max_age_s:
+        return c['rounds']
+    try:
+        rows = _napi().round_model_performances_v2(slot_id())
+        out = []
+        for r in rows or []:
+            scores = {s.get('displayName'): s.get('value')
+                      for s in (r.get('submissionScores') or [])}
+            out.append({'round': r.get('roundNumber'), 'resolved': r.get('roundResolved'),
+                        'scores': scores})
+        _write_json(cache, {'fetched': time.time(), 'rounds': out})
+        return out
+    except Exception as e:
+        log(f'could not fetch live performance ({e})')
+        return c['rounds'] if c else None
+
+
 # ---------------------------------------------------------------------- daemon
 
 def _next_job():
@@ -701,7 +1014,22 @@ def daemon(poll_s=15):
     PID_FILE.write_text(str(os.getpid()))
     log(f'numerai evaluator started (pid {os.getpid()})')
     protect_targets()
+    last_submit_check = 0.0
+    last_outcome = None
     while True:
+        # Submissions first: a round is a daily deadline, an evaluation is not.
+        if time.time() - last_submit_check >= SUBMIT_CHECK_EVERY_S:
+            last_submit_check = time.time()
+            try:
+                rec = submit_round() if promoted() is not None else None
+                # Logged when the outcome changes, not every 10 minutes: a closed round
+                # on a weekend would otherwise be 144 identical lines a day.
+                outcome = (rec or {}).get('status'), (rec or {}).get('reason')
+                if rec is not None and outcome != last_outcome:
+                    log(f'submission: {json.dumps(rec, default=str)}')
+                last_outcome = outcome
+            except Exception:
+                log('submission error:\n' + traceback.format_exc())
         try:
             ok, why = ready()
             if not ok:
@@ -748,6 +1076,10 @@ if __name__ == '__main__':
         daemon()
     elif len(sys.argv) >= 3 and sys.argv[1] == '--backtest':
         print(json.dumps(backtest(sys.argv[2]), indent=1))
+    elif len(sys.argv) >= 3 and sys.argv[1] == '--submit-dry-run':
+        print(json.dumps(submit_round(sys.argv[2], dry_run=True), indent=1, default=str))
+    elif len(sys.argv) >= 2 and sys.argv[1] == '--key-check':
+        print(key_check(max_age_s=0))
     elif len(sys.argv) >= 3 and sys.argv[1] == '--selfcheck':
         print(selfcheck(sys.argv[2]))
     else:

@@ -31,11 +31,14 @@ written by the engine to /opt/trades/<name>.log). "Idle" therefore means "no gen
 mine has finished evaluating", which after IDLE_GRACE_S means the queue is stuck or the
 genome never got queued -- both worth demoting.
 
-NO MONEY, NO SUBMISSIONS YET
-============================
-Phase 2 adds daily self-hosted submissions of the promoted genome to a Numerai model slot,
-with a no-stake API key. Until then live_enabled()/can_execute_live() are False and
-caps() is None, exactly like domain_forecast.
+LIVE = SUBMITTING, UNSTAKED (Phase 2)
+====================================
+Promotion (monitor.py's usual path) makes a strategy "live"; the evaluator daemon then
+submits that genome's predictions to Numerai's model slot (numerai_engine.MODEL_SLOT,
+`6sr_evolved`) once per round, trained on every 8th era of all resolved data. The bar
+for promotion is live_track_record(): beating the template on the sealed HOLDOUT by
+HOLDOUT_T_MIN standard errors. No money moves: the API key is refused if it has any
+staking scope. live_enabled() honours domain.live_switch() like every other domain.
 
 Select it with DOMAIN=numerai.
 """
@@ -249,21 +252,102 @@ def importability(source_or_path):
 
 
 # --------------------------------------------------------------------- criterion 4
+#
+# Phase 2: "live" means the evaluator daemon submits the promoted genome's predictions to
+# Numerai's MODEL_SLOT once per round (numerai_engine.submit_round). Unstaked. The cap is
+# the API key itself: numerai_engine.key_check refuses any key with a staking scope, so
+# nothing in this container can move NMR however its code is edited -- the venue enforces
+# it, not this file.
+
+# One completed evaluation already spans 207 SELECT eras and 213 HOLDOUT eras; the
+# evidence bar is live_track_record below, not an action count. See monitor.py.
+MIN_LIVE_TRADES = 1
+MIN_LIVE_AGE_S = 0
+
+# The promotion bar on the sealed HOLDOUT: the genome must beat the template there, on
+# the same paired payout metric, by at least this many standard errors. 2.0 because the
+# HOLDOUT is the only out-of-sample evidence there is, and Phase 0 showed a genome that
+# won on older eras and lost on the newest ones.
+HOLDOUT_T_MIN = 2.0
+
 
 def live_enabled():
-    return False, 'numerai submissions are Phase 2 (NUMERAI.md); nothing is submitted yet'
+    """(enabled, reason). Fails closed: the operator's switch, the data, then the key."""
+    ok, why = domain.live_switch()
+    if not ok:
+        return False, why
+    eng = _engine()
+    if eng is None:
+        return False, 'numerai_engine unavailable'
+    ok, why = eng.ready()
+    if not ok:
+        return False, why
+    return eng.key_check()
 
 
 def caps():
-    return None
+    eng = _engine()
+    if eng is None:
+        return None
+    return {'model_slot': eng.MODEL_SLOT, 'stake': 0,
+            'forbidden_key_scopes': list(eng.FORBIDDEN_SCOPES),
+            'submissions_per_round': 1}
 
 
 def can_execute_live(name):
-    return False, 'numerai submissions are Phase 2 (NUMERAI.md); nothing is submitted yet'
+    """Can THIS strategy be submitted? Its genome must have a clean full evaluation, and
+    live must be enabled at all. Fails closed."""
+    ok, why = live_enabled()
+    if not ok:
+        return False, why
+    eng = _engine()
+    try:
+        res = eng.result(eng.genome_hash(domain.STRATEGIES_DIR / name))
+    except Exception as e:
+        return False, f'could not read {name}\'s genome ({e})'
+    if not res or res.get('status') != 'ok':
+        return False, f'{name}\'s genome has no clean full evaluation yet'
+    return True, ''
+
+
+def live_track_record(name):
+    """Should it go live? Only if its advantage over the template survives on the sealed
+    HOLDOUT eras -- the evidence nothing in the loop was allowed to rank on. Fails closed."""
+    eng = _engine()
+    if eng is None:
+        return False, 'numerai_engine unavailable'
+    try:
+        h = eng.genome_hash(domain.STRATEGIES_DIR / name)
+        rh = eng.reference_hash()
+        sel = eng.paired(eng.result(h), eng.result(rh))
+        hold = eng._read_json(eng.holdout_path(h))
+        ref_hold = eng._read_json(eng.holdout_path(rh))
+        hp = eng.paired({**hold, 'status': 'ok'}, {**ref_hold, 'status': 'ok'}) \
+            if hold and ref_hold else None
+    except Exception as e:
+        return False, f'HOLDOUT check failed ({e})'
+    if eng.result(h) is None:
+        return False, 'genome not evaluated yet'
+    if not sel or sel['lcb'] <= 0:
+        return False, 'does not beat the template on SELECT'
+    if not hp:
+        return False, 'no HOLDOUT evaluation for this genome'
+    if hp['t'] < HOLDOUT_T_MIN:
+        return False, (f'HOLDOUT advantage {hp["mean_diff"]:+.4f} is only t={hp["t"]:.1f} '
+                       f'(need {HOLDOUT_T_MIN})')
+    return True, (f'HOLDOUT {hp["mean_diff"]:+.4f} vs template, t={hp["t"]:.1f} over '
+                  f'{hp["eras"]} eras')
 
 
 def promotion_sizing(name):
-    return None
+    eng = _engine()
+    if eng is None:
+        return None
+    try:
+        return {'model_slot': eng.MODEL_SLOT,
+                'genome': eng.genome_hash(domain.STRATEGIES_DIR / name), 'stake': 0}
+    except Exception:
+        return None
 
 
 def prepare_live(name):
@@ -271,7 +355,10 @@ def prepare_live(name):
 
 
 def retire_live(old_name):
-    return True, []
+    """Nothing to flatten: no position exists. Whatever the old genome submitted for a
+    round already in progress stands; the next round gets the new leader."""
+    return True, [f'  {old_name}: no position to flatten; its submission for the current '
+                  f'round (if any) stands until the new leader submits']
 
 
 # --------------------------------------------------------------------- criterion 6
@@ -510,7 +597,22 @@ def report_experiments():
 
 
 def report_live(live_name):
-    pass
+    """One line on what was last submitted, and what Numerai has resolved so far."""
+    eng = _engine()
+    if eng is None:
+        return
+    recs = sorted(eng.SUBMISSIONS_DIR.glob('*.json'))
+    if recs:
+        r = eng._read_json(recs[-1]) or {}
+        print(f'Numerai live: round {r.get("round")} {r.get("status")} for '
+              f'{r.get("strategy")} [{r.get("genome")}] to {r.get("slot")}'
+              f'{"" if r.get("status") == "submitted" else " -- " + str(r.get("reason"))}')
+    else:
+        print(f'Numerai live: {live_name} is promoted; nothing submitted yet')
+    perf = eng.live_performance()
+    if perf:
+        resolved = [p for p in perf if p.get('resolved')]
+        print(f'  {eng.MODEL_SLOT}: {len(perf)} round(s) with scores, {len(resolved)} resolved')
 
 
 def _pid_alive():

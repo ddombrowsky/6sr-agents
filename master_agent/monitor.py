@@ -257,8 +257,14 @@ INTEGRITY_BASELINE = Path('/opt/.integrity_baseline.json')
 # MIN_LIVE_SCORE is deliberately NOT collapsed into DOMAIN.STARTING_SCORE even though the
 # two are currently equal. This one is promotion policy -- "must actually be up on where
 # it started" -- and a domain is free to decide a strategy starts at 0.
-MIN_LIVE_TRADES = 20        # actions logged before a strategy may go live
-MIN_LIVE_AGE_S = 2 * 3600   # seconds between its first and last action
+#
+# The first two count ACTIONS, and what one action is worth is the domain's business: 20
+# fills over 2h is a track record for a market maker, but a numerai strategy logs one
+# action per completed evaluation of its genome, which already covers hundreds of eras --
+# it would never reach 20 and could never go live. A domain overrides them the same way
+# it overrides SCORE_TIE_EPS; every domain that does not keeps the values below exactly.
+MIN_LIVE_TRADES = getattr(DOMAIN, 'MIN_LIVE_TRADES', 20)       # actions logged first
+MIN_LIVE_AGE_S = getattr(DOMAIN, 'MIN_LIVE_AGE_S', 2 * 3600)   # first-to-last action span
 MIN_LIVE_SCORE = 1000.0     # must actually be up on its starting balance
 
 # How long a revised main.py gets to prove it runs and persists state before the gate

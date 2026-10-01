@@ -476,3 +476,43 @@ neutralize 0.9. Two problems:
 - **Model slot** `6sr_evolved` (Classic, id `7b87063b-51c9-4e8a-b567-c026296da56a`),
   created with `addModel` using that key, for the promoted strategy only. The account's
   original model `david101011` is not touched by this system.
+
+---
+
+## Phase 2 — built and dry-run tested (2026-10-01); nothing submitted yet
+
+- **Pipeline** (`numerai_engine.submit_round`, run by the evaluator daemon every 10 min,
+  before any evaluation job): promoted strategy with `live.flag` → `domain.live_switch()`
+  → API key has `upload_submission` and **no** `stake`/`web3_staking` scope (refused
+  otherwise — the money cap) → round open by its own `openTime..closeTime` → this genome
+  not yet submitted for this round → download `live.parquet` → train the genome on the
+  **live split** (every 8th era of *all* resolved eras, train + validation: 855,754 rows)
+  → predict → rank → `upload_predictions` to `6sr_evolved`. A record per round goes to
+  `/opt/numerai_data/submissions/<round>.json`.
+- **Live split isolation:** it must train on validation targets, so it runs as uid 65000
+  (not `nobody`) with umask 077 and a 0700 out dir holding exactly the targets it needs.
+  Its files are unreadable to later `nobody` evaluations unless a genome deliberately
+  chmods a stash — accepted, documented, and only promoted genomes reach this split.
+- **Promotion bar:** `live_track_record` = SELECT lcb > 0 *and* HOLDOUT paired advantage
+  with t ≥ 2. Monitor's `MIN_LIVE_TRADES`/`MIN_LIVE_AGE_S` are now domain-overridable
+  (numerai: 1 and 0 — one evaluation already spans 400+ eras).
+- **Gate results on the current population:** the best SELECT genome (score 1065.1)
+  **fails HOLDOUT** (−0.0028, t −0.1); `seed_f9d509f8d566` (neutralize 0.75) passes
+  (+0.0526, t 2.1) and is the only promotable strategy. The HOLDOUT gate is doing the job
+  Phase 0 said it would need to.
+- **Found and fixed:** `numerapi.check_round_open()` answers for the *staking* window
+  (`closeStakingTime`, ~1 h after open); round 1367 read "not open" with 22 h of
+  submission window left. The engine reads `openTime`/`closeTime` itself.
+- **Dry run** (`numerai_engine.py --submit-dry-run <dir>`) for `seed_f9d509f8d566` on
+  round 1367: live fit 263 s, 6,914 live rows predicted and ranked, nothing uploaded.
+- **First glm revision, final:** 27 tool calls, a 4-target rank-averaged LightGBM ensemble
+  with neutralization 0.9 and a self-imposed fit deadline; quick split +0.0498 vs
+  template. Its genome (`5240dae1bcf798d3`) is queued for a full evaluation; the
+  throwaway clone was untracked.
+
+### To go live
+
+`docker exec ssr_agent07 bash -c 'cd /opt/master_agent && . /opt/env.sh && python monitor.py --promote seed_f9d509f8d566'`
+— the usual gates apply — then the daemon submits within ~10 minutes. With the emperor
+on, monitor does this itself each cycle for whichever leader clears the HOLDOUT bar.
+Resolved live scores arrive ~89 days after each round (`report_live` prints them).
