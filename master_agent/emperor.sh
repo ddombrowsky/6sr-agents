@@ -138,7 +138,7 @@ duration_to_seconds() {
 # type, so emperor_logs/ doesn't grow unbounded across a script that's
 # designed to run forever.
 prune_logs() {
-    for pattern in "monitor_*.log" "agent_*.log" "prompt_*.txt"; do
+    for pattern in "monitor_*.log" "agent_*.log" "prompt_*.txt" "rev_*.log"; do
         # shellcheck disable=SC2086
         ls -1t "$LOG_DIR"/$pattern 2>/dev/null | tail -n +$((LOG_RETENTION_CYCLES + 1)) | while read -r f; do
             rm -f "$f"

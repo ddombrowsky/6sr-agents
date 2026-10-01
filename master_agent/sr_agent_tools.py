@@ -376,6 +376,12 @@ def backtest_forecast_strategy(strategy_path: str, n: int = 2000) -> str:
         return f'error: {type(e).__name__}: {e}'
 
 
+# Per-process memo for backtest_numerai_strategy, keyed by the genome's content hash.
+# A revise session is one process, so this dies with it -- no staleness across sessions,
+# no repeated ~2min quick evaluations within one.
+_NUMERAI_BACKTEST_MEMO = {}
+
+
 def backtest_numerai_strategy(strategy_path: str) -> str:
     """QUICK evaluation of a numerai strategy, paired against the template genome.
 
@@ -386,10 +392,29 @@ def backtest_numerai_strategy(strategy_path: str) -> str:
     minus the template's on the same eras. Synchronous and slow (~1.5-2 min, plus any
     wait for the evaluator daemon's current job), which is why it is one call per real
     change. Imported lazily for the same reason backtest_strategy is.
+
+    Memoized on the genome's content hash (numerai_engine.genome_hash -- the very hash
+    the evaluator logs and pairs on: every *.py except main.py plus config.json sans
+    `name`). The quick split is deterministic, so an unchanged genome is the same answer
+    it gave before, and a re-call -- after a patch that failed to apply, or re-measuring
+    the baseline of a revision that only touched comments (both burned ~2 min apiece,
+    repeatedly, in the 2026-10-01 revise transcripts) -- returns instantly. Any edit to
+    model.py / config.json / a satellite *.py changes the hash and forces a real run;
+    errors are never cached. Per-process: a fresh revise session starts empty, and the
+    engine's real evaluation still happens once per distinct genome.
     """
     try:
-        from numerai_engine import backtest
-        return json.dumps(backtest(strategy_path))
+        from numerai_engine import backtest, genome_hash
+        key = genome_hash(strategy_path)
+        cached = _NUMERAI_BACKTEST_MEMO.get(key)
+        if cached is not None:
+            return cached + ('\n(cached: genome hash unchanged since the last call '
+                             '-- no genome file has changed since it ran)')
+        out = json.dumps(backtest(strategy_path))
+        _NUMERAI_BACKTEST_MEMO[key] = out
+        if len(_NUMERAI_BACKTEST_MEMO) > 12:
+            _NUMERAI_BACKTEST_MEMO.pop(next(iter(_NUMERAI_BACKTEST_MEMO)))
+        return out
     except Exception as e:
         return f'error: {type(e).__name__}: {e}'
 

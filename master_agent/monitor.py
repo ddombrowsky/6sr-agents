@@ -353,6 +353,9 @@ MANUAL_REVISION_POLL_S = int(os.environ.get('MANUAL_REVISION_POLL_S', 30))
 # separate signal for aborting one specific in-flight wait; touching EXIT_FILE keeps
 # meaning exactly what it always has.
 MANUAL_REVISION_ABORT_FILE = Path('/opt/.revision_abort')
+# Revise-session transcripts land here (one file per revision, see
+# _print_revision_transcript); emperor.sh prunes rev_*.log with the other log types.
+EMPEROR_LOG_DIR = MANUAL_REVISION_PROMPT_FILE.parent
 
 
 def _strategy_python():
@@ -968,6 +971,44 @@ def _check_revision_interpreter():
     return ok
 
 
+TRANSCRIPT_INLINE_TAIL_LINES = 80
+
+
+def _print_revision_transcript(name, what, stdout, role='', tail=TRANSCRIPT_INLINE_TAIL_LINES):
+    """Full revise-session stdout to its own file in /opt/emperor_logs; bounded tail
+    inline, plus the pointer.
+
+    A revision session prints every tool call and result -- thousands of lines. In the
+    2026-10-01 11:31-18:10 window, three such transcripts were ~90% of a 190KB monitor
+    log, and emperor.sh feeds the whole (last-4000-lines) monitor log to the emperor
+    review agent as its prompt -- the direct reason several of those passes burned out
+    re-reading transcripts instead of cycle summaries. The full session stays grep-able
+    in rev_<name>_<role>_<stamp>.log; the cycle log keeps the pointer plus the last
+    `tail` lines, where the session's final summary -- and, on a failure, the reason --
+    actually lands. Short transcripts (<= tail lines) print whole, as before.
+    """
+    text = (stdout or '').strip()
+    if not text:
+        print(f'{what}: <no transcript on stdout>')
+        return
+    lines = text.splitlines()
+    if len(lines) <= tail:
+        print(text)
+        return
+    footer = '\n'.join(lines[-tail:])
+    try:
+        EMPEROR_LOG_DIR.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+        suffix = f'_{role}' if role else ''
+        path = EMPEROR_LOG_DIR / f'rev_{name}{suffix}_{stamp}.log'
+        path.write_text(text)
+        print(footer + f'\n[full transcript ({len(lines)} lines): {path}]')
+    except OSError as e:
+        print(f'[could not file the full transcript under {EMPEROR_LOG_DIR} ({e}) -- '
+              f'tail only]')
+        print(footer)
+
+
 def _run_revision(name, parent_name, score, leaderboard, obs, role=ROLE_REFINE):
     """Hand one strategy to `master-agent.py revise-strategy`. True only on a clean exit.
 
@@ -1006,7 +1047,9 @@ def _run_revision(name, parent_name, score, leaderboard, obs, role=ROLE_REFINE):
             # Names the role: emperor_logs are the primary input to the next emperor
             # pass, and "did explore ever produce a top-8 strategy" is otherwise
             # unanswerable from the log alone.
-            print(f'Master agent revised {name} ({role}):\n{result.stdout.strip()}')
+            print(f'Master agent revised {name} ({role}):')
+            _print_revision_transcript(name, f'revision transcript for {name} ({role})',
+                                       result.stdout, role=role)
             return True
         # stdout, not just stderr. stderr carries the one-line '[error: ...]' reason and
         # nothing else; stdout is where master-agent.py prints the '  -> tool(...)' /
@@ -1017,8 +1060,13 @@ def _run_revision(name, parent_name, score, leaderboard, obs, role=ROLE_REFINE):
         # REVISION_HISTORY_MAX_MESSAGES, i.e. the last two calls. The failures are exactly
         # the runs worth reading: a success is a revision that worked.
         print(f'Master agent revision failed for {name} ({role}): {result.stderr.strip()}')
+        # Transcript containment: full text to its own rev_ log, tail inline. Failures
+        # are the runs worth reading -- the tail plus the filed file is enough for both
+        # uses.
         if result.stdout.strip():
-            print(f'Master agent transcript for {name} ({role}) before the failure:\n{result.stdout.strip()}')
+            _print_revision_transcript(name,
+                                       f'transcript for {name} ({role}) before the failure',
+                                       result.stdout, role=role)
     except Exception as e:
         print(f'Master agent revision errored for {name} ({role}): {e}')
     return False
@@ -1053,12 +1101,16 @@ def _run_smoke_retry(name, reason, before_head=''):
             capture_output=True, text=True, timeout=REVISION_TIMEOUT,
         )
         if result.returncode == 0:
-            print(f'Master agent retried {name} after smoke failure:\n{result.stdout.strip()}')
+            print(f'Master agent retried {name} after smoke failure:')
+            _print_revision_transcript(name, f'smoke-retry transcript for {name}',
+                                       result.stdout)
             return True
         print(f'Master agent smoke-failure retry failed for {name}: {result.stderr.strip()}')
         # Same reasoning as the stdout print in _run_revision above.
         if result.stdout.strip():
-            print(f'Master agent smoke-retry transcript for {name} before the failure:\n{result.stdout.strip()}')
+            _print_revision_transcript(name,
+                                       f'smoke-retry transcript for {name} before the failure',
+                                       result.stdout)
     except Exception as e:
         print(f'Master agent smoke-failure retry errored for {name}: {e}')
     return False
