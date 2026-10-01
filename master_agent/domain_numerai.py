@@ -657,7 +657,11 @@ def report_experiments():
 
 
 def report_live(live_name):
-    """Per slot: what was last submitted, and how many rounds Numerai has resolved."""
+    """Per slot: what was last submitted, and Numerai's live scores so far -- interim
+    (still resolving, labelled with how many of the 60 business days are in) as well as
+    final -- with each evolved slot paired against the template slot on the payout
+    metric. Interim scores start ~6 days after a round opens and are noisy until late in
+    its 60 days; this is a read-out, not an input to any decision."""
     eng = _engine()
     if eng is None:
         return
@@ -667,17 +671,26 @@ def report_live(live_name):
         print(f'Numerai live: {live_name} is promoted; nothing submitted yet')
         return
     latest = rounds[-1]
-    print(f'Numerai live, round {latest.name}:')
+    print(f'Numerai live (submissions: {len(rounds)} round(s), latest {latest.name}):')
     for slot in (LEADER_SLOT, *RANK_SLOTS, BASELINE_SLOT):
         r = eng._read_json(latest / f'{slot}.json')
-        if not r:
-            print(f'  {slot}: nothing this round')
-            continue
-        tail = '' if r.get('status') == 'submitted' else f' -- {r.get("reason")}'
-        perf = eng.live_performance(slot) or []
-        resolved = sum(1 for x in perf if x.get('resolved'))
-        print(f'  {slot}: {r.get("status")} {r.get("strategy")} [{r.get("genome")}]; '
-              f'{resolved} round(s) resolved{tail}')
+        sub = (f'{r.get("status")} {r.get("strategy")} [{r.get("genome")}]'
+               + ('' if r.get('status') == 'submitted' else f' -- {r.get("reason")}')
+               if r else 'nothing this round')
+        line = f'  {slot}: {sub}'
+        summ = eng.live_summary(slot, None if slot == BASELINE_SLOT else BASELINE_SLOT)
+        if summ and summ['rounds']:
+            line += (f'; live scores on {summ["rounds"]} round(s) ({summ["final"]} final, '
+                     f'{summ["interim"]} interim at day {summ["min_day"]}-{summ["max_day"]}'
+                     f'/60): corr60 {summ["mean_corr60"]:+.4f}, mmc60 '
+                     f'{summ["mean_mmc60"]:+.4f}')
+            vs = summ.get('vs_baseline')
+            if vs:
+                line += (f'; vs template {vs["mean_diff"]:+.4f} payout metric, better in '
+                         f'{vs["wins"]}/{vs["rounds"]} rounds')
+        elif r:
+            line += '; no live scores yet (they start ~6 days after a round opens)'
+        print(line)
 
 
 def _pid_alive():

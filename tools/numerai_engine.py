@@ -1033,25 +1033,70 @@ def submit_dry_run(strategy_dir):
                        ids, X, dry_run=True)
 
 
-def live_performance(slot=MODEL_SLOT, max_age_s=12 * 3600):
-    """A slot's resolved round scores from Numerai (cached). -> list of dicts, or None."""
-    cache = DATA_DIR / f'live_performance_{slot}.json'
+LIVE_SCORE_NAMES = ('corr60', 'mmc60', 'bmc')
+
+
+def live_scores(slot=MODEL_SLOT, last_n_rounds=120, max_age_s=6 * 3600):
+    """A slot's live scores from Numerai, interim and final. Cached per slot.
+
+    -> {round: {name: {'value', 'day', 'resolved'}}} for corr60/mmc60/bmc, or None.
+
+    Numerai scores a round daily while its 60-business-day target resolves: `day` counts
+    the business days scored so far and `resolved` turns true at the end. Interim values
+    are noisy early and firm up as `day` grows. From numerapi.submission_scores, filtered
+    (latest value per round, last N rounds): the unfiltered call times out server-side,
+    and round_model_performances_v2 is deprecated.
+    """
+    cache = DATA_DIR / f'live_scores_{slot}.json'
     c = _read_json(cache)
     if c and time.time() - c.get('fetched', 0) < max_age_s:
-        return c['rounds']
+        return {int(k): v for k, v in c['rounds'].items()}
     try:
-        rows = _napi().round_model_performances_v2(slot_id(slot))
-        out = []
+        rows = _napi().submission_scores(slot_id(slot), last_n_rounds=last_n_rounds,
+                                         distinct_on_round=True)
+        out = {}
         for r in rows or []:
-            scores = {sc.get('displayName'): sc.get('value')
-                      for sc in (r.get('submissionScores') or [])}
-            out.append({'round': r.get('roundNumber'), 'resolved': r.get('roundResolved'),
-                        'scores': scores})
+            if r.get('displayName') not in LIVE_SCORE_NAMES or r.get('value') is None:
+                continue
+            out.setdefault(int(r['roundNumber']), {})[r['displayName']] = {
+                'value': float(r['value']), 'day': r.get('day'),
+                'resolved': bool(r.get('resolved'))}
         _write_json(cache, {'fetched': time.time(), 'rounds': out})
         return out
     except Exception as e:
-        log(f'could not fetch live performance for {slot} ({e})')
-        return c['rounds'] if c else None
+        log(f'could not fetch live scores for {slot} ({e})')
+        return {int(k): v for k, v in c['rounds'].items()} if c else None
+
+
+def live_summary(slot, baseline=None):
+    """Summary of a slot's live scores, and paired against `baseline` (another slot) on
+    the payout metric over the rounds both have scores for. -> dict or None."""
+    sc = live_scores(slot)
+    if not sc:
+        return None
+    w = weights()
+
+    def metric(r):
+        if 'corr60' not in r or 'mmc60' not in r:
+            return None
+        return w['corr'] * r['corr60']['value'] + w['mmc'] * r['mmc60']['value']
+
+    rounds = sorted(sc)
+    final = [n for n in rounds if all(v['resolved'] for v in sc[n].values())]
+    out = {'rounds': len(rounds), 'final': len(final), 'interim': len(rounds) - len(final),
+           'min_day': min((v['day'] or 0) for n in rounds for v in sc[n].values()),
+           'max_day': max((v['day'] or 0) for n in rounds for v in sc[n].values())}
+    for name in LIVE_SCORE_NAMES:
+        vals = [sc[n][name]['value'] for n in rounds if name in sc[n]]
+        out[f'mean_{name}'] = float(np.mean(vals)) if vals else None
+    if baseline:
+        base = live_scores(baseline) or {}
+        diffs = [metric(sc[n]) - metric(base[n]) for n in rounds
+                 if n in base and metric(sc[n]) is not None and metric(base[n]) is not None]
+        if diffs:
+            out['vs_baseline'] = {'rounds': len(diffs), 'mean_diff': float(np.mean(diffs)),
+                                  'wins': int(sum(d > 0 for d in diffs))}
+    return out
 
 
 # ---------------------------------------------------------------------- daemon

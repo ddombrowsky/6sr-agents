@@ -555,3 +555,21 @@ leader's slot was **re-uploaded once** (`88e5034a-4c45-4ad1-ae5a-337bdfe6276e`, 
 genome, cached identical predictions) because the record file moved to the per-slot
 layout while the previous daemon, still on old code, was running and no longer found it.
 Harmless here; the lesson is to restart the daemon *before* migrating its state.
+
+### Interim live scores in `report_live` (2026-10-01)
+
+Numerai scores each round daily while its 60-business-day target resolves.
+`numerai_engine.live_scores(slot)` reads them with `numerapi.submission_scores(model_id,
+last_n_rounds=120, distinct_on_round=True)` — the latest corr60/mmc60/bmc per round,
+with `day` (business days scored so far) and a per-score `resolved` flag. Two API notes:
+the unfiltered `submission_scores` call and `intra_round_scores` both fail server-side
+(504/500), and `round_model_performances_v2` is deprecated; its round-level
+`roundResolved` reads true by day 23, so "final" is taken from the per-score flag.
+
+`report_live` now prints, per slot: the latest submission, live scores over N rounds
+(final vs interim, and the day range), mean corr60/mmc60, and for each evolved slot the
+paired difference from `6sr_template` on the payout metric (3·corr60 + 15·mmc60) with a
+win count. First interim scores for round 1367 are due ~2026-10-07. Read-out only — no
+decision consumes live scores. With the emperor off, run it by hand:
+
+    docker exec ssr_agent07 bash -c '. /opt/env.sh; cd /opt/master_agent && python -c "import domain; domain.get().report_live(None)"'
