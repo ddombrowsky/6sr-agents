@@ -71,13 +71,29 @@ that the book prices some TEAMS consistently wrong, so that backing them repeate
 the margin.
 
 `team_bias` is where that hypothesis lives. It maps 'LEAGUE:TEAM' to a probability
-correction added to the book's devigged number for that side, and the default rule below
-bets whenever the corrected belief exceeds the book's by `edge_threshold`. An empty
-team_bias with default biases means the strategy bets NOTHING, which is the correct
-starting point: with no view, the book's price is the best estimate available and every
-bet is a paid coin flip. seed_config and inject_experiments introduce team biases
-mechanically; a revision that reads `record` and derives its own is the interesting
-version of this file, and the one it exists to invite.
+correction to the book's devigged number for that team, in one of two forms:
+
+  "NFL:NYG": 0.04                                   -- at every price
+  "NFL:NYG": {"bias": 0.04, "max_ml": 125}          -- only when the Giants are +125 or
+                                                       shorter; "min_ml" bounds the other
+                                                       end, and either may be omitted
+
+American odds order the same way probability does (-200 < -110 < +125), so the bounds are
+plain numeric comparisons on that team's own moneyline. A view about a team is a view
+about the game: the correction is added to that team's side and subtracted from its
+opponent's, so a negative bias (the book overrates them) bets the opponent rather than
+merely abstaining. team_adjustment() reads both forms; keep using it, or keep the string
+`max_ml` in this file, because the domain only seeds the conditional form into a
+strategy whose main.py mentions it.
+
+The default rule bets whenever the corrected belief exceeds the book's by
+`edge_threshold`. An empty team_bias with default biases means the strategy bets NOTHING,
+which is the correct starting point: with no view, the book's price is the best estimate
+available and every bet is a paid coin flip. seed_config and inject_experiments introduce
+team biases, mostly drawn from /opt/tools/dk_team_report.py's measured findings (every
+finished game DraftKings priced, by team and price band); a revision that reads `record`
+and derives its own is the interesting version of this file, and the one it exists to
+invite.
 """
 import json
 import sys
@@ -114,12 +130,35 @@ def save_state(state):
         json.dump(state, f)
 
 
+def team_adjustment(team_bias, key, ml):
+    """team_bias[key] as a probability correction for that team priced at `ml`, or 0.0.
+
+    A number applies at every price. A dict {'bias', 'min_ml', 'max_ml'} applies only
+    when `ml` is inside the bounds, either of which may be absent; an unpriced side never
+    matches a bounded entry. Raises TypeError/ValueError on a malformed entry.
+    """
+    entry = team_bias.get(key)
+    if entry is None:
+        return 0.0
+    if isinstance(entry, dict):
+        low, high = entry.get('min_ml'), entry.get('max_ml')
+        if low is not None or high is not None:
+            if ml is None:
+                return 0.0
+            if low is not None and float(ml) < float(low):
+                return 0.0
+            if high is not None and float(ml) > float(high):
+                return 0.0
+        entry = entry.get('bias', 0.0)
+    return float(entry)
+
+
 def decide(game, record, state, config):
     """Return 'home', 'away' or None for one not-yet-started `game`.
 
     The default rule: start from DraftKings' own devigged probability for a side, add
     this strategy's corrections (a global home/away tilt, an underdog tilt, and a
-    per-team bias), and bet the side whose corrected belief exceeds the book's price by at
+    per-team bias that may be limited to a price range), and bet the side whose corrected belief exceeds the book's price by at
     least `edge_threshold`. With no corrections configured, nothing clears the threshold
     and the strategy passes on the whole board -- see the module docstring for why that is
     the honest starting point rather than a bug.
@@ -141,9 +180,15 @@ def decide(game, record, state, config):
         belief += home_bias if side == 'home' else -home_bias
         if fair < 0.5:
             belief += dog_bias
-        key = f"{game.get('league')}:{game.get(side)}"
+        # The team view is a view about the game: this side collects its own team's
+        # correction and gives up its opponent's. See the module docstring.
+        other = 'away' if side == 'home' else 'home'
+        league = game.get('league')
         try:
-            belief += float(team_bias.get(key, 0.0))
+            belief += team_adjustment(team_bias, f"{league}:{game.get(side)}",
+                                      game.get(f'{side}_ml'))
+            belief -= team_adjustment(team_bias, f"{league}:{game.get(other)}",
+                                      game.get(f'{other}_ml'))
         except (TypeError, ValueError):
             pass
         edge = belief - fair

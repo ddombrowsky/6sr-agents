@@ -265,6 +265,140 @@ def _known_teams():
     return teams or None
 
 
+def _dk_team_report():
+    return _tool('dk_team_report')
+
+
+# A team_bias entry is a number (a correction at every price) or a dict limiting it to a
+# range of that team's own American moneyline: {'bias': 0.04, 'max_ml': 125} is "the
+# book underrates them by 4 points whenever they are +125 or shorter". See
+# template_repo_draftkings/main.py::team_adjustment for how decide() reads it. The
+# conditional form exists because a price-blind bias cannot say the thing this domain is
+# looking for -- a flat +0.04 on the Giants bets them at -300 and at +250 alike.
+_BIAS_KEYS = ('bias', 'min_ml', 'max_ml')
+
+
+def _bias_value(entry):
+    """The correction an entry carries, either form. Raises TypeError/ValueError."""
+    if isinstance(entry, dict):
+        return float(entry['bias'])
+    if isinstance(entry, bool):
+        raise TypeError('a bool is not a bias')
+    return float(entry)
+
+
+def _bias_entry_ok(entry):
+    """Is `entry` a legal team_bias value? No clamping, no network: config_is_sane's
+    question."""
+    try:
+        if not -MAX_BIAS <= _bias_value(entry) <= MAX_BIAS:
+            return False
+    except (KeyError, TypeError, ValueError):
+        return False
+    if not isinstance(entry, dict):
+        return True
+    if set(entry) - set(_BIAS_KEYS):
+        return False
+    try:
+        low = None if entry.get('min_ml') is None else float(entry['min_ml'])
+        high = None if entry.get('max_ml') is None else float(entry['max_ml'])
+    except (TypeError, ValueError):
+        return False
+    return low is None or high is None or low <= high
+
+
+def _repair_bias_entry(entry):
+    """(fixed_entry, note) -- note is None when nothing changed, and fixed_entry is None
+    when the entry cannot be salvaged."""
+    if not isinstance(entry, dict):
+        try:
+            value = _bias_value(entry)
+        except (TypeError, ValueError):
+            return None, 'dropped (not a number)'
+        fixed = _clamp(value, -MAX_BIAS, MAX_BIAS)
+        return fixed, (None if fixed == entry else 'clamped')
+    try:
+        value = _clamp(_bias_value(entry), -MAX_BIAS, MAX_BIAS)
+    except (KeyError, TypeError, ValueError):
+        return None, 'dropped (no numeric bias)'
+    fixed = {'bias': value}
+    for key in ('min_ml', 'max_ml'):
+        if entry.get(key) is None:
+            continue
+        try:
+            fixed[key] = int(round(float(entry[key])))
+        except (TypeError, ValueError):
+            return None, f'dropped ({key} is not a number)'
+    if 'min_ml' in fixed and 'max_ml' in fixed and fixed['min_ml'] > fixed['max_ml']:
+        return None, 'dropped (min_ml above max_ml matches no price)'
+    return fixed, (None if fixed == entry else 'normalized')
+
+
+def _bias_signature(entry):
+    if isinstance(entry, dict):
+        return (round(float(entry.get('bias', 0.0)), 4), entry.get('min_ml'),
+                entry.get('max_ml'))
+    return round(float(entry), 4)
+
+
+def _supports_conditional_bias(cfg_path):
+    """Does the main.py beside this config read the dict form? The domain only seeds that
+    form where it will be understood: an older main.py does float(entry), which raises
+    on a dict, so a conditional entry there is a silently dead hypothesis (or, in a
+    revision that does not catch the error, a strategy that skips every game)."""
+    try:
+        return 'max_ml' in (Path(cfg_path).parent / 'main.py').read_text()
+    except Exception:
+        return False
+
+
+# How often a new team opinion is drawn from dk_team_report's measured findings rather
+# than at random. Not 1.0: the findings are a few months of one book's lines and will
+# contain noise, and the random draw is what lets the loop find something the report's
+# fixed rule grid cannot express.
+MEASURED_SHARE = 0.7
+
+
+def _measured_entry(leagues, exclude, conditional_ok):
+    """(team, entry) drawn from the report's findings, or None. Weighted by evidence
+    strength, skipping findings that failed their own holdout and conditional findings a
+    strategy could not express. The bias is the shrunk residual with jitter, so the
+    population explores how strongly to hold a measured view, not only whether to."""
+    import random
+    report = _dk_team_report()
+    if report is None:
+        return None
+    pool = []
+    for f in report.load_findings()[:40]:
+        team = f.get('team') or ''
+        if team in exclude or team.split(':', 1)[0] not in leagues:
+            continue
+        if (f.get('holdout') or {}).get('held') is False:
+            continue
+        conditional = f.get('min_ml') is not None or f.get('max_ml') is not None
+        if conditional and not conditional_ok:
+            continue
+        try:
+            shrunk = float(f['shrunk'])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if abs(shrunk) < 0.005:
+            continue
+        pool.append((f, conditional, abs(shrunk)))
+    if not pool:
+        return None
+    f, conditional, _ = random.choices(pool, weights=[w for _, _, w in pool])[0]
+    value = round(_clamp(float(f['shrunk']) * random.uniform(0.8, 1.5),
+                         -MAX_BIAS, MAX_BIAS), 4)
+    if not conditional:
+        return f['team'], value
+    entry = {'bias': value}
+    for key in ('min_ml', 'max_ml'):
+        if f.get(key) is not None:
+            entry[key] = int(f[key])
+    return f['team'], entry
+
+
 # --------------------------------------------------------------------------------------
 # Criterion 1: fitness resolvable inside a cycle.
 # --------------------------------------------------------------------------------------
@@ -432,8 +566,11 @@ def config_signature(state_entry):
     except Exception:
         return None
     bias = cfg.get('team_bias')
-    bias_sig = tuple(sorted((k, round(float(v), 4)) for k, v in bias.items())) \
-        if isinstance(bias, dict) else None
+    try:
+        bias_sig = tuple(sorted((k, _bias_signature(v)) for k, v in bias.items())) \
+            if isinstance(bias, dict) else None
+    except (TypeError, ValueError):
+        bias_sig = repr(bias)
     leagues = cfg.get('leagues')
     return (cfg.get('edge_threshold'),
             tuple(sorted(leagues)) if isinstance(leagues, list) else None,
@@ -770,14 +907,15 @@ def repair_config(cfg_path, name, obs):
                 repairs.append(f'team_bias[{key!r}] dropped '
                                f"(not a 'LEAGUE:TEAM' key)")
                 continue
-            try:
-                fixed[key] = _clamp(float(value), -MAX_BIAS, MAX_BIAS)
-            except (TypeError, ValueError):
-                repairs.append(f'team_bias[{key!r}] {value!r} dropped (not a number)')
+            entry, note = _repair_bias_entry(value)
+            if entry is None:
+                repairs.append(f'team_bias[{key!r}] {value!r} {note}')
+                continue
+            fixed[key] = entry
         if len(fixed) > MAX_TEAM_BIAS_ENTRIES:
             # Keep the strongest opinions: a bias near zero is not a hypothesis, and
             # truncating in dict order would drop by insertion accident instead.
-            kept = dict(sorted(fixed.items(), key=lambda kv: -abs(kv[1]))
+            kept = dict(sorted(fixed.items(), key=lambda kv: -abs(_bias_value(kv[1])))
                         [:MAX_TEAM_BIAS_ENTRIES])
             repairs.append(f'team_bias trimmed from {len(fixed)} to '
                            f'{MAX_TEAM_BIAS_ENTRIES} entries (kept the largest)')
@@ -785,7 +923,7 @@ def repair_config(cfg_path, name, obs):
         if fixed != bias:
             if not any(r.startswith('team_bias') for r in repairs):
                 repairs.append('team_bias values clamped to '
-                               f'[-{MAX_BIAS}, {MAX_BIAS}]')
+                               f'[-{MAX_BIAS}, {MAX_BIAS}] or normalized')
             cfg['team_bias'] = fixed
 
     if not repairs:
@@ -821,7 +959,7 @@ def config_is_sane(cfg, name, obs):
         for key, value in bias.items():
             if not isinstance(key, str) or ':' not in key:
                 return False
-            if not -MAX_BIAS <= float(value) <= MAX_BIAS:
+            if not _bias_entry_ok(value):
                 return False
         return True
     except (KeyError, TypeError, ValueError):
@@ -856,12 +994,19 @@ def inject_experiments(cfg_path, obs):
     # a strategy that filled team_bias early would otherwise be frozen forever.
     if len(bias) >= MAX_TEAM_BIAS_ENTRIES:
         bias.pop(random.choice(sorted(bias)))
-    team = random.choice(sorted(candidates))
-    value = round(random.uniform(-MAX_BIAS, MAX_BIAS), 4)
+    drawn = None
+    if random.random() < MEASURED_SHARE:
+        drawn = _measured_entry(leagues, set(bias), _supports_conditional_bias(cfg_path))
+    source = 'measured'
+    if drawn is None:
+        drawn = (random.choice(sorted(candidates)),
+                 round(random.uniform(-MAX_BIAS, MAX_BIAS), 4))
+        source = 'random'
+    team, value = drawn
     bias[team] = value
     cfg['team_bias'] = bias
     json.dump(cfg, open(cfg_path, 'w'), indent=2)
-    print(f'  seeded team_bias[{team!r}]={value}')
+    print(f'  seeded team_bias[{team!r}]={value} ({source})')
     return True
 
 
@@ -889,9 +1034,16 @@ def seed_config(cfg_path, name, obs):
         leagues = random.sample(known, k=random.randint(1, len(known)))
     teams = _known_teams()
     bias = {}
-    if teams:
-        candidates = sorted(t for t in teams if t.split(':', 1)[0] in leagues)
-        for team in random.sample(candidates, k=min(3, len(candidates))):
+    conditional_ok = _supports_conditional_bias(cfg_path)
+    for _ in range(3):
+        if random.random() < MEASURED_SHARE:
+            drawn = _measured_entry(leagues, set(bias), conditional_ok)
+            if drawn:
+                bias[drawn[0]] = drawn[1]
+    if teams and len(bias) < 3:
+        candidates = sorted(t for t in teams
+                            if t.split(':', 1)[0] in leagues and t not in bias)
+        for team in random.sample(candidates, k=min(3 - len(bias), len(candidates))):
             bias[team] = round(random.uniform(-MAX_BIAS, MAX_BIAS), 4)
     # The two flat biases are drawn FIRST so edge_threshold can be drawn above them.
     # Drawing all three independently -- which this did -- puts a large slice of the
@@ -961,10 +1113,22 @@ def tweak_config(parent_cfg_path, new_cfg_path, new_name):
         jittered = {}
         for team, value in bias.items():
             try:
-                jittered[team] = round(_clamp(float(value) * random.uniform(0.9, 1.1),
-                                              -MAX_BIAS, MAX_BIAS), 4)
-            except (TypeError, ValueError):
+                scaled = round(_clamp(_bias_value(value) * random.uniform(0.9, 1.1),
+                                      -MAX_BIAS, MAX_BIAS), 4)
+            except (KeyError, TypeError, ValueError):
                 continue
+            if not isinstance(value, dict):
+                jittered[team] = scaled
+                continue
+            # Nudge the price bounds too, a step of 10 in American odds at a time: the
+            # band edge is as much a part of the hypothesis as the size.
+            entry = {'bias': scaled}
+            for key in ('min_ml', 'max_ml'):
+                if value.get(key) is not None:
+                    entry[key] = int(value[key]) + random.choice((-10, 0, 0, 10))
+            if entry.get('min_ml', -10**6) > entry.get('max_ml', 10**6):
+                entry = dict(value, bias=scaled)
+            jittered[team] = entry
         new_cfg['team_bias'] = jittered
     new_cfg.pop('force_slate', None)
     json.dump(new_cfg, open(new_cfg_path, 'w'), indent=2)
@@ -1055,6 +1219,14 @@ SETTLE_PID_FILE = TRADES_DIR / '.dk_settle.pid'
 BOOK_LOG = TRADES_DIR / 'dk_book.log'
 SETTLE_LOG = TRADES_DIR / 'dk_settle.log'
 
+# The team report's history is refreshed about once a day, as a one-shot job rather than a
+# daemon: yesterday's games are the only new data, and the first run (a full crawl since
+# DraftKings appeared on ESPN) takes tens of minutes, which must not block a cycle.
+REPORT_SCRIPT = Path('/opt/tools/dk_team_report.py')
+REPORT_PID_FILE = TRADES_DIR / '.dk_team_report.pid'
+REPORT_LOG = TRADES_DIR / 'dk_team_report.log'
+REPORT_REFRESH_S = 20 * 3600
+
 
 def _pid_alive(pid_file, name_fragment):
     """Pid file plus two confirmations, same reasoning as domain_kalshi._pid_alive: a
@@ -1094,6 +1266,31 @@ def _spawn(script, pid_file, log_file, interval):
     return proc.pid
 
 
+def _refresh_team_report():
+    """Start a background `dk_team_report.py --update --quiet` when the stored history is
+    more than REPORT_REFRESH_S old and none is already running. Never raises: the report
+    feeds seeding, and a stale seed bank is a weaker search, not a broken cycle."""
+    report = _dk_team_report()
+    if report is None or not REPORT_SCRIPT.exists():
+        return
+    try:
+        if time.time() - report.updated_at() < REPORT_REFRESH_S:
+            return
+        if _pid_alive(REPORT_PID_FILE, 'dk_team_report'):
+            return
+        TRADES_DIR.mkdir(parents=True, exist_ok=True)
+        log = open(REPORT_LOG, 'a')
+        proc = subprocess.Popen(
+            [_strategy_python(), '-u', str(REPORT_SCRIPT), '--update', '--quiet'],
+            stdout=log, stderr=subprocess.STDOUT, cwd=str(REPORT_SCRIPT.parent),
+            preexec_fn=os.setsid,
+        )
+        REPORT_PID_FILE.write_text(str(proc.pid))
+        print(f'Started dk_team_report --update (pid {proc.pid}) -> {REPORT_LOG}')
+    except Exception as e:
+        print(f'could not refresh the team report ({e})')
+
+
 def ensure_background_jobs():
     """Start whichever daemon is not already running, then report on freshness.
     Idempotent and called once per cycle; the common path is two liveness checks and a
@@ -1104,6 +1301,8 @@ def ensure_background_jobs():
     if not _pid_alive(SETTLE_PID_FILE, 'dk_settle'):
         pid = _spawn(SETTLE_SCRIPT, SETTLE_PID_FILE, SETTLE_LOG, SETTLE_INTERVAL)
         print(f'Started dk_settle (pid {pid}, every {SETTLE_INTERVAL}s) -> {SETTLE_LOG}')
+
+    _refresh_team_report()
 
     book = _dk_book()
     if book is None:
@@ -1280,6 +1479,15 @@ def prompt_facts():
             'wins most bets and still loses to this null; backing longshots loses most '
             'bets and can beat it for weeks by luck, which is what the confidence prior '
             'is there to discount.'
+        ),
+        'team_findings': (
+            'Measured evidence for team_bias exists: /opt/tools/dk_team_report.py scores '
+            'every finished game DraftKings priced since December 2025, by team and price '
+            'band, against the book\'s own devigged probability. Its ranked findings are '
+            'in /opt/trades/.dk_team_findings.json (team, min_ml, max_ml, n, resid in '
+            'probability points, shrunk, roi, and a holdout check -- a finding whose '
+            'holdout did not hold is most likely noise), and seed_config/'
+            'inject_experiments already draw most new entries from it.'
         ),
         'stake_is_not_a_knob': (
             'the $10 stake lives in dk_book.STAKE and is not in config.json: if bet size '

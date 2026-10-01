@@ -133,6 +133,26 @@ def _is_importable(main_py):
     return importability_report(main_py)[0]
 
 
+def _team_adjustment(team_bias, key, ml):
+    """template_repo_draftkings/main.py::team_adjustment, kept in step with it for the
+    same reason as _default_decide below: a number at every price, or {'bias', 'min_ml',
+    'max_ml'} only inside the bounds."""
+    entry = team_bias.get(key)
+    if entry is None:
+        return 0.0
+    if isinstance(entry, dict):
+        low, high = entry.get('min_ml'), entry.get('max_ml')
+        if low is not None or high is not None:
+            if ml is None:
+                return 0.0
+            if low is not None and float(ml) < float(low):
+                return 0.0
+            if high is not None and float(ml) > float(high):
+                return 0.0
+        entry = entry.get('bias', 0.0)
+    return float(entry)
+
+
 def _default_decide(config):
     """The template's own rule, used when main.py cannot be imported at all. Kept in step
     with template_repo_draftkings/main.py::decide -- if that rule changes, this changes,
@@ -152,9 +172,13 @@ def _default_decide(config):
             belief += home_bias if side == 'home' else -home_bias
             if fair < 0.5:
                 belief += dog_bias
-            key = f"{game.get('league')}:{game.get(side)}"
+            other = 'away' if side == 'home' else 'home'
+            league = game.get('league')
             try:
-                belief += float(team_bias.get(key, 0.0))
+                belief += _team_adjustment(team_bias, f"{league}:{game.get(side)}",
+                                           game.get(f'{side}_ml'))
+                belief -= _team_adjustment(team_bias, f"{league}:{game.get(other)}",
+                                           game.get(f'{other}_ml'))
             except (TypeError, ValueError):
                 pass
             edge = belief - fair

@@ -558,7 +558,78 @@ _removed = DRAFTKINGS.sanitize_config(str(_dk_cfg), None)
 check('draftkings sanitize_config strips force_slate from a live config',
       'force_slate' not in json.loads(_dk_cfg.read_text())
       and any('force_slate' in line for line in _removed), _removed)
+
+# team_bias entries come in two forms: a number, or {'bias', 'min_ml', 'max_ml'} limiting
+# the correction to a band of that team's own moneyline. Every validator has to accept the
+# second form or repair_config silently strips the hypothesis the report seeded, and has
+# to reject a band that matches no price.
+check('draftkings accepts both team_bias forms',
+      DRAFTKINGS._bias_entry_ok(0.05)
+      and DRAFTKINGS._bias_entry_ok({'bias': 0.05, 'max_ml': 125})
+      and DRAFTKINGS._bias_entry_ok({'bias': -0.05, 'min_ml': -200, 'max_ml': -110}))
+check('draftkings rejects malformed bounded entries',
+      not DRAFTKINGS._bias_entry_ok({'bias': 0.05, 'min_ml': 200, 'max_ml': 100})
+      and not DRAFTKINGS._bias_entry_ok({'bias': 0.05, 'cap': 1})
+      and not DRAFTKINGS._bias_entry_ok({'max_ml': 125})
+      and not DRAFTKINGS._bias_entry_ok({'bias': DRAFTKINGS.MAX_BIAS * 2}))
+_dk_cfg.write_text(json.dumps({
+    'name': 'x', 'leagues': ['MLB', 'NFL'], 'edge_threshold': 0.03, 'max_bets_per_day': 5,
+    'home_bias': 0.0, 'underdog_bias': 0.0,
+    'team_bias': {'MLB:NYY': {'bias': 0.5, 'max_ml': 125.4},
+                  'NFL:NYG': {'bias': 0.03, 'min_ml': 200, 'max_ml': 100},
+                  'NFL:DAL': 0.02}}))
+DRAFTKINGS.repair_config(str(_dk_cfg), 'x', None)
+_repaired = json.loads(_dk_cfg.read_text())
+check('draftkings repair clamps a bounded entry, drops an empty band, keeps a number',
+      _repaired['team_bias'] == {'MLB:NYY': {'bias': DRAFTKINGS.MAX_BIAS, 'max_ml': 125},
+                                 'NFL:DAL': 0.02}
+      and DRAFTKINGS.config_is_sane(_repaired, 'x', None), _repaired['team_bias'])
+_dk_child = _dk_dir / 'child.json'
+DRAFTKINGS.tweak_config(str(_dk_cfg), str(_dk_child), 'y')
+_child_bias = json.loads(_dk_child.read_text())['team_bias']
+check('draftkings tweak keeps a bounded entry bounded, within one step of its parent',
+      isinstance(_child_bias.get('MLB:NYY'), dict)
+      and abs(_child_bias['MLB:NYY']['max_ml'] - 125) <= 10
+      and isinstance(_child_bias.get('NFL:DAL'), float), _child_bias)
 shutil.rmtree(_dk_dir, ignore_errors=True)
+
+# decide() must read the bounded form, and a team view must cut both ways: a negative
+# bias on one side bets the opponent. dk_backtest's fallback rule has to agree with the
+# template exactly, or a candidate whose main.py cannot be imported is replayed as a
+# different strategy.
+try:
+    import dk_backtest as _dk_backtest
+    _spec = importlib.util.spec_from_file_location(
+        '_dk_template_main', '/opt/template_repo_draftkings/main.py')
+    _dk_template = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(_dk_template)
+except Exception as _e:
+    _dk_backtest = _dk_template = None
+    _skipped.append(f'draftkings bounded team_bias decide checks ({_e})')
+if _dk_backtest is not None:
+    def _dk_game(nyg_ml, dal_ml):
+        hp, ap = (0.5, 0.5)
+        try:
+            import dk_odds as _o
+            hp, ap = _o.devig(nyg_ml, dal_ml)
+        except Exception:
+            pass
+        return {'league': 'NFL', 'home': 'NYG', 'away': 'DAL', 'home_ml': nyg_ml,
+                'away_ml': dal_ml, 'home_prob': hp, 'away_prob': ap}
+    _cases = [
+        ({'NFL:NYG': {'bias': 0.10, 'max_ml': 125}}, _dk_game(120, -140), 'home'),
+        ({'NFL:NYG': {'bias': 0.10, 'max_ml': 125}}, _dk_game(150, -175), None),
+        ({'NFL:NYG': -0.10}, _dk_game(-150, 130), 'away'),
+        ({'NFL:NYG': {'bias': -0.10, 'min_ml': -200}}, _dk_game(-250, 210), None),
+    ]
+    for _bias, _game, _want in _cases:
+        _cfg = {'edge_threshold': 0.03, 'home_bias': 0.0, 'underdog_bias': 0.0,
+                'team_bias': _bias}
+        _got_bt = _dk_backtest._default_decide(_cfg)(_game, {}, {}, _cfg)
+        _got_tm = _dk_template.decide(_game, {}, {}, _cfg)
+        check(f'draftkings decide {_bias} NYG {_game["home_ml"]:+d} -> {_want}',
+              _got_bt == _want and _got_tm == _want,
+              f'backtest={_got_bt} template={_got_tm}')
 
 # ------------------------------------------------------------------ the live kill switch
 #
