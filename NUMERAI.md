@@ -293,3 +293,91 @@ the module raised KeyError at import on the sdex prompt's facts).
 `touch v/emperor.sh.UNMANAGED && docker start $(cat .containername)`. The stub already
 keeps monitor idle, but the emperor's own self-revision pass would still spend credits
 reviewing an idle loop.
+
+**Step 2 done:** container `ssr_agent07`, `DOMAIN=numerai`, `MASTER_AGENT_MODEL=glm`,
+running inert (`v/emperor.sh.UNMANAGED`). Its interpreter is **Python 3.14**, so Numerai
+pickle uploads (3.12) are out from this venv; Phase 2 submits self-hosted.
+
+---
+
+## Phase 0 results (2026-10-01) — PASS: the budget fits and a gradient exists
+
+Spike code: `scripts/numerai_phase0.py` (deployed to `/opt/numerai_phase0.py`;
+subcommands `cache`, `baseline`, `score`, `combine`, `neutralize`, `noise`, `compare`).
+Outputs in `v/numerai_data/` (`*.npz` predictions, `*.json` results, `*.log`).
+
+### Data and cache
+
+- Download of all v5.3 files: ~6 min at ~30 MB/s.
+- `medium` = **780 features**; **41 targets** (all cached, so target-ensemble genomes work).
+- Train: 2,746,268 rows, eras 1–574 (~4.8k rows/era). Validation: 4,071,435 rows, eras
+  575–1226 (~6.2k rows/era), 91,105 test rows dropped. **Targets resolved through 1226.**
+- Benchmark `v53_lgbm_ender60`: train eras 158–574, **all** validation eras.
+  Meta model: only eras 1133–1226 (94) — BMC, not MMC, is the only long-window metric.
+- int8 memmap cache: **5.6 GB, built in 50 s**. Raw train/validation parquet (8.6 GB)
+  deleted afterwards; disk now 29 GB free.
+
+### Baseline (Numerai's example model, `medium`, every 4th train era, 2000 trees, 8 threads)
+
+| | value |
+|---|---|
+| train rows | 688,182 (144 eras) |
+| fit | **211 s** |
+| predict, 4.0M validation rows (eras 588–1226, 13-era embargo) | 179 s |
+| score (official `numerai_tools`, per era) | 26 s |
+| peak RSS | **5.1 GB** |
+| CORR | mean **0.0287**, std 0.0178, Sharpe 1.61, max DD 0.254 |
+| BMC | mean **+0.0002** (≈ 0: the template *is* the benchmark, as it should be) |
+
+A numpy `numerai_corr` matches the official one to 1e-7 and is the fast path for Phase 1.
+
+### Noise
+
+- Absolute per-era scores are heavily autocorrelated (60-day target overlap): lag-1 0.85
+  for CORR, 0.76 for BMC. 639 eras are worth **n_eff ≈ 45 (CORR) / 86 (BMC)**.
+  SE of an absolute mean: 0.0027 CORR, 0.0012 BMC.
+- **What ranking needs is the paired difference** between two genomes on the same eras,
+  and that is 2–3× tighter: SE **0.0004–0.0009**, n_eff 70–110. So the score should be a
+  paired comparison against a fixed reference on fixed eras, and shrinkage should use
+  the paired SE.
+- Regime drift is large: baseline CORR is 0.040 / 0.028 / 0.019 across eras 588–800 /
+  801–1000 / 1001–1226. Absolute HOLDOUT (recent) scores will always look worse than
+  SELECT; judge the gap relative to the template, never against a fixed bar.
+
+### Variants vs baseline (paired, t = mean diff / SE)
+
+| variant | ΔCORR (t) | ΔBMC (t) | per-block ΔBMC (588–800 / 801–1000 / 1001+) | cost |
+|---|---|---|---|---|
+| V1 train on `target_teager2b_60` | +0.0001 (0.1) | +0.0011 (1.2) | +0.0026 / +0.0029 / **−0.0020** | 1 fit |
+| V2 rank-avg baseline + V1 | **+0.0012 (2.4)** | +0.0006 (1.2) | +0.0013 / +0.0014 / −0.0010 | free |
+| V3 50% neutralization vs all 780 features | −0.0022 (−2.5) | **+0.0024 (4.6)** | +0.0024 / +0.0028 / +0.0020 | 421 s |
+| V4 2× training data (every 2nd era) | +0.0002 (0.5) | +0.0001 (0.2) | — | fit 422 s, RSS 8.1 GB |
+
+Readings:
+
+- **A real gradient exists under this budget.** V3 is significant and stable in all three
+  blocks; V2 improves CORR significantly. The loop has something to find.
+- **V1 is the overfitting trap in miniature:** clearly better on older eras, worse on the
+  most recent block. A SELECT on early/mid validation would have ranked it up and a
+  recent HOLDOUT would have caught it — direct evidence for the three-way split.
+- **CORR and BMC trade off** (V3). The score's weighting between them is a real design
+  choice, and should follow Numerai's current payout formula (read it at Phase 1; do not
+  hardcode from memory).
+- **More data buys nothing here** (V4): every-4th-era training stays the budget. Peak
+  RSS grows 5.1 → 8.1 GB for it.
+
+### Operational findings
+
+- **One evaluation at a time, threads pinned.** V1 overlapped a numpy job: load 16 on 8
+  cores and the fit took **1336 s instead of 211 s** — LightGBM's OpenMP degrades badly
+  when oversubscribed. The evaluator must be serial and set `OMP_NUM_THREADS`/`n_jobs`.
+- **Evaluation ≈ 7 min** (fit 3.5 + predict 3 + score 0.5). Predicting all 4M validation
+  rows is ~40% of it; SELECT on alternate eras would roughly halve predict + score.
+- **Neutralization costs 7 min** with per-era `lstsq` over 780 features — as much as a
+  fit. If genomes neutralize inside `predict()`, the time budget must allow for it, or the
+  engine should offer a fast shared neutralizer.
+- At 7 min per genome, the evaluator gets ~8 genomes/hour. Cycle cadence and
+  `RANK_GRACE_S` should be sized from that, not from the image default.
+
+**Kill criteria: none hit.** 7 min < 20–30 min, 5 GB coexists with everything else,
+and V2/V3 show headroom. Proceed to Phase 1.
