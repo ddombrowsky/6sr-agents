@@ -824,6 +824,9 @@ _DOMAIN_TOOL_NAMES = {
     'yield': frozenset({'backtest_yield_strategy'}),
     'forecast': frozenset({'backtest_forecast_strategy'}),
     'kalshi': frozenset({'backtest_kalshi_strategy'}),
+    # Generic-only until NUMERAI.md Phase 1 adds backtest_numerai_strategy. Listed now so
+    # the domain can never be handed the sdex surface, same reasoning as 'null' above.
+    'numerai': frozenset(),
     'sdex_maker': frozenset({
         'backtest_maker_strategy', 'sweep_maker_config', 'get_tape_stats', 'get_friction',
         'get_market_history', 'get_market_regime', 'get_dex_cex_basis',
@@ -1435,8 +1438,33 @@ def _build_yield_revision_system_prompt():
     )
 
 
+# NUMERAI.md step-1 placeholder. domain_numerai.observe() always returns None until the
+# scoring engine exists, so monitor never asks for a revision and this prompt is never
+# sent. It exists because without a branch here a numerai run falls through to the sdex
+# builder, which reads sdex-only _FACTS keys and raises KeyError at import -- taking the
+# whole module down, not just revisions. Phase 1 replaces it with the real prompt.
+def _build_numerai_revision_system_prompt():
+    return (
+    'You are the strategy-revision agent for an evolutionary system playing the Numerai '
+    'Classic tournament. A strategy is a model: `model.py` defines `fit(X, y, eras, '
+    'config)` and `predict(model, X, eras, config)`, and config.json holds its knobs. An '
+    'evaluator outside your reach trains it on training eras and scores its predictions '
+    'on held-out eras by per-era correlation contribution beyond Numerai\'s benchmark '
+    f'model ("{_FACTS["null_baseline"]}"). Fitness starts at '
+    f'{_FACTS["starting_score"]:.0f}. The scoring engine is NOT BUILT YET, so nothing you '
+    'change can be evaluated: make no changes, and reply that the domain is a stub.'
+    )
+
+
+def _numerai_stub_prompt(strategy_name, strategy_path) -> str:
+    return (f'`{strategy_name}` at `{strategy_path}` belongs to the numerai domain, whose '
+            f'scoring engine does not exist yet (NUMERAI.md). Make no changes.')
+
+
 if _DOMAIN.NAME == 'null':
     REVISION_SYSTEM_PROMPT = _build_null_revision_system_prompt()
+elif _DOMAIN.NAME == 'numerai':
+    REVISION_SYSTEM_PROMPT = _build_numerai_revision_system_prompt()
 elif _DOMAIN.NAME == 'forecast':
     REVISION_SYSTEM_PROMPT = _build_forecast_revision_system_prompt()
 elif _DOMAIN.NAME == 'sdex_maker':
@@ -2546,6 +2574,8 @@ def _compose_revision_messages(strategy_name: str, parent_name: str, parent_scor
         else:
             prompt = _refine_prompt_null(strategy_name, parent_name, strategy_path,
                                          parent_score, leaderboard, price_line)
+    elif _DOMAIN.NAME == 'numerai':
+        prompt = _numerai_stub_prompt(strategy_name, strategy_path)
     elif _DOMAIN.NAME == 'forecast':
         if role == ROLE_EXPLORE:
             prompt = _explore_prompt_forecast(strategy_name, strategy_path, leaderboard,

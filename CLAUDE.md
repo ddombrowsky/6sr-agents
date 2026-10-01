@@ -41,7 +41,7 @@ python emperor-agent.py
 `create.sh` builds a container **and the `v/` volume it runs against**, for one domain:
 
 ```
-./create.sh [--reuse-volume] [<domain>]        # domain defaults to sdex
+./create.sh [--reuse-volume] [--model <nick>] [<domain>]   # domain defaults to sdex
 docker start $(cat .containername)
 ```
 
@@ -55,11 +55,18 @@ the `domain-baseline` branch `selftest.sh` needs, and `/opt/agents/venv` built b
 *container's* interpreter. The container is left **stopped**; the emperor is held inert
 during setup by `v/emperor.sh.UNMANAGED`, which is removed only after the stop.
 
+`--model <nick>` appends `export MASTER_AGENT_MODEL=<nick>` to `v/env.sh`, which beats
+supervisor's `environment=MASTER_AGENT_MODEL=gpt` for both `emperor-agent.py` and
+`master-agent.py` (both read it, with the same nickname table; `glm` is
+`glm-5.3-flash:cloud`). The nickname is checked against `master-agent.py`'s
+`MODEL_NICKNAMES` because an unknown one falls back to `gpt` silently. Omitted, nothing is
+written and the image default stands.
+
 Which template repo a domain seeds from is read out of `master_agent/domain_<name>.py`'s
 `TEMPLATE_REPO` rather than kept in a table — the mapping is not mechanical
 (`DOMAIN=sdex_maker` clones `/opt/template_repo_maker`), and the container re-answers the
 same question from the imported module at the end so the two are compared. Every
-registered domain has a template in this repo, so all five bootstrap; a domain whose
+registered domain has a template in this repo, so every one bootstraps; a domain whose
 template is missing is refused by name rather than half-built.
 
 `./create.sh null` is the cheap end-to-end test of the whole machine: no money, no
@@ -196,6 +203,12 @@ Everything that *is* about a specific way of making money sits behind one module
   this is a new module, not `domain_null.py` edited in place, because
   `selftest_domain.py`'s differential tests pin `domain_null.py`'s exact behaviour as the
   minimal contract-conformance reference.
+- `master_agent/domain_numerai.py` — the Numerai Classic tournament (`DOMAIN=numerai`,
+  seeds from `template_repo_numerai`, whose genome is `model.py`'s `fit`/`predict`). **A
+  step-1 stub**: it satisfies the contract so `./create.sh --model glm numerai` can build
+  a container for `NUMERAI.md`'s Phase 0, but `observe()` always returns None, so the loop
+  idles (no spawns, no revisions, no credits spent) until the scoring engine exists. Read
+  `NUMERAI.md` before changing it.
 - `master_agent/selftest_domain.py` — run this after touching any of the above. It loads
   the pre-refactor `monitor.py` out of git and requires the new domain members to give the
   same answers, so a behaviour change cannot pass unnoticed.

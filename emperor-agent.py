@@ -65,12 +65,16 @@ import sr_agent_tools  # noqa: E402
 
 MODEL_NICKNAMES = {
     'gpt': 'gpt-oss:120b-cloud',
-    'glm': 'glm-5.2:cloud',
+    'glm': 'glm-5.3-flash:cloud',
     'qwen': 'qwen3.5',
     'buck': 'wonderful_buck_321/sixsr',
     'granite': 'granite4.1:8b',
 }
-MODEL = MODEL_NICKNAMES['gpt']
+# Same selector, same default and same nickname table as master_agent/master-agent.py, so
+# one MASTER_AGENT_MODEL in v/env.sh (create.sh --model) picks the model for both the
+# emperor and the revision agent. This used to be hardcoded to 'gpt', which made the env
+# var reach only half the system. `/model <nick>` in the REPL still overrides it.
+MODEL = MODEL_NICKNAMES.get(os.environ.get('MASTER_AGENT_MODEL', 'gpt'), MODEL_NICKNAMES['gpt'])
 
 
 def _is_cloud_model(model: str) -> bool:

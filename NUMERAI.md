@@ -1,0 +1,295 @@
+# NUMERAI.md — scoping the Numerai Classic tournament as a domain
+
+**Written 2026-10-01.** Scoping, not yet a plan of record. This is FUTURE.md ranked item 6
+("sell the model's output, not the balance") made concrete for one venue, argued against
+the nine criteria at the top of FUTURE.md and against the `master_agent/domain.py`
+contract. Domain name: `numerai` (`DOMAIN=numerai`, `domain_numerai.py`,
+`template_repo_numerai/`).
+
+Account exists; API key pending. **Nothing in Phases 0–1 below needs the key** — every
+dataset is downloadable anonymously (verified, see "Facts checked" below). The key only
+gates Phase 2 (submitting).
+
+---
+
+## Facts checked today, not assumed
+
+Queried `https://api-tournament.numer.ai` anonymously on 2026-10-01:
+
+| Item | Value |
+|---|---|
+| Current data version | `v5.3` (v5.0–v5.2 still listed) |
+| `train.parquet` | 3.30 GB |
+| `validation.parquet` | 5.68 GB |
+| `live.parquet` | 12 MB (daily) |
+| `validation_benchmark_models.parquet` | 128 MB |
+| `train_benchmark_models.parquet` | 65 MB |
+| `meta_model.parquet` | 15 MB |
+| Round 1366 | opened 2026-09-30 12:00Z, closes 2026-10-01 12:00Z, **resolves 2026-12-28** |
+
+So: a new round opens every weekday (Tue–Sat per the notebooks), each has a 24h submission
+window, and each takes **~89 days to resolve**. The payout target is `target` (60 business
+days, "ender60"); `target_ender_20` is the previous one and still in the data.
+
+Host (no container for this worktree yet): 8 cores, **15 GB RAM shared with the local
+qwen3.5 Ollama model** (see memory: no Ollama cloud), **36 GB free** on `/home` (84% used).
+Those three numbers shape everything below more than anything about Numerai does.
+
+From `example-scripts/` (cloned, gitignored):
+
+- Rows are (stock, era); eras are one week apart. Features are int bins 0–4 (missing =
+  whole feature-era filled with 2). Target bins 0, .25, .5, .75, 1.
+- Feature sets in `features.json`: `small`, `medium`, `faith`, `quantum` (807, new in
+  v5.3), `all` (2000+).
+- Metrics come from `numerai_tools.scoring`: `numerai_corr` (CORR) and
+  `correlation_contribution` (MMC against the meta model, **BMC** against a fixed public
+  benchmark — `v53_lgbm_ender60` is what Diagnostics uses). Numerai's own agent framework
+  (`numerai/agents/`) treats **BMC as the research objective** because MMC's reference
+  moves with the crowd; their notebook shows why with the Faith release.
+- Validation needs a **13-era embargo** after the last training era (60-day target
+  overlaps ~12 weekly eras). Their CV config uses `embargo: 13`.
+- Submission is either self-hosted (`numerapi` uploads a predictions CSV for a model
+  slot) or a **cloudpickled `predict(live_features, live_benchmark_models)`** that Numerai
+  runs for you daily — which must match their container's Python (3.12 default) and be
+  free of repo imports.
+
+---
+
+## Against the nine criteria
+
+| # | Criterion | Verdict |
+|---|---|---|
+| 1 | Fitness inside a cycle | **Live: fails badly** (89 days). **Offline: passes** — score a genome on held-out validation eras in minutes. The loop must rank on the offline score; live results become `live_track_record`. |
+| 2 | Cheap offline replay | **Passes natively.** The held-out validation split *is* the replay. Nothing to record or backfill. |
+| 3 | Null strategy | **Passes, cleanly.** The published benchmark (`v53_lgbm_ender60`) — BMC is literally "contribution beyond the null". |
+| 4 | Caps outside agent reach | **Different shape, and better than sdex's.** No money until staking. Numerai API keys are *scoped*: a key created **without the stake scope** cannot move NMR no matter what code runs as root. That is a cap enforced by the venue, which this codebase has never had. See Phase 2. |
+| 5 | Enough independent bets | **Passes with a caveat.** Deterministic: same genome → same score, so ranking is not sampling noise *between runs*. But the score itself is a mean over a few hundred highly autocorrelated eras, so its standard error is real and must be in the score (shrinkage), and selection over many genomes on the same eras overfits them (see "Design problem 2"). |
+| 6 | Where does the information come from? | **Does not apply** in the KALSHI §3 sense — there is no price that already absorbed the features. The model *is* the product. |
+| 7 | Net-of-friction P&L | **Partly.** No friction exists. Payout is `stake × f(CORR, MMC)`; offline BMC/CORR is the closest proxy to it Numerai itself recommends. Honest gap: MMC (paid) ≠ BMC (measured). |
+| 8 | Prize at capacity | **The weak point, stated plainly.** Unstaked submissions earn nothing; payouts scale with NMR staked, so capital becomes the constraint again at Phase 3. What it *teaches* is the strong point — see next section. |
+| 9 | Mutation produces real variance | **Passes by construction.** The genome is model code (`model.py`: preprocessing, feature choice, learner, target ensemble, neutralization). `_run_revision` is the operator that matters. Caveat: the revision model is local qwen3.5 on CPU, which is now the binding constraint on genome quality. |
+
+### Why do this one anyway
+
+FUTURE.md criterion 8's 2026-08-24 note: across five domains the loop has never found an
+edge, and "whether the loop works at all is therefore still untested, because every domain
+so far had scoring that was either noise-dominated or zero-variance. Testing it needs a
+*deterministic* scorer (a fixed dataset and a held-out split)". **This domain is exactly
+that scorer**, on a problem where large, real, well-documented improvements over a naive
+baseline exist (feature sets, deeper GBMs, target ensembles, feature neutralization — the
+example notebooks are a ladder of them). If the loop cannot climb that ladder, nothing
+else in FUTURE.md is worth running on it. If it can, the sealed holdout says so honestly,
+and Numerai's live scoring is an un-gameable external audit three months later.
+
+---
+
+## Design problem 1: compute, not cleverness
+
+A population of LightGBM models on 2000+ features does not fit on this box. The
+`all`-feature training set alone is several GB as int8 before LightGBM's own copies, and
+qwen3.5 already holds a large share of 15 GB. Training time on "deep" params is hours.
+
+Consequences for the design:
+
+- **One evaluator, serial, out of the strategies' hands.** Strategies do not train
+  themselves on a timer the way sdex strategies tick. A single `numerai_evaluator` daemon
+  (supervised by `ensure_background_jobs()`, like the kalshi recorder) pops a queue of
+  `(strategy, genome_hash)` and evaluates one at a time under hard limits: wall-clock
+  timeout, `RLIMIT_AS`, `n_jobs`, `nice`. Concurrency = 1 is the RAM cap.
+- **Fitness is a property of the genome, not of elapsed time.** Score is cached by
+  `sha256(model.py + config.json)`. A strategy's running `main.py` only needs to (re)queue
+  itself when its genome hash changes and otherwise sleep. An unrevised clone with the
+  same genome costs nothing to re-score. (Contrast every previous domain, where score
+  accrued over time and "age" kept leaking into rank.)
+- **A fixed compute budget per evaluation, owned by the engine**, so the loop does not
+  select for "uses more CPU": e.g. downsampled training eras (every 4th, as Numerai's own
+  scout phase does), a capped feature count, a timeout. Over-budget = failed evaluation.
+- **Data prepared once** into an int8 memmap cache under `/opt/numerai_data/` (outside
+  every watched repo, like `/opt/stable/`), then the 9 GB of raw parquet can be deleted.
+  Disk is tight enough (36 GB free) that this matters.
+- **Revision and evaluation contend for the same cores.** Expect to pause or `nice` the
+  evaluator during emperor revision windows; measure in Phase 0 before deciding.
+- `RANK_GRACE_S` must cover queue latency, not resolution time — set from the measured
+  evaluation time × expected queue depth.
+
+## Design problem 2: an offline score that is honest
+
+Three distinct ways the offline score can lie, in order of how likely they are:
+
+1. **Selection overfitting (certain to happen).** Every cycle ranks dozens of genomes on
+   the *same* validation eras. The winner's score is biased upward by construction. Fix:
+   three-way split owned by the engine —
+   - `TRAIN` eras (from `train.parquet`, downsampled) — the only rows `fit()` ever sees,
+   - `SELECT` eras (early/mid validation, after a 13-era embargo) — what `score_path()`
+     ranks on,
+   - `HOLDOUT` eras (the most recent validation eras with resolved targets, after another
+     embargo) — **sealed**: scored only by the promotion gate, never reported to the
+     revision prompt, never ranked on.
+   The SELECT→HOLDOUT gap is the overfitting meter and belongs in `report_experiments()`.
+   Score = shrunk mean per-era BMC (plus a CORR term), penalised by its own standard error
+   so a short or erratic record cannot outrank a steady one — the same job
+   `CONFIDENCE_PRIOR_N` does in `domain_forecast`.
+2. **Leakage by accident.** A genome trains on rows it is later scored on (easy with
+   overlapping 60-day targets). Fix: the engine, not the genome, chooses the rows.
+   The interface is `fit(X, y, eras, config) -> model` and `predict(model, X, eras) ->
+   array`; the engine imports `model.py` in a subprocess and passes SELECT/HOLDOUT
+   *features only*, with ids stripped.
+3. **Leakage on purpose.** The revision LLM runs `exec` as root and can read
+   `validation.parquet`'s targets and bake them into `model.py`. No file permission stops
+   root. Mitigations, none sufficient alone:
+   - run the evaluation subprocess as an unprivileged user with the target memmaps
+     `0600 root` (stops a genome reading them at eval time; does not stop root-at-revision),
+   - a **plausibility ceiling**: a mean per-era SELECT CORR above ~0.10 (real models live
+     at 0.01–0.05) is treated as a leak and scored as a failure, and logged loudly,
+   - the HOLDOUT gap (a memorised SELECT set does not transfer),
+   - and the real answer: **live Numerai scores**, which nothing in the container can
+     touch. This is the same "convention-enforced, audited later" threat model
+     `domain_forecast`'s TRUST MODEL note already accepts, with a far better auditor.
+
+## Design problem 3: what "live" means here
+
+`can_execute_live` / `live_enabled` / `promotion_sizing` stop meaning "trade with money"
+and start meaning "submit to a Numerai model slot". Promotion = the promoted genome's
+predictions are submitted daily for slot `X`. `live_track_record(name)` reads resolved
+round scores (`corr20Rep`-style / payout-target CORR and MMC) for that slot from the API —
+this domain can actually answer that optional member honestly, with a ~3-month lag.
+
+Self-hosted vs pickle upload: **self-hosted first.** It keeps the genome as-is, needs no
+Python-version-matched pickling, and the container already runs 24/7. Its cost is that a
+missed day is a missed round. Pickle upload is the later robustness step for whichever
+genome is promoted, not for the population.
+
+---
+
+## Phased plan
+
+### Phase 0 — spike, no loop code (does not need the API key)
+
+1. Add `numerapi`, `numerai-tools`, `pyarrow`, `lightgbm`, `scikit-learn`, `cloudpickle`
+   to `requirements.txt`; confirm they install in the container's `/opt/agents/venv`.
+2. Download v5.3 train/validation/benchmarks/features.json; build the int8 cache for one
+   fixed feature set (start with `medium`; `small` if RAM forces it); record era ranges
+   and the actual size on disk and in RAM. Delete raw parquet afterwards.
+3. Reproduce the example model (`small`/`medium`, 2000 trees, every-4th era) end to end
+   **on this host with qwen3.5 loaded**: wall time, peak RSS, validation CORR, BMC vs
+   `v53_lgbm_ender60`, and check our per-era numbers equal `numerai_tools`'.
+4. Measure noise: per-era CORR/BMC std and lag-1..13 autocorrelation over the candidate
+   SELECT window → standard error of the mean → how many SELECT eras are needed to
+   separate a 0.002 improvement. This sizes SELECT vs HOLDOUT.
+5. Run 3–4 known-better variants by hand (target ensemble, feature neutralization,
+   different feature set) to confirm the gradient exists under *our* budget. If none of
+   them beat the example model on HOLDOUT within the budget, the budget is wrong, not the
+   loop — fix that before Phase 1.
+
+**Kill / reshape criteria:** a single evaluation over ~20–30 min, or peak RSS that
+cannot coexist with qwen3.5, means shrinking the budget (fewer features, fewer eras,
+fewer trees) until it fits — and if the shrunk problem has no gradient left (step 5),
+stop here.
+
+### Phase 1 — money-free, submission-free `domain_numerai.py`
+
+New files (flat, so `copy.sh` deploys them):
+
+- `tools/numerai_engine.py` — data cache, the three-way split, the `fit`/`predict`
+  subprocess harness, scoring (thin wrapper over `numerai_tools`), plausibility ceiling,
+  the score cache keyed by genome hash. The judge; strategies never import its scoring.
+- `tools/numerai_evaluator.py` — the serial queue daemon.
+- `tools/numerai_backtest.py` — `replay()`'s backend: a *cheaper* evaluation (fewer
+  eras) for the smoke/replay gates, with `beats_null` = BMC > 0 / CORR ≥ benchmark.
+- `master_agent/domain_numerai.py` — the contract wrapper, shaped like
+  `domain_forecast.py`: `score_path` reads the engine's cache (authoritative), `caps()` is
+  `None`, `can_execute_live` is always False in this phase, `SMOKE_ENV = {}`,
+  `config_signature` = genome hash, `seed_config`/`tweak_config` over the few numeric knobs
+  in config.json (learning rate, trees, colsample, feature set name, target name) — with
+  the expectation that revision, not tweak, does the work.
+- `template_repo_numerai/{main.py, model.py, config.json}` — `model.py` holds
+  `fit`/`predict` (the example LightGBM), `main.py` only queues its own genome and sleeps.
+  Same top-level-structure rules as the other templates.
+- `master-agent.py`: `_build_numerai_revision_system_prompt()` + refine prompt +
+  a `backtest_numerai_strategy` tool in the per-domain tool set; numbers via
+  `prompt_facts()` only.
+- `copy.sh` `SYNCED_DIRS` += `template_repo_numerai`; `create.sh` needs nothing new
+  beyond that (the template is read from `TEMPLATE_REPO`). Data prep is a background job,
+  not a create-time step — a 9 GB download should not block bootstrap.
+- `selftest_domain.py` contract checks; `domain.check()` passes.
+- Probably a `PACING` dict: an emperor window of 12h is fine, but `CYCLE_SLEEP` should
+  roughly match evaluator throughput.
+
+**Success for Phase 1** (the thing worth learning): the population's best HOLDOUT BMC
+rises over the template's across cycles, *and* the SELECT→HOLDOUT gap stays small. Rising
+SELECT with flat HOLDOUT means the loop is overfitting, which is also a real, reusable
+answer.
+
+### Phase 2 — submit, unstaked (needs the API key)
+
+- **Create the key with only**: upload submissions, read submission/user info.
+  **No stake scope.** Store it in `v/env.sh` like `OLLAMA_API_KEY` (gitignored, never in a
+  watched repo). This scoping is the group-4 cap: the worst a rogue revision can do is
+  submit bad predictions or burn rate limit, not move NMR.
+- `tools/numerai_submit.py` behind the boundary: daily, for the promoted strategy only,
+  predict on `live.parquet` and upload to a dedicated model slot. Fails closed;
+  `live_switch()` stops it.
+- Check the account's model-slot limit; one slot for "promoted", optionally one for the
+  frozen template as a live null.
+- `live_track_record` from resolved rounds. First real signal ~2026-12-28 at the earliest
+  for anything submitted this week.
+
+### Phase 3 — stake NMR
+
+Separate decision, not part of this scope. Requires months of resolved live rounds
+beating the template slot, a new key with stake scope held outside the container, and its
+own caps doc in the style of `STABLE_PLAN.md`.
+
+---
+
+## Explicitly out of scope
+
+- **Signals** (tournament 11, bring your own data): the exogenous-data version of this
+  domain and criterion 6's other answer, but it adds a data pipeline as large as the
+  model problem. Revisit only if Phase 1 shows the loop can climb.
+- **Crypto** (tournament 12): toy tournament, no pickle support.
+- The Numerai MCP server / `NUMERAI_MCP_AUTH`: built for Codex-style interactive agents.
+  `numerapi` from Python covers everything this domain needs and does not put a second
+  credential in the container.
+
+## Decisions (2026-10-01)
+
+1. **API key: no-stake scope.** Upload submissions + read info only. Phase 3 is a
+   separate decision with a separate key.
+2. **Revision/emperor model: `glm-5.3-flash:cloud`** (Ollama cloud, on the user's
+   credits). This lifts the RAM contention Design problem 1 assumed: no local qwen3.5 in
+   the 15 GB, so `medium` is the starting feature set and the evaluator only contends with
+   itself. It also lifts the "local qwen on CPU limits genome quality" caveat under
+   criterion 9. Two wiring gaps to close first, since neither process selects it today:
+   - `create.sh` writes no `MASTER_AGENT_MODEL` into `v/env.sh`, so the container falls
+     back to supervisor's `environment=MASTER_AGENT_MODEL=gpt` (gpt-oss:120b-cloud).
+     Needs a `--model <nick>` option (or a domain default) that appends
+     `export MASTER_AGENT_MODEL=glm` — env.sh is sourced after supervisor's line, so it wins.
+   - `emperor-agent.py` ignores `MASTER_AGENT_MODEL` entirely (`MODEL =
+     MODEL_NICKNAMES['gpt']`) and its `glm` nickname is still `glm-5.2:cloud`, while
+     `master-agent.py`'s is `glm-5.3-flash:cloud`. Align both and have the emperor read
+     the env var.
+   Credit burn is the new risk: a quota-exhausted revision falls back to mechanical
+   tweaks silently (see master-agent.py's weekly-quota handling), which for this domain
+   means the loop stops doing the only mutation that matters. Watch for it in the logs.
+3. **Own container, built by `./create.sh numerai`.** That needs `domain_numerai.py`
+   (with `TEMPLATE_REPO`) and `template_repo_numerai/` in `SYNCED_DIRS` to exist before
+   the first bootstrap — create.sh refuses a domain without a template. So the order is:
+   minimal domain module + template + model wiring → `./create.sh numerai` → Phase 0
+   *inside* that container (data cache under `/opt/numerai_data/`, i.e. in `v/`) →
+   the rest of Phase 1.
+
+## Status
+
+**Step 1 done (2026-10-01, uncommitted):** `master_agent/domain_numerai.py` (contract
+stub, `observe()` always None), `template_repo_numerai/` (`main.py` heartbeat, `model.py`
+example LightGBM `fit`/`predict`, `config.json`), `SYNCED_DIRS` entry, numerai packages
+in `requirements.txt` (import-checked by create.sh for this domain only), `create.sh
+--model <nick>`, `emperor-agent.py` reading `MASTER_AGENT_MODEL` with `glm` aligned to
+`glm-5.3-flash:cloud`, and a placeholder numerai branch in `master-agent.py` (without it
+the module raised KeyError at import on the sdex prompt's facts).
+
+**Step 2:** `./create.sh --model glm numerai`, then start it inert for Phase 0:
+`touch v/emperor.sh.UNMANAGED && docker start $(cat .containername)`. The stub already
+keeps monitor idle, but the emperor's own self-revision pass would still spend credits
+reviewing an idle loop.
