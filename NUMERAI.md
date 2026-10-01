@@ -465,3 +465,14 @@ neutralize 0.9. Two problems:
    timeouts from ensembles, credit exhaustion (revisions then silently fall back to
    mechanical tweaks).
 3. Phase 2 (submissions, no-stake key) once a genome clears HOLDOUT clearly.
+
+### Phase 2 prerequisites — done 2026-10-01
+
+- **API key** in `v/env.sh` as `NUMERAI_MCP_AUTH` (single-quoted: the value contains
+  `$`). Verified from inside the container: authenticates via GraphQL and via
+  `numerapi` (split at `$` into `public_id`/`secret_key`). Scopes: `upload_submission`,
+  `download_submission`, `read_submission_info`, `read_user_info` — **no `stake`**, so
+  nothing holding this key can move NMR.
+- **Model slot** `6sr_evolved` (Classic, id `7b87063b-51c9-4e8a-b567-c026296da56a`),
+  created with `addModel` using that key, for the promoted strategy only. The account's
+  original model `david101011` is not touched by this system.
