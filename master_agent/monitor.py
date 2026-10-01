@@ -306,7 +306,13 @@ REVISION_CHANCE = 0.75
 
 OBSERVE_FAILURE_SLEEP = 300   # seconds to wait before retrying a cycle that got no obs
 # Override with the CYCLE_SLEEP env var rather than editing this literal.
+# It is the cycle *period*, not a gap: the sleep after a cycle is CYCLE_SLEEP minus the
+# time the cycle itself took (see cycle_sleep()), floored at MIN_CYCLE_SLEEP. A numerai
+# cycle with three revisions runs 2h+ on its own -- the revision agent's quick backtests
+# are ~3.5 min each -- and a fixed sleep after it doubled the period and idled a third of
+# every emperor window.
 CYCLE_SLEEP = int(os.environ.get('CYCLE_SLEEP', 3600))
+MIN_CYCLE_SLEEP = int(os.environ.get('MIN_CYCLE_SLEEP', 60))
 
 # Cooperative shutdown request. Touch this file and monitor.py exits the next time it
 # reaches a cycle-boundary sleep instead of sleeping. This is how emperor.sh ends a
@@ -379,6 +385,19 @@ def sleep_or_exit(seconds, what='cycle'):
         raise SystemExit(0)
     print(f'Sleeping for {seconds}s...')
     time.sleep(seconds)
+
+
+def cycle_sleep(cycle_start):
+    """Sleep out the rest of this cycle's CYCLE_SLEEP period (or exit, as sleep_or_exit).
+
+    `cycle_start` is the time.monotonic() at the top of the cycle. A cycle that already
+    ran past the period still sleeps MIN_CYCLE_SLEEP, so a run of long cycles cannot
+    turn into a busy loop.
+    """
+    elapsed = time.monotonic() - cycle_start
+    seconds = max(MIN_CYCLE_SLEEP, int(CYCLE_SLEEP - elapsed))
+    print(f'Cycle took {elapsed:.0f}s of a {CYCLE_SLEEP}s period')
+    sleep_or_exit(seconds)
 
 
 def _pid_is_alive(pid):
@@ -1771,6 +1790,7 @@ def run():
                   f'by create.sh; add `export {key}={wanted}` there (or re-run create.sh) '
                   f'if the cadence matters.')
     while True:
+        cycle_start = time.monotonic()
         print('--- Monitoring cycle', datetime.datetime.now(), '---')
         # Rolled once here, then drawn down by whichever path creates strategies this
         # cycle -- backfill or the clone loop, never both.
@@ -1800,7 +1820,7 @@ def run():
         obs = DOMAIN.observe_population(obs, state)
         if not state:
             bootstrap_initial_strategies(obs, budget=budget)
-            sleep_or_exit(CYCLE_SLEEP)
+            cycle_sleep(cycle_start)
             continue
 
         if len(state) < KEEP_TOP_N:
@@ -2057,8 +2077,8 @@ def run():
                 print(f'Restarting top-{KEEP_TOP_N} strategy that was stopped: {name}')
                 subprocess.run(['/opt/strat_manager.py', 'start', name])
 
-        # Wait an hour before next cycle (or exit here if asked to stop)
-        sleep_or_exit(CYCLE_SLEEP)
+        # Sleep out the rest of the period before the next cycle (or exit here if asked to stop)
+        cycle_sleep(cycle_start)
 
 USAGE = """usage: monitor.py [--ensure-recorder | --live-status | --promote NAME [--force]]
 
