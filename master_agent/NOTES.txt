@@ -1,1 +1,0 @@
-( cd /opt/master_agent && python -c "import domain; domain.get().report_live(None)" )
