@@ -273,11 +273,19 @@ MIN_LIVE_AGE_S = 0
 # won on older eras and lost on the newest ones.
 HOLDOUT_T_MIN = 2.0
 
+# The lower bar for the RANK slots (live_slate). They are unstaked extra entries, so a
+# weaker genome there costs a leaderboard line, not money, and its live scores are better
+# out-of-sample evidence than the HOLDOUT can give: ~35 effective eras (60-day targets on
+# weekly eras overlap) put t=2 at a lead of ~+0.066, which only one of 38 genomes had
+# reached by 2026-10-02 -- leaving both slots empty. Still requires a positive HOLDOUT
+# advantage at one standard error, plus the SELECT lcb > 0 every candidate needs.
+RANK_SLOT_T_MIN = 1.0
+
 
 # Which genomes the daemon submits each round, to which Numerai slots (all Classic, all
 # unstaked, all created on the account). The leader is monitor.py's promoted strategy;
-# the RANK slots take the next best tracked strategies that clear the same promotion bar
-# (live_track_record), one distinct genome per slot; the BASELINE slot always gets the
+# the RANK slots take the next best tracked strategies that clear live_track_record at
+# the lower RANK_SLOT_T_MIN bar, one distinct genome per slot; the BASELINE slot always gets the
 # pinned template genome, so "does evolution beat the starting point" can be answered on
 # Numerai's own resolved scores, not only on HOLDOUT. A rank slot with no qualifying
 # genome simply sits out that round.
@@ -318,7 +326,7 @@ def live_slate():
             break
         if h in taken:
             continue
-        ok, _why = live_track_record(name)
+        ok, _why = live_track_record(name, t_min=RANK_SLOT_T_MIN)
         if not ok:
             continue
         taken.add(h)
@@ -382,9 +390,10 @@ def _holdout(eng, name):
     return h, rh, sel, hp
 
 
-def live_track_record(name):
+def live_track_record(name, t_min=HOLDOUT_T_MIN):
     """Should it go live? Only if its advantage over the template survives on the sealed
-    HOLDOUT eras -- the evidence nothing in the loop was allowed to rank on. Fails closed."""
+    HOLDOUT eras -- the evidence nothing in the loop was allowed to rank on. Fails closed.
+    `t_min` is the leader's bar unless a caller asks for another (RANK_SLOT_T_MIN)."""
     eng = _engine()
     if eng is None:
         return False, 'numerai_engine unavailable'
@@ -398,9 +407,9 @@ def live_track_record(name):
         return False, 'does not beat the template on SELECT'
     if not hp:
         return False, 'no HOLDOUT evaluation for this genome'
-    if hp['t'] < HOLDOUT_T_MIN:
+    if hp['t'] < t_min:
         return False, (f'HOLDOUT advantage {hp["mean_diff"]:+.4f} is only t={hp["t"]:.1f} '
-                       f'(need {HOLDOUT_T_MIN})')
+                       f'(need {t_min})')
     return True, (f'HOLDOUT {hp["mean_diff"]:+.4f} vs template, t={hp["t"]:.1f} over '
                   f'{hp["eras"]} eras')
 
