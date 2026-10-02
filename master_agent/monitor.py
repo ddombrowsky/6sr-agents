@@ -2174,11 +2174,28 @@ def run():
             subprocess.run(['/opt/strat_manager.py', 'start', spec['name']])
 
         fresh_state = load_state()
+        restarted = set()
         for name, _ in performances[:KEEP_TOP_N]:
             info = fresh_state.get(name)
             if info and info.get('status') == 'stopped':
                 print(f'Restarting top-{KEEP_TOP_N} strategy that was stopped: {name}')
                 subprocess.run(['/opt/strat_manager.py', 'start', name])
+                restarted.add(name)
+        # The cull exempts the live strategy wherever it ranks ("it must not be
+        # killed while holding a real pubnet position"), but the keep-alive above
+        # only spans top-N-by-rank, so nothing ever revived the live process when
+        # whatever stopped it was not our cull. Found 2026-10-02: an external
+        # deploy stopped every strategy process at ~08:51 while this cycle sat in
+        # a 3h block of revisions; the keep-alive restarted the top 8 and left
+        # seed_f9d509f8d566 -- live and ranked #18 -- stopped for the whole cycle.
+        # Safe to blanket-start: the halt path only clears live.flag and leaves
+        # positions and processes alone, and strat_manager.py start no-ops on an
+        # already-running pid, so this costs nothing when live is healthy.
+        if live_name:
+            live_info = fresh_state.get(live_name)
+            if live_info and live_info.get('status') == 'stopped' and live_name not in restarted:
+                print(f'Restarting live strategy that was stopped: {live_name}')
+                subprocess.run(['/opt/strat_manager.py', 'start', live_name])
 
         # Sleep out the rest of the period before the next cycle (or exit here if asked to stop)
         cycle_sleep(cycle_start)
