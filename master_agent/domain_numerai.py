@@ -415,8 +415,9 @@ def live_track_record(name, t_min=HOLDOUT_T_MIN):
 
 
 # leaderboard.py's domain column (domain.py group 9): the HOLDOUT paired advantage over
-# the template and its t, with `pass` on the rows live_track_record would promote. Read-only
-# display -- it never feeds the ranking, which stays on SELECT.
+# the template and its t, marked `pass` where live_track_record clears the leader's bar
+# (HOLDOUT_T_MIN) and `pass:slot` where it clears only the rank slots' (RANK_SLOT_T_MIN).
+# Read-only display -- it never feeds the ranking, which stays on SELECT.
 LEADERBOARD_COLUMN = 'HOLDOUT vs TEMPLATE'
 
 
@@ -432,8 +433,12 @@ def leaderboard_cell(name):
         return '(reference)'
     if hp is None:
         return 'pending' if eng.result(h) is not None else '-'
-    ok, _why = live_track_record(name)
-    return f'{hp["mean_diff"]:+.4f} t={hp["t"]:+.1f}' + (' pass' if ok else '')
+    cell = f'{hp["mean_diff"]:+.4f} t={hp["t"]:+.1f}'
+    if live_track_record(name)[0]:
+        return cell + ' pass'
+    if live_track_record(name, t_min=RANK_SLOT_T_MIN)[0]:
+        return cell + ' pass:slot'
+    return cell
 
 
 def promotion_sizing(name):
