@@ -1018,6 +1018,17 @@ def _live_predictions(h, round_number, ids, X):
             shutil.rmtree(out, ignore_errors=True)
 
 
+def _submission_frame(ids, pred):
+    """The table Numerai accepts: ids and predictions ranked into (0, 1)."""
+    import pandas as pd
+    from scipy.stats import rankdata
+    ranked = (rankdata(pred, method='ordinal') - 0.5) / len(pred)
+    # `id` as a COLUMN: numerapi serialises with df.to_csv(index=False), so an id
+    # index is silently dropped and Numerai rejects the file
+    # (invalid_submission_headers) -- how the first real submission failed.
+    return pd.DataFrame({'id': ids, 'prediction': ranked})
+
+
 def _submit_one(napi, rnd, entry, ids, X, dry_run=False, force=False):
     """Submit one slate entry {slot, role, name, dir}. -> record dict."""
     round_number = rnd['number']
@@ -1034,13 +1045,7 @@ def _submit_one(napi, rnd, entry, ids, X, dry_run=False, force=False):
     if pred is None:
         rec['status'] = 'error'
     else:
-        import pandas as pd
-        from scipy.stats import rankdata
-        ranked = (rankdata(pred, method='ordinal') - 0.5) / len(pred)
-        # `id` as a COLUMN: numerapi serialises with df.to_csv(index=False), so an id
-        # index is silently dropped and Numerai rejects the file
-        # (invalid_submission_headers) -- how the first real submission failed.
-        df = pd.DataFrame({'id': ids, 'prediction': ranked})
+        df = _submission_frame(ids, pred)
         if dry_run:
             rec.update(status='dry-run', pred_std=float(np.std(pred)),
                        head=df.head(3).to_dict('records'))
@@ -1101,6 +1106,43 @@ def submit_dry_run(strategy_dir):
     return _submit_one(napi, rnd, {'slot': MODEL_SLOT, 'role': 'dry-run',
                                    'name': Path(strategy_dir).name, 'dir': strategy_dir},
                        ids, X, dry_run=True)
+
+
+MANUAL_DIR = DATA_DIR / 'manual'
+
+
+def _resolve_genome(spec):
+    """A genome hash, a strategy name, 'template', or a strategy directory -> hash."""
+    if spec == 'template':
+        return snapshot(TEMPLATE_DIR)
+    if (GENOMES_DIR / spec / 'model.py').exists():
+        return spec
+    for d in (Path(spec), STRATEGIES_DIR / spec):
+        if (d / 'model.py').exists():
+            return snapshot(d)
+    raise SystemExit(f'no genome, strategy or directory named {spec!r}')
+
+
+def export_csv(spec, out_path=None):
+    """Write this round's submission CSV for one genome, for a manual upload to a slot
+    this system does not own. Uploads nothing and writes no submission record; the
+    predictions are the same cached live fit the daemon uses, so a genome on the slate
+    costs nothing and one off it is fitted once (and then cached for the daemon too)."""
+    h = _resolve_genome(spec)
+    rnd = current_round()
+    ids, X = _live_features(rnd['number'])
+    pred, detail = _live_predictions(h, rnd['number'], ids, X)
+    rec = {'round': rnd['number'], 'round_open': rnd['open'], 'close': rnd['closeTime'],
+           'genome': h, 'rows': int(len(ids)), **detail}
+    if pred is None:
+        rec['status'] = 'error'
+        return rec
+    path = Path(out_path) if out_path else MANUAL_DIR / str(rnd['number']) / f'{h}.csv'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _submission_frame(ids, pred).to_csv(path, index=False)
+    os.chmod(path, 0o644)
+    rec.update(status='written', path=str(path))
+    return rec
 
 
 LIVE_SCORE_NAMES = ('corr60', 'mmc60', 'bmc')
@@ -1249,6 +1291,8 @@ if __name__ == '__main__':
         print(json.dumps(backtest(sys.argv[2]), indent=1))
     elif len(sys.argv) >= 3 and sys.argv[1] == '--submit-dry-run':
         print(json.dumps(submit_dry_run(sys.argv[2]), indent=1, default=str))
+    elif len(sys.argv) >= 3 and sys.argv[1] == '--export-csv':
+        print(json.dumps(export_csv(sys.argv[2], *sys.argv[3:4]), indent=1, default=str))
     elif len(sys.argv) >= 2 and sys.argv[1] == '--slate-dry-run':
         print(json.dumps(submit_slate(dry_run=True), indent=1, default=str))
     elif len(sys.argv) >= 2 and sys.argv[1] == '--key-check':

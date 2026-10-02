@@ -573,3 +573,12 @@ win count. First interim scores for round 1367 are due ~2026-10-07. Read-out onl
 decision consumes live scores. With the emperor off, run it by hand:
 
     docker exec ssr_agent07 bash -c '. /opt/env.sh; cd /opt/master_agent && python -c "import domain; domain.get().report_live(None)"'
+
+### Manual export for a slot this system does not own (2026-10-02)
+
+`numerai_engine.py --export-csv <genome-hash | strategy name | template | dir> [out.csv]`
+writes the current round's submission CSV (the same `_submission_frame` the daemon
+uploads) to `/opt/numerai_data/manual/<round>/<hash>.csv`, for uploading by hand to e.g.
+`david101011` via the web UI's predictions upload. It uploads nothing and writes no
+submission record. A genome already on the slate reuses its cached live fit; any other is
+fitted once (~5-15 min, behind the heavy lock) and cached for the round.
