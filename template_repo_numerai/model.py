@@ -35,8 +35,8 @@ predict() must return one float per row of X. Only the ORDER within each era mat
 
 ## Budget
 
-Every genome gets the same budget: training on every 4th of 574 training eras (~690k
-rows), predicting ~2.6M held-out rows, 8 CPU threads, 1800 seconds wall clock for the
+Every genome gets the same budget: training on every 7th of eras 1-900 (~670k rows),
+predicting ~2.0M held-out rows, 8 CPU threads, 1800 seconds wall clock for the
 whole thing, ~10 GB RAM. The default model takes ~6 minutes. Over budget is a failed
 evaluation. Do not set n_jobs/num_threads: the engine sets the thread count.
 

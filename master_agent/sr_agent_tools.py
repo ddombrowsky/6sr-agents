@@ -393,8 +393,8 @@ def backtest_numerai_strategy(strategy_path: str) -> str:
     """QUICK evaluation of a numerai strategy, paired against the template genome.
 
     The numerai-domain analogue of backtest_strategy. Runs the genome's own fit() and
-    predict() through /opt/tools/numerai_engine.py on the quick split (every 16th
-    training era, every 8th selection era) as an unprivileged user, and scores it the
+    predict() through /opt/tools/numerai_engine.py on the quick split (every 28th
+    training era, every 4th selection era) as an unprivileged user, and scores it the
     way the domain does: per-era CORR and BMC, combined with the live payout multipliers,
     minus the template's on the same eras. Synchronous and slow (2-5 min depending on
     the model, plus any wait for the evaluator daemon's current job), which is why it is

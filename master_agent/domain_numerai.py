@@ -9,7 +9,7 @@ judge is /opt/tools/numerai_engine.py; this module is the thin contract wrapper 
 it, the same relationship domain_forecast.py has to forecast_engine.py.
 
   * A single evaluator daemon (`numerai_engine.py --daemon`, kept alive by
-    ensure_background_jobs) trains each genome on every 4th training era and predicts
+    ensure_background_jobs) trains each genome on every 7th era of 1-900 and predicts
     held-out validation eras, one genome at a time, as an unprivileged user that cannot
     read the held-out targets. ~6 minutes per genome.
   * score_path() is a cache lookup by genome hash. Score is a property of the GENOME, not
@@ -262,7 +262,7 @@ def importability(source_or_path):
 # nothing in this container can move NMR however its code is edited -- the venue enforces
 # it, not this file.
 
-# One completed evaluation already spans 207 SELECT eras and 213 HOLDOUT eras; the
+# One completed evaluation already spans 207 SELECT eras and 93 HOLDOUT eras; the
 # evidence bar is live_track_record below, not an action count. See monitor.py.
 MIN_LIVE_TRADES = 1
 MIN_LIVE_AGE_S = 0

@@ -24,12 +24,25 @@ live scores are the defences against that (NUMERAI.md "Design problem 2").
 
 SPLITS (eras are weekly; the target looks ~13 eras ahead, hence the embargoes)
 =======
-  full   train every 4th era of 1..574, SELECT every 2nd era of 588..1000,
-         HOLDOUT every era of 1014..1226 -- the daemon's split. SELECT is what ranks;
-         HOLDOUT is written to a separate file and only the promotion gate and an
-         aggregate overfitting line ever read it.
-  quick  train every 16th era, SELECT every 8th era of 588..1000, no HOLDOUT -- for the
-         revision agent's backtest tool. ~1.5 min instead of ~6.
+  full   train every 7th era of 1..900, SELECT every era of 914..1120, HOLDOUT every
+         era of 1134..1226 -- the daemon's split. SELECT is what ranks; HOLDOUT is
+         written to a separate file and only the promotion gate and an aggregate
+         overfitting line ever read it.
+  quick  train every 28th era of 1..900, SELECT every 4th era of 914..1120, no HOLDOUT
+         -- for the revision agent's backtest tool. ~1.5 min instead of ~6.
+
+Training eras past 574 live in the validation cache, whose targets file the child cannot
+open, so the parent hands it exactly the training eras' targets (run_child) -- the same
+mechanism the `live` split uses. Those eras end 13 before SELECT begins, so nothing the
+child is given overlaps a scored era.
+
+Until 2026-10-02 (SPLIT_VERSION 1) the full split trained on every 4th era of 1..574 and
+ranked on every 2nd era of 588..1000, with HOLDOUT 1014..1226. Across 44 evaluated
+genomes SELECT advantage predicted HOLDOUT advantage at Spearman +0.26 overall and -0.05
+among the 36 that beat the template, while early-half SELECT predicted late-half SELECT
+at 0.92: the loop had converged on whatever generalized across eras that ended 4-8 years
+before the live data. No reshaping of the SELECT statistic helped (all within noise), so
+the window moved instead. See NUMERAI.md.
   smoke  2 training eras, 1 prediction era, never scored -- main.py's selfcheck, so the
          loop's 120s smoke test exercises model.py and not only main.py.
 
@@ -62,7 +75,12 @@ DATA_DIR = Path(os.environ.get('NUMERAI_DATA_DIR', '/opt/numerai_data'))
 CACHE_DIR = DATA_DIR / 'cache' / 'v5.3_medium'
 GENOMES_DIR = DATA_DIR / 'genomes'
 QUEUE_DIR = DATA_DIR / 'queue'
-RESULTS_DIR = DATA_DIR / 'results'
+# A score is only comparable with scores from the same SPLITS layout, so each layout
+# caches into its own directory. Bump SPLIT_VERSION whenever a full or quick range
+# changes. Older directories are left in place as the record of what they measured.
+SPLIT_VERSION = 2
+LEGACY_RESULTS_DIR = DATA_DIR / 'results'
+RESULTS_DIR = DATA_DIR / f'results_v{SPLIT_VERSION}'
 HEAVY_LOCK = DATA_DIR / '.heavy.lock'
 QUEUE_LOCK = DATA_DIR / '.queue.lock'
 PAYOUT_FILE = DATA_DIR / 'payout.json'
@@ -90,10 +108,11 @@ REFERENCE_REQUESTER = '__reference__'
 SMOKE_PREFIX = 'smoketest_'     # monitor.main_py_is_sane's scratch-run names
 BMC_BENCHMARK = 'v53_lgbm_ender60'
 
+# (first, last, step) era ranges. `train` may run past 574 into the validation cache.
 SPLITS = {
-    'full': {'train_every': 4, 'select': (588, 1000, 2), 'holdout': (1014, 1226, 1)},
-    'quick': {'train_every': 16, 'select': (588, 1000, 8), 'holdout': None},
-    'smoke': {'train_eras': (420, 540), 'select': (900, 900, 1), 'holdout': None},
+    'full': {'train': (1, 900, 7), 'select': (914, 1120, 1), 'holdout': (1134, 1226, 1)},
+    'quick': {'train': (1, 900, 28), 'select': (914, 1120, 4), 'holdout': None},
+    'smoke': {'train': (420, 540, 120), 'select': (900, 900, 1), 'holdout': None},
     # Live: every 8th era of ALL resolved eras, train and validation alike -- the model
     # that predicts today must have seen the last decade, not just eras 1-574. ~850k rows,
     # about the evaluation's training size, so a genome that fits its budget fits this.
@@ -317,6 +336,12 @@ def pin_reference():
     h = reference_hash()
     if h:
         return h
+    # A new SPLIT_VERSION keeps the same reference GENOME: only its scores are redone.
+    old = _read_json(LEGACY_RESULTS_DIR / 'reference.json')
+    if old and old.get('hash') and (GENOMES_DIR / old['hash']).exists():
+        _write_json(REFERENCE_FILE, {**old, 'carried_from': str(LEGACY_RESULTS_DIR),
+                                     'carried': time.time()})
+        return old['hash']
     if not (TEMPLATE_DIR / 'model.py').exists():
         return None
     h = snapshot(TEMPLATE_DIR)
@@ -376,16 +401,26 @@ def _rows_for(eras_arr, wanted):
     return np.flatnonzero(np.isin(eras_arr, wanted))
 
 
-def _split_eras(split, train_eras_all):
+def _split_eras(split):
     s = SPLITS[split]
-    if 'train_eras' in s:
-        train = np.array(s['train_eras'])
-    else:
-        train = train_eras_all[::s['train_every']]
     parts = {'select': _era_range(s['select'])}
     if s.get('holdout'):
         parts['holdout'] = _era_range(s['holdout'])
-    return train, parts
+    return _era_range(s['train']), parts
+
+
+def _train_rows(split):
+    """(train_rows, val_rows): the split's training rows in the train and validation
+    caches. Called by the parent (to extract the validation-era targets the child may not
+    read itself) and by the child, so their row orders agree."""
+    if split == 'live':
+        return _live_rows()
+    train_eras, _ = _split_eras(split)
+    out = []
+    for part in ('train', 'validation'):
+        E = np.asarray(np.load(CACHE_DIR / part / 'era.npy', mmap_mode='r'))
+        out.append(_rows_for(E, train_eras))
+    return out[0], out[1]
 
 
 def _live_rows():
@@ -403,9 +438,10 @@ def _live_rows():
 def child_main(genome_dir, split, out_dir):
     """Runs unprivileged. Train on the split's training rows, predict its held-out
     features, write pred_<part>.npy. For every split but `live` it never sees a held-out
-    target: it runs as `nobody` and that file is 0600. For `live`, training on validation
-    eras is the point, so the parent hands it exactly those targets in its private out
-    directory (see run_child)."""
+    target: it runs as `nobody` and that file is 0600, and the only validation-era
+    targets the parent hands it are its own training eras', which end 13 eras before
+    SELECT. For `live`, training on all validation eras is the point, so the parent hands
+    it exactly those targets in its private out directory (see run_child)."""
     import importlib
     import inspect
     out = Path(out_dir)
@@ -417,40 +453,31 @@ def child_main(genome_dir, split, out_dir):
     if tname not in targets:
         raise ValueError(f'config target {tname!r} is not one of the {len(targets)} '
                          f'cached targets')
-    tr = CACHE_DIR / 'train'
-    E = np.load(tr / 'era.npy', mmap_mode='r')
+    tr, va = CACHE_DIR / 'train', CACHE_DIR / 'validation'
     T = np.load(tr / 'targets.npy', mmap_mode='r')
-    if split == 'live':
-        trows, vrows = _live_rows()
-        VT = np.load(out / 'val_targets.npy')        # (len(vrows), n_targets), from parent
-        Tall = np.concatenate([np.asarray(T[trows]), VT]).astype(np.float32)
-        Xall = np.concatenate([np.asarray(np.load(tr / 'X.npy', mmap_mode='r')[trows]),
-                               np.asarray(np.load(CACHE_DIR / 'validation' / 'X.npy',
-                                                  mmap_mode='r')[vrows])])
-        Eall = np.concatenate([np.asarray(E[trows]),
-                               np.asarray(np.load(CACHE_DIR / 'validation' / 'era.npy',
-                                                  mmap_mode='r')[vrows])])
-        y = Tall[:, targets.index(tname)]
-        keep = ~np.isnan(y)
-        X, y, eras, Tkeep = Xall[keep], y[keep], Eall[keep], Tall[keep]
-        del Xall, Tall
+    trows, vrows = _train_rows(split)
+    # Validation-era training targets come from the parent (run_child): the validation
+    # targets file itself is unreadable here, and must stay so.
+    VT = (np.load(out / 'val_targets.npy') if len(vrows)
+          else np.empty((0, T.shape[1]), dtype=np.float32))
+    Tall = np.concatenate([np.asarray(T[trows]), VT]).astype(np.float32)
+    keep = ~np.isnan(Tall[:, targets.index(tname)])
+    ktr, kva = keep[:len(trows)], keep[len(trows):]
+    Xtr, Xva = np.load(tr / 'X.npy', mmap_mode='r'), np.load(va / 'X.npy', mmap_mode='r')
+    X = np.empty((int(keep.sum()), Xtr.shape[1]), dtype=Xtr.dtype)
+    X[:int(ktr.sum())] = Xtr[trows[ktr]]
+    X[int(ktr.sum()):] = Xva[vrows[kva]]
+    eras = np.concatenate([np.asarray(np.load(tr / 'era.npy', mmap_mode='r')[trows[ktr]]),
+                           np.asarray(np.load(va / 'era.npy', mmap_mode='r')[vrows[kva]])])
+    Tkeep = Tall[keep]
+    y = np.ascontiguousarray(Tkeep[:, targets.index(tname)])
+    del Tall
 
-        def train_target(name):
-            return Tkeep[:, targets.index(name)]
-        parts = {'live': None}
-    else:
-        train_eras, parts = _split_eras(split, np.unique(E))
-        rows = _rows_for(np.asarray(E), train_eras)
-        y = np.asarray(T[rows, targets.index(tname)], dtype=np.float32)
-        keep = ~np.isnan(y)
-        rows, y = rows[keep], y[keep]
-        X = np.asarray(np.load(tr / 'X.npy', mmap_mode='r')[rows])
-        eras = np.asarray(E[rows])
-
-        def train_target(name):
-            """Any cached target for exactly the training rows fit() was given (NaN
-            where that target has not resolved)."""
-            return np.asarray(T[rows, targets.index(name)], dtype=np.float32)
+    def train_target(name):
+        """Any cached target for exactly the training rows fit() was given (NaN where
+        that target has not resolved)."""
+        return np.ascontiguousarray(Tkeep[:, targets.index(name)])
+    parts = {'live': None} if split == 'live' else _split_eras(split)[1]
 
     data = {'feature_names': m['features'], 'target_names': targets,
             'train_target': train_target}
@@ -531,8 +558,11 @@ def run_child(h, split, live_X=None):
     """-> (ok, detail_dict, out_dir). Caller removes out_dir.
 
     Every split but `live` runs as `nobody` (65534), which cannot read the 0600 held-out
-    targets. `live` must train on validation eras, so the parent extracts exactly those
-    targets into the out directory and the child runs as a DIFFERENT uid (LIVE_UID) with
+    targets. A split whose training eras reach into the validation cache (full and quick
+    train through era 900) gets exactly those eras' targets from the parent, readable by
+    `nobody` because none of them is scored. `live` must train on every validation era,
+    so the parent extracts exactly those targets into the out directory and the child
+    runs as a DIFFERENT uid (LIVE_UID) with
     umask 077 and a 0700 out directory: whatever it writes, including anything derived
     from those targets, is unreadable to a later `nobody` evaluation. A genome that
     deliberately chmods a stash world-readable defeats this; that is the same
@@ -543,10 +573,11 @@ def run_child(h, split, live_X=None):
     genome_dir = GENOMES_DIR / h
     out = Path(tempfile.mkdtemp(prefix=f'eval_{h}_{split}_'))
     uid = LIVE_UID if split == 'live' else 65534
-    if split == 'live':
-        _, vrows = _live_rows()
+    _, vrows = _train_rows(split)
+    if len(vrows):
         VT = np.load(CACHE_DIR / 'validation' / 'targets.npy', mmap_mode='r')
         np.save(out / 'val_targets.npy', np.asarray(VT[vrows]))
+    if split == 'live':
         np.save(out / 'live_X.npy', live_X)
         for f in out.iterdir():
             os.chmod(f, 0o600)
@@ -556,6 +587,10 @@ def run_child(h, split, live_X=None):
         if os.getuid() == 0:
             os.chown(out, uid, uid)
     else:
+        # Only training eras' targets, all embargoed from every scored era: `nobody`
+        # may read them -- it must, to train on them.
+        for f in out.iterdir():
+            os.chmod(f, 0o644)
         os.chmod(out, 0o777)
     threads = str(EVAL_THREADS[split])
     env = {'PATH': '/usr/local/bin:/usr/bin:/bin', 'HOME': '/tmp',
@@ -679,7 +714,7 @@ def _evaluate_locked(h, split):
         if not ok:
             res['status'] = 'error'
         else:
-            _, parts = _split_eras(split, np.arange(1, 575))
+            _, parts = _split_eras(split)
             problems_all = []
             for part, wanted in parts.items():
                 pred = np.load(out / f'pred_{part}.npy')
@@ -781,7 +816,8 @@ def backtest(strategy_dir):
     ref_h = pin_reference()
     res = evaluate(h, 'quick')
     ref = evaluate(ref_h, 'quick') if ref_h else None
-    out = {'genome': h, 'split': 'quick (train every 16th era, SELECT every 8th era)',
+    out = {'genome': h, 'split': 'quick (train every 28th era of 1-900, SELECT every 4th '
+                                 'era of 914-1120)',
            'status': res.get('status'), 'reason': res.get('reason'),
            'mean_corr': res.get('mean_corr'), 'mean_bmc': res.get('mean_bmc'),
            'fit_s': res.get('fit_s'), 'wall_s': res.get('wall_s'),

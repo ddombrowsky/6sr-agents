@@ -395,8 +395,9 @@ and V2/V3 show headroom. Proceed to Phase 1.
   separate `*.holdout.json`), and a child harness (`--child`) that trains and predicts as
   `nobody` with the held-out targets file chmod 0600 — verified: a genome that opens it
   gets `PermissionError`. `--daemon` is the serial evaluator (one heavy job at a time
-  under a file lock). Splits: `full` (train every 4th era; SELECT every 2nd era 588–1000,
-  207 eras; HOLDOUT 1014–1226, 213 eras), `quick` (every 16th / every 8th, ~95 s, for
+  under a file lock). Splits (as built; moved forward 2026-10-02, see "Re-split" below): `full` (train
+  every 4th era; SELECT every 2nd era 588–1000, 207 eras; HOLDOUT 1014–1226, 213 eras),
+  `quick` (every 16th / every 8th, ~95 s, for
   the backtest tool), `smoke` (2+1 eras, for main.py's selfcheck, cached per genome).
 - Score = 1000 + 1000 × (mean − SE) of the per-era paired difference from the pinned
   template genome of **3·CORR + 15·BMC**. The multipliers are read daily from the live
@@ -585,6 +586,46 @@ submission record. A genome already on the slate reuses its cached live fit; any
 fitted once (~5-15 min, behind the heavy lock) and cached for the round.
 
 ---
+
+## Re-split: SELECT moved forward to the recent eras (2026-10-02)
+
+**Why.** After a day of evolution, `leaderboard.py` ranked the only two genomes that
+cleared HOLDOUT at t ≥ 2 22nd and 24th. Across all 44 evaluated genomes, SELECT advantage
+over the template predicted HOLDOUT advantage at Spearman +0.26. Among the 36 that beat
+the template on SELECT it was −0.05, and in the top 30 it was −0.42. The overfitting
+meter read SELECT +0.077 vs HOLDOUT +0.016 and was widening each cycle. The top five
+were one lineage: on SELECT they won +0.009 BMC at a −0.003 CORR cost, and on HOLDOUT the
+BMC gain shrank to +0.002 while the CORR cost stayed. Automatic promotion takes only the
+#1 genome, which never cleared HOLDOUT, so it was effectively dead.
+
+**What did not help.** SELECT-only reshapings of the score were tried against the cached
+results: min of halves or thirds, late half only, mean − 2·SE, a Sharpe-style ratio. All
+landed between +0.19 and +0.34 vs HOLDOUT, which is noise at n = 44 related genomes.
+Early-half SELECT predicted late-half SELECT at 0.92, so the selection signal was
+internally stable. It simply did not carry from 2010s eras to the recent ones. This is
+the V1 trap from Phase 0, played out by the whole population.
+
+**The new split** (`SPLITS`, `SPLIT_VERSION = 2` in `numerai_engine.py`):
+
+| | v1 (until 2026-10-02) | v2 |
+|---|---|---|
+| train | every 4th of 1–574 (688k rows) | every 7th of 1–900 (669k rows: 391k train cache + 278k validation cache) |
+| SELECT | every 2nd of 588–1000 (207 eras) | every era of 914–1120 (207 eras) |
+| HOLDOUT | 1014–1226 (213 eras) | 1134–1226 (93 eras; also the only eras with meta-model data) |
+| quick | every 16th / every 8th of 588–1000 | every 28th of 1–900 / every 4th of 914–1120 (171k rows, 52 eras) |
+| predicted rows | ~2.6M | ~2.0M |
+
+- Training past era 574 reads the validation cache. The child still cannot open the
+  validation targets file, so the parent hands it exactly the training eras' targets,
+  as the `live` split already did. They end 13 eras before SELECT, so no scored era is
+  exposed.
+- Results cache into `results_v2/`. `results/` is the v1 record and is not read. The
+  reference is the same pinned template genome, carried over by `pin_reference()`. Every
+  genome needs one new full evaluation (~6 min each, ~4.5 h for the population).
+- **Costs.** HOLDOUT is less than half as long, so its SE is roughly 1.5× wider and
+  `HOLDOUT_T_MIN = 2` / `RANK_SLOT_T_MIN = 1` are harder to clear. Revisit them once v2
+  results exist. The diagnosis above also looked at HOLDOUT to make a design choice, so
+  the old HOLDOUT window is no longer clean. v2's HOLDOUT is a subset of it.
 
 ## Future: a Signals domain (idea, 2026-10-02)
 
