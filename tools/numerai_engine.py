@@ -106,6 +106,37 @@ EVAL_TIMEOUT_S = {'full': int(os.environ.get('NUMERAI_EVAL_TIMEOUT_S', 1800)),
                   'quick': 600, 'smoke': 100, 'live': 2400}
 EVAL_THREADS = {'full': 8, 'quick': 8, 'smoke': 2, 'live': 8}
 
+# Fail-fast budget gate (_evaluate_locked). A genome's full wall clock is a steady multiple
+# of its quick one -- 4.6-5.5x across the six genomes that had both on 2026-10-01 -- so
+# the quick result predicts an over-budget genome before it holds the heavy lock for the
+# whole 1800s finding out. The gate fires at PROJECT_LIMIT of the budget, not at the
+# budget, because the ratio's spread and any contention eat the margin: 59a38ab6 (quick
+# 312s) finished in 1718s, and d3640b55 (quick 304s) timed out.
+FULL_PER_QUICK = 5.5
+PROJECT_LIMIT = 0.8
+
+
+def projected_full_s(quick_res):
+    """Projected full-split wall clock from a quick result, or None without a timing."""
+    w = (quick_res or {}).get('wall_s')
+    return round(w * FULL_PER_QUICK) if w else None
+
+
+def over_budget(quick_res):
+    """Why a genome with this quick result should not get a full evaluation, or None."""
+    full = EVAL_TIMEOUT_S['full']
+    if 'timed out' in ((quick_res or {}).get('reason') or ''):
+        return (f'its quick run timed out at {EVAL_TIMEOUT_S["quick"]}s, so the full run '
+                f'projects past {round(EVAL_TIMEOUT_S["quick"] * FULL_PER_QUICK)}s '
+                f'(budget {full}s)')
+    p = projected_full_s(quick_res)
+    limit = round(PROJECT_LIMIT * full)
+    if p is not None and p > limit:
+        return (f'projected full run ~{p}s (quick {quick_res["wall_s"]}s x '
+                f'{FULL_PER_QUICK}) is over {limit}s, {PROJECT_LIMIT:.0%} of the {full}s '
+                f'budget')
+    return None
+
 # Payout multipliers for round 1366 (read from the API 2026-10-01: corr60 x3.0,
 # mmc60 x15.0, target_ender_60). Fallback only -- refresh_payout_weights() replaces them
 # from the live round once a day.
@@ -474,6 +505,11 @@ def _drop_privileges(uid=65534):
         os.setsid()
         os.umask(0o077 if uid == LIVE_UID else 0o022)
         if os.getuid() == 0:
+            # Normal priority whoever launched us. The revision agent's exec runs at nice
+            # 19 (sr_agent_tools.exec) so its ad-hoc fits yield to evaluations; a daemon
+            # restarted from inside exec would otherwise pass that on to every child it
+            # runs. Only root can lower niceness, and only root reaches here.
+            os.setpriority(os.PRIO_PROCESS, 0, 0)
             os.setgroups([])
             os.setgid(uid)
             os.setuid(uid)
@@ -607,47 +643,66 @@ def evaluate(h, split='full'):
     HEAVY_LOCK.parent.mkdir(parents=True, exist_ok=True)
     with open(HEAVY_LOCK, 'a') as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
-        cached = result(h, split)
-        if cached is not None:
-            return cached
-        ok, detail, out = run_child(h, split)
-        res = {'hash': h, 'split': split, 'finished': time.time(), **detail}
-        try:
-            if not ok:
-                res['status'] = 'error'
-            else:
-                _, parts = _split_eras(split, np.arange(1, 575))
-                problems_all = []
-                for part, wanted in parts.items():
-                    pred = np.load(out / f'pred_{part}.npy')
-                    eras, corr, bmc, problems = score_part(pred, wanted)
-                    problems_all += [f'{part}: {p}' for p in problems]
-                    block = {'eras': eras, 'corr': corr, 'bmc': bmc,
-                             'mean_corr': float(np.mean(corr)) if corr else None,
-                             'mean_bmc': float(np.mean(bmc)) if bmc else None}
-                    if part == 'holdout':
-                        _write_json(holdout_path(h), {'hash': h, **block})
-                    else:
-                        res.update(block)
-                res['problems'] = problems_all
-                if any('constant predictions' in p or 'non-finite' in p
-                       for p in problems_all):
-                    res['status'] = 'error'
-                    res['reason'] = '; '.join(problems_all)
-                elif split != 'smoke' and (res.get('mean_corr') or 0) > PLAUSIBLE_CORR_CEILING:
-                    res['status'] = 'implausible'
-                    res['reason'] = (f'mean SELECT CORR {res["mean_corr"]:.4f} is above the '
-                                     f'{PLAUSIBLE_CORR_CEILING} plausibility ceiling: treated '
-                                     f'as a leak, not skill')
-                else:
-                    res['status'] = 'ok'
-        except Exception as e:
+        return _evaluate_locked(h, split)
+
+
+def _evaluate_locked(h, split):
+    """evaluate()'s body. The caller holds HEAVY_LOCK -- flock is per open file, so this
+    must never re-enter evaluate() for the quick run the budget gate needs."""
+    cached = result(h, split)
+    if cached is not None:
+        return cached
+    if split == 'full' and h != reference_hash():
+        # Fail fast: a genome whose quick run projects over budget would hold the heavy
+        # lock for the whole EVAL_TIMEOUT_S and then score ERROR_SCORE anyway. The quick
+        # result is usually already cached by the revision agent's own backtest; when it
+        # is not (a mechanical tweak), it costs about a fifth of the full run.
+        quick = result(h, 'quick') or _evaluate_locked(h, 'quick')
+        why = over_budget(quick)
+        if why:
+            res = {'hash': h, 'split': split, 'finished': time.time(), 'status': 'error',
+                   'reason': f'rejected before running: {why}',
+                   'projected_full_s': projected_full_s(quick)}
+            _write_json(result_path(h, split), res)
+            return res
+    ok, detail, out = run_child(h, split)
+    res = {'hash': h, 'split': split, 'finished': time.time(), **detail}
+    try:
+        if not ok:
             res['status'] = 'error'
-            res['reason'] = f'scoring failed: {type(e).__name__}: {e}'
-        finally:
-            shutil.rmtree(out, ignore_errors=True)
-        _write_json(result_path(h, split), res)
-        return res
+        else:
+            _, parts = _split_eras(split, np.arange(1, 575))
+            problems_all = []
+            for part, wanted in parts.items():
+                pred = np.load(out / f'pred_{part}.npy')
+                eras, corr, bmc, problems = score_part(pred, wanted)
+                problems_all += [f'{part}: {p}' for p in problems]
+                block = {'eras': eras, 'corr': corr, 'bmc': bmc,
+                         'mean_corr': float(np.mean(corr)) if corr else None,
+                         'mean_bmc': float(np.mean(bmc)) if bmc else None}
+                if part == 'holdout':
+                    _write_json(holdout_path(h), {'hash': h, **block})
+                else:
+                    res.update(block)
+            res['problems'] = problems_all
+            if any('constant predictions' in p or 'non-finite' in p
+                   for p in problems_all):
+                res['status'] = 'error'
+                res['reason'] = '; '.join(problems_all)
+            elif split != 'smoke' and (res.get('mean_corr') or 0) > PLAUSIBLE_CORR_CEILING:
+                res['status'] = 'implausible'
+                res['reason'] = (f'mean SELECT CORR {res["mean_corr"]:.4f} is above the '
+                                 f'{PLAUSIBLE_CORR_CEILING} plausibility ceiling: treated '
+                                 f'as a leak, not skill')
+            else:
+                res['status'] = 'ok'
+    except Exception as e:
+        res['status'] = 'error'
+        res['reason'] = f'scoring failed: {type(e).__name__}: {e}'
+    finally:
+        shutil.rmtree(out, ignore_errors=True)
+    _write_json(result_path(h, split), res)
+    return res
 
 
 def _neff_se(d, max_lag=7):
@@ -722,6 +777,7 @@ def backtest(strategy_dir):
            'status': res.get('status'), 'reason': res.get('reason'),
            'mean_corr': res.get('mean_corr'), 'mean_bmc': res.get('mean_bmc'),
            'fit_s': res.get('fit_s'), 'wall_s': res.get('wall_s'),
+           'projected_full_s': projected_full_s(res),
            'template_mean_corr': ref.get('mean_corr') if ref else None,
            'template_mean_bmc': ref.get('mean_bmc') if ref else None,
            'weights': {k: weights()[k] for k in ('corr', 'mmc')}}
@@ -737,6 +793,12 @@ def backtest(strategy_dir):
     else:
         out['full_evaluation'] = ('queued' if (QUEUE_DIR / f'{h}.json').exists()
                                   else full.get('status') if full else 'not requested')
+    why = over_budget(res)
+    if why:
+        out['OVER_BUDGET'] = (f'{why}. The evaluator rejects this genome without running '
+                              f'it, and it scores below everything that ran. Make fit() '
+                              f'cheaper -- fewer or smaller models, fewer trees -- and '
+                              f'backtest again until this warning is gone.')
     return out
 
 

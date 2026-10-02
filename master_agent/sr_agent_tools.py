@@ -1,6 +1,7 @@
 import ast
 import json
 import operator
+import os
 import shlex
 import subprocess
 import sys
@@ -242,10 +243,16 @@ def exec(command: str = '', cmd=None, timeout=None) -> str:
             exec_timeout = max(1, min(t, 600))
         except (TypeError, ValueError):
             pass
+    # Lowest CPU priority. The numerai evaluator serializes its own runs on a lock, but a
+    # model fit the agent starts through exec does not take it: on 2026-10-01 such fits
+    # shared the 8 cores with a full evaluation, and a genome whose quick run projected
+    # ~1650s timed out at 1800s. At nice 19 they get only the cores nothing else wants.
+    # Applies to every caller of exec -- git, grep and the rest are idle-bound anyway.
     try:
         result = subprocess.run(
             ['/bin/sh', '-c', command],
             capture_output=True, text=True, timeout=exec_timeout,
+            preexec_fn=lambda: os.nice(19),
         )
         output = result.stdout + result.stderr
         if result.returncode != 0:
@@ -389,9 +396,11 @@ def backtest_numerai_strategy(strategy_path: str) -> str:
     predict() through /opt/tools/numerai_engine.py on the quick split (every 16th
     training era, every 8th selection era) as an unprivileged user, and scores it the
     way the domain does: per-era CORR and BMC, combined with the live payout multipliers,
-    minus the template's on the same eras. Synchronous and slow (~1.5-2 min, plus any
-    wait for the evaluator daemon's current job), which is why it is one call per real
-    change. Imported lazily for the same reason backtest_strategy is.
+    minus the template's on the same eras. Synchronous and slow (2-5 min depending on
+    the model, plus any wait for the evaluator daemon's current job), which is why it is
+    one call per real change. The result carries projected_full_s and, when that is over
+    the engine's limit, OVER_BUDGET: the evaluator rejects such a genome unrun.
+    Imported lazily for the same reason backtest_strategy is.
 
     Memoized on the genome's content hash (numerai_engine.genome_hash -- the very hash
     the evaluator logs and pairs on: every *.py except main.py plus config.json sans
