@@ -314,20 +314,6 @@ OBSERVE_FAILURE_SLEEP = 300   # seconds to wait before retrying a cycle that got
 CYCLE_SLEEP = int(os.environ.get('CYCLE_SLEEP', 3600))
 MIN_CYCLE_SLEEP = int(os.environ.get('MIN_CYCLE_SLEEP', 60))
 
-# Cycle-time lids on revise sessions. A session's only bounds are master-agent.py's own
-# tool-call budget (call-counted, not time-counted: an explore session can legally spend
-# a couple of hours sleeping between experiment polls before the budget is exhausted).
-# Found in the wild on the 2026-10-01 window: budget-3 cycles took 10603s, 9489s and
-# 11631s against a 7200s period -- cycle_sleep (a1e4499) only bounds the trailing sleep,
-# so the observe/cull heartbeat stretches to ~3h and young strategies age out under
-# stale evidence. Two lids: a session is STARTED only while the cycle still has
-# REVISION_MIN_SESSION_S of runway per _provision_left_s (a session killed after less
-# cannot do measured work), and a session that does run gets min(REVISION_TIMEOUT, the
-# runway actually left) as its subprocess timeout, so a slow session ends the cycle ON
-# the period instead of an hour past it.
-REVISION_MIN_SESSION_S = int(os.environ.get('REVISION_MIN_SESSION_S', 600))
-PROVISION_RESERVE_S = int(os.environ.get('PROVISION_RESERVE_S', 1200))
-
 # Cooperative shutdown request. Touch this file and monitor.py exits the next time it
 # reaches a cycle-boundary sleep instead of sleeping. This is how emperor.sh ends a
 # monitor window now: a SIGTERM to the process group can land anywhere, including in the
@@ -415,18 +401,6 @@ def cycle_sleep(cycle_start):
     seconds = max(MIN_CYCLE_SLEEP, int(CYCLE_SLEEP - elapsed))
     print(f'Cycle took {elapsed:.0f}s of a {CYCLE_SLEEP}s period')
     sleep_or_exit(seconds)
-
-
-def _provision_left_s(cycle_deadline):
-    """Seconds of this cycle's period still available for provisioning work, or None.
-
-    None means the caller ran without a deadline -- no time lid applies. Reserves
-    PROVISION_RESERVE_S: after a session returns, provision_strategy still has to pay
-    for its own smoke tests, replay, the cull and the starts out of the same period.
-    """
-    if cycle_deadline is None:
-        return None
-    return cycle_deadline - time.monotonic() - PROVISION_RESERVE_S
 
 
 def _restore_clone_state(strategy_dir, before_head, name, why):
@@ -1060,8 +1034,7 @@ def _print_revision_transcript(name, what, stdout, role='', tail=TRANSCRIPT_INLI
         print(footer)
 
 
-def _run_revision(name, parent_name, score, leaderboard, obs, role=ROLE_REFINE,
-                  timeout=REVISION_TIMEOUT):
+def _run_revision(name, parent_name, score, leaderboard, obs, role=ROLE_REFINE):
     """Hand one strategy to `master-agent.py revise-strategy`. True only on a clean exit.
 
     The single call site for the revision subprocess. master-agent.py already turns a
@@ -1093,7 +1066,7 @@ def _run_revision(name, parent_name, score, leaderboard, obs, role=ROLE_REFINE,
             [sys.executable, str(MASTER_AGENT_SCRIPT), 'revise-strategy',
              name, parent_name, str(score), leaderboard,
              DOMAIN.encode_observation(obs), role],
-            capture_output=True, text=True, timeout=timeout,
+            capture_output=True, text=True, timeout=REVISION_TIMEOUT,
         )
         if result.returncode == 0:
             # Names the role: emperor_logs are the primary input to the next emperor
@@ -1124,7 +1097,7 @@ def _run_revision(name, parent_name, score, leaderboard, obs, role=ROLE_REFINE,
     return False
 
 
-def _run_smoke_retry(name, reason, before_head='', timeout=None):
+def _run_smoke_retry(name, reason, before_head=''):
     """One follow-up call to master-agent.py after main_py_is_sane fails, feeding the
     exact failure back into that revision's own persisted conversation.
 
@@ -1150,8 +1123,7 @@ def _run_smoke_retry(name, reason, before_head='', timeout=None):
         result = subprocess.run(
             [sys.executable, str(MASTER_AGENT_SCRIPT), 'retry-after-smoke-failure',
              name, reason, before_head or ''],
-            capture_output=True, text=True,
-            timeout=REVISION_TIMEOUT if timeout is None else timeout,
+            capture_output=True, text=True, timeout=REVISION_TIMEOUT,
         )
         if result.returncode == 0:
             print(f'Master agent retried {name} after smoke failure:')
@@ -1253,8 +1225,7 @@ def _run_revision_manual(name, parent_name, score, leaderboard, obs, role):
     return True
 
 def provision_strategy(name, source_repo, *, parent_name, parent_cfg, score, leaderboard,
-                       obs, revise, inject, seed_fallback, role=None,
-                       cycle_deadline=None):
+                       obs, revise, inject, seed_fallback, role=None):
     """Create one strategy: clone -> optional revision -> gates -> fallback -> commit.
 
     The one path every new strategy takes, whether it is a clone of a winner or a fresh
@@ -1262,10 +1233,7 @@ def provision_strategy(name, source_repo, *, parent_name, parent_cfg, score, lea
     they are the keyword arguments: `inject` (offer it the domain's mechanical
     experiments), `seed_fallback` (rebuild config.json from the current observation instead
     of nudging a parent's), `role` (which prompt the revision model is given), and `revise`
-    (spend one of the cycle's revision slots on this one). `cycle_deadline` (the monotonic
-    time this cycle's period ends) makes the revise session fit the cycle: it is started
-    only while REVISION_MIN_SESSION_S of period remain for provisioning work, and its
-    subprocess timeout is whatever runway actually remains.
+    (spend one of the cycle's revision slots on this one).
 
     Deliberately does not start the strategy -- callers do, because the clone loop starts
     its whole batch only after every clone has been gated and committed.
@@ -1286,26 +1254,14 @@ def provision_strategy(name, source_repo, *, parent_name, parent_cfg, score, lea
     cfg_path = strategy_dir / 'config.json'
     before_head = _git_head(strategy_dir)
 
-    attempted = revise
-    time_left_s = _provision_left_s(cycle_deadline)
-    if revise and time_left_s is not None and time_left_s < REVISION_MIN_SESSION_S:
-        print(f"Only {time_left_s:.0f}s of this cycle's period is left for provisioning; "
-              f"not starting a revise session for {name} -- one bounded to under "
-              f"{REVISION_MIN_SESSION_S}s cannot do measured work, and the cycle still "
-              f"has its smoke tests, cull and starts to pay for. This newcomer gets the "
-              f"mechanical fallback instead (see the cycle-time lids).")
-        revise = False
-    revised = (_run_revision(name, parent_name, score, leaderboard, obs, role,
-                             timeout=(min(REVISION_TIMEOUT, int(time_left_s))
-                                      if time_left_s is not None else REVISION_TIMEOUT))
-               if revise else False)
+    revised = _run_revision(name, parent_name, score, leaderboard, obs, role) if revise else False
     # A failed/abandoned session must not leave its half-experiment on disk: the
     # fallbacks below only rewrite config.json, but commit_revision runs `git add -A`
     # over the whole tree, so the model's unmeasured model.py edits and config probes
     # (seed_6e7e5d1a42ba, 2026-10-02: shipped with `neutralize: 0.4` no backtest ever
     # approved) would be committed and started as if sanctioned. Restore before anything
     # else -- gates, injection, normalize -- builds a clean tree on top of it.
-    if attempted and not revised and revision_changed_anything(strategy_dir, before_head):
+    if revise and not revised and revision_changed_anything(strategy_dir, before_head):
         _restore_clone_state(strategy_dir, before_head, name,
                              'revision subprocess failed or was abandoned mid-session')
 
@@ -1364,14 +1320,7 @@ def provision_strategy(name, source_repo, *, parent_name, parent_cfg, score, lea
         # False is either injection-only or a pre-existing broken file, and there is no
         # revision conversation for the model to react to either way.
         if not ok and revised:
-            retry_left_s = _provision_left_s(cycle_deadline)
-            retry_timeout = (min(REVISION_TIMEOUT, max(int(retry_left_s), 0))
-                             if retry_left_s is not None else None)
-            if retry_timeout is not None and retry_timeout < REVISION_MIN_SESSION_S:
-                print(f"No time left in this cycle for {name}'s smoke-failure retry; "
-                      f"discarding the revision instead of starting a session that "
-                      f"cannot fit (cycle-time lids).")
-            elif _run_smoke_retry(name, reason, before_head, timeout=retry_timeout):
+            if _run_smoke_retry(name, reason, before_head):
                 ok, reason = main_py_is_sane(
                     strategy_dir, name, obs,
                     baseline_source=_main_py_at(strategy_dir, before_head))
@@ -1422,7 +1371,7 @@ def provision_strategy(name, source_repo, *, parent_name, parent_cfg, score, lea
     # covers only main.py, and commit_revision's `git add -A` would ship the rest of the
     # session's committed/untracked work under a "mechanical fallback" label. Same
     # restore; injection is re-applied because this would otherwise wipe it too.
-    if attempted and not revised and revision_changed_anything(strategy_dir, before_head):
+    if revise and not revised and revision_changed_anything(strategy_dir, before_head):
         _restore_clone_state(strategy_dir, before_head, name,
                              'a gate demoted the revision to unrevised')
         if injected and cfg_path.exists():
@@ -1497,7 +1446,7 @@ def provision_strategy(name, source_repo, *, parent_name, parent_cfg, score, lea
         except OSError as e:
             print(f'Warning: could not delete state.json for {name}: {e}')
 
-def bootstrap_initial_strategies(obs, count=2, budget=0, cycle_deadline=None):
+def bootstrap_initial_strategies(obs, count=2, budget=0):
     # Either the first run (strategy_state.json doesn't exist yet, so there's nothing to
     # stop or clone-from in the normal cycle) or a backfill after the population dropped
     # below KEEP_TOP_N. Seed `count` strategies straight from the template so there's
@@ -1522,7 +1471,6 @@ def bootstrap_initial_strategies(obs, count=2, budget=0, cycle_deadline=None):
                 parent_name=name, parent_cfg=None, score=DOMAIN.STARTING_SCORE,
                 leaderboard='{}', obs=obs, role=ROLE_EXPLORE,
                 revise=(i in revise_idx), inject=True, seed_fallback=True,
-                cycle_deadline=cycle_deadline,
             )
         except Exception as e:
             traceback.print_exc()
@@ -1765,16 +1713,21 @@ def promote_live_strategy(current_leader, leader_score):
               f'{INTEGRITY_BASELINE} to re-baseline')
         return
 
-    if live and live.get('name') == current_leader:
-        # Re-assert the flag rather than just returning. A halt above clears live.flag
-        # while leaving live_strategy.json pointing at the same name, so this early
-        # return would otherwise never restore it: the system would stay halted forever
-        # even after the operator fixed the boundary and re-baselined, with no path back
-        # short of a leader change. Recovery should follow integrity automatically.
-        flag = STRATEGIES_DIR / current_leader / 'live.flag'
+    # Re-assert the held strategy's flag before anything else. A halt above clears
+    # live.flag while leaving live_strategy.json pointing at the same name, so recovery
+    # has to come from here once the operator re-baselines -- and for the HELD strategy,
+    # not this cycle's leader. Restoring only when the two coincided left the system
+    # halted until some genome cleared the promotion bar (found 2026-10-02: numerai's
+    # leader is rarely the held strategy, since nothing passes HOLDOUT, so round 1368
+    # opened with no slot submitting). Recovery should follow integrity automatically.
+    held = live.get('name') if live else None
+    if held and (STRATEGIES_DIR / held).is_dir():
+        flag = STRATEGIES_DIR / held / 'live.flag'
         if not flag.exists():
-            print(f'Restoring live.flag for {current_leader} (boundary intact again)')
-            set_live_flag(current_leader, True)
+            print(f'Restoring live.flag for {held} (boundary intact again)')
+            set_live_flag(held, True)
+
+    if held == current_leader:
         return
 
     ok, reason = qualifies_for_live(current_leader, leader_score)
@@ -1941,11 +1894,6 @@ def run():
                   f'if the cadence matters.')
     while True:
         cycle_start = time.monotonic()
-        # Absolute end of this cycle's period. Provisioning gates its revise sessions
-        # against it (see the cycle-time lids and _provision_left_s): a session is only
-        # started while it can still fit, and its subprocess timeout is the time that
-        # actually remains.
-        cycle_deadline = cycle_start + CYCLE_SLEEP
         print('--- Monitoring cycle', datetime.datetime.now(), '---')
         # Rolled once here, then drawn down by whichever path creates strategies this
         # cycle -- backfill or the clone loop, never both.
@@ -1974,16 +1922,14 @@ def run():
         # calls per ranking pass.
         obs = DOMAIN.observe_population(obs, state)
         if not state:
-            bootstrap_initial_strategies(obs, budget=budget,
-                                         cycle_deadline=cycle_deadline)
+            bootstrap_initial_strategies(obs, budget=budget)
             cycle_sleep(cycle_start)
             continue
 
         if len(state) < KEEP_TOP_N:
             shortfall = KEEP_TOP_N - len(state)
             print(f'Only {len(state)} strategies known (< {KEEP_TOP_N}); backfilling {shortfall} from template.')
-            budget = bootstrap_initial_strategies(obs, count=shortfall, budget=budget,
-                                                  cycle_deadline=cycle_deadline)
+            budget = bootstrap_initial_strategies(obs, count=shortfall, budget=budget)
             state = load_state()
 
         performances = []
@@ -2215,8 +2161,7 @@ def run():
         for spec in specs:
             try:
                 provision_strategy(**spec, leaderboard=leaderboard, obs=obs,
-                                   revise=(spec['name'] in revising),
-                                   cycle_deadline=cycle_deadline)
+                                   revise=(spec['name'] in revising))
             except Exception as e:
                 traceback.print_exc()
                 print(f'Provisioning {spec["name"]} failed ({e}); skipping it this cycle')
