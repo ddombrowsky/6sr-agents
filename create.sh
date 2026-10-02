@@ -135,10 +135,13 @@ cd "$REPO"
 
 # ------------------------------------------------------- 1. can we do this at all
 
-# --model <nick>: which LLM the emperor and the revision agent use, as one
+# --model <nick>: which LLM the revision agent uses, as one
 # `export MASTER_AGENT_MODEL=<nick>` in v/env.sh. env.sh is sourced by emperor.sh after
-# supervisor's `environment=MASTER_AGENT_MODEL=gpt`, so it wins for both
-# emperor-agent.py and master-agent.py. Checked against master-agent.py's own
+# supervisor's `environment=MASTER_AGENT_MODEL=gpt`, so it wins for master-agent.py.
+# It does NOT reach the emperor: emperor-agent.py reads EMPEROR_MODEL only, with no
+# fallback here -- the two loops picked their models independently from 2026-10-02, and
+# there is deliberately no create.sh flag for the emperor's; set EMPEROR_MODEL in
+# v/env.sh by hand. Checked against master-agent.py's own
 # MODEL_NICKNAMES because an unknown nickname there falls back to 'gpt' SILENTLY -- a
 # typo here would otherwise run a container on a model nobody chose. Omitted, nothing
 # is written and the image's default stands, exactly as before this flag existed.
