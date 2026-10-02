@@ -640,6 +640,14 @@ def score_part(pred, wanted):
 def evaluate(h, split='full'):
     """Run, score and cache one genome on one split. Holds the heavy lock, so no two
     evaluations ever overlap (Phase 0: overlapping LightGBM fits ran 6x slower)."""
+    # A cached result needs no lock: results are only ever written whole, by os.replace
+    # (_write_json). Checking only under the lock made every lookup -- the revision
+    # agent's backtest re-reading a cached genome, the template's quick result in every
+    # backtest -- wait out whatever evaluation held it, up to the full 1800s.
+    # _evaluate_locked checks again, for a result that lands while we wait.
+    cached = result(h, split)
+    if cached is not None:
+        return cached
     HEAVY_LOCK.parent.mkdir(parents=True, exist_ok=True)
     with open(HEAVY_LOCK, 'a') as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
