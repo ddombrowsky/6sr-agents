@@ -246,7 +246,8 @@ own caps doc in the style of `STABLE_PLAN.md`.
 
 - **Signals** (tournament 11, bring your own data): the exogenous-data version of this
   domain and criterion 6's other answer, but it adds a data pipeline as large as the
-  model problem. Revisit only if Phase 1 shows the loop can climb.
+  model problem. Revisit only if Phase 1 shows the loop can climb -- now a planned
+  follow-on once Classic is proven live; see "Future: a Signals domain" at the end.
 - **Crypto** (tournament 12): toy tournament, no pickle support.
 - The Numerai MCP server / `NUMERAI_MCP_AUTH`: built for Codex-style interactive agents.
   `numerapi` from Python covers everything this domain needs and does not put a second
@@ -582,3 +583,36 @@ uploads) to `/opt/numerai_data/manual/<round>/<hash>.csv`, for uploading by hand
 `david101011` via the web UI's predictions upload. It uploads nothing and writes no
 submission record. A genome already on the slate reuses its cached live fit; any other is
 fitted once (~5-15 min, behind the heavy lock) and cached for the round.
+
+---
+
+## Future: a Signals domain (idea, 2026-10-02)
+
+Classic is obfuscated by design: the ids are stand-ins Numerai never maps to stocks (and,
+as far as we know, are not stable across eras), the features are binned and anonymised,
+and the targets are factor-neutralised forward returns. You cannot learn which stocks a
+prediction is for. Signals (tournament 11) is the version with real tickers: you bring
+your own data and submit predictions keyed by ticker over Numerai's published universe
+(~5,000 global equities), scored against Numerai's own targets.
+
+**When:** only after Classic is working well, which means resolved live scores, not
+HOLDOUT. Round 1367 resolves ~2026-12-29, so the first evolved-vs-`6sr_template` live
+comparison lands in early January 2027. That is the decision point.
+
+**Reusable from Classic, nearly as-is:** the evaluator daemon and heavy lock, genome
+snapshots/hashing, the multi-slot slate (`live_slate` / `submit_slate`), the no-stake key
+and its scope check, `_submission_frame` / `--export-csv` (Signals also takes an id +
+prediction table, just keyed by ticker), and `report_live`'s paired-vs-template scoring.
+
+**New work, and the bulk of it:** a data pipeline -- daily prices (and possibly
+fundamentals) for the universe, kept point-in-time so a backtest never sees the future,
+ticker mapping to Numerai's universe, and feature construction. Numerai publishes
+historical Signals targets, so scoring is still externally judged rather than
+self-reported. It would be a new module (`domain_signals.py` + a `signals_engine` +
+`template_repo_signals`), not `domain_numerai.py` extended, for the same reason
+`domain_forecast.py` did not edit `domain_null.py`.
+
+**Open questions to settle first:** a free/cheap data source with enough history and
+point-in-time hygiene; whether the 15 GB host fits the cache beside Classic's; and
+whether Signals' per-round submission window and universe file fit the daemon's existing
+round-open logic.
