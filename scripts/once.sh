@@ -5,6 +5,11 @@
 # The difference between this and the `emperor.sh --once` call
 # is that this doesn't do any of the emperor revision stuff.
 
+RUN=
+if [ "$1" = "--run" ] ; then
+    RUN=1
+fi
+
 . env.sh
 
 DSTR=`date +%s`
@@ -26,7 +31,9 @@ export MASTER_AGENT_MODEL=glm
 #export REVISION_MODE=manual
 
 date > $LOG
-touch /opt/.monitor.py.exit
+if [ -z "$RUN" ] ; then
+    touch /opt/.monitor.py.exit
+fi
 # Piped through tee rather than redirected straight to $LOG: under REVISION_MODE=manual
 # the cycle can pause and print a banner asking for action (what to read, what command
 # to run to resume) -- that has to reach this terminal, not just the log file, or
