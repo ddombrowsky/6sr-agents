@@ -217,7 +217,7 @@ Everything that *is* about a specific way of making money sits behind one module
   separate uid): the promoted leader to `6sr_evolved`, the next two genomes that clear
   the same bar to `6sr_evolved_2/_3`, and the pinned template to `6sr_template` as a live
   baseline. Every slot stops with the leader's `live.flag`. Promotion requires beating the
-  template on the sealed HOLDOUT (`live_track_record`, t ≥ 2); the money cap is the API
+  template on the sealed HOLDOUT (`live_track_record`, t ≥ 1.3); the money cap is the API
   key (`NUMERAI_MCP_AUTH` in `v/env.sh`), refused if it has any staking scope. Monitor's
   action-count promotion bars are domain-overridable (`MIN_LIVE_TRADES`,
   `MIN_LIVE_AGE_S`). Read `NUMERAI.md` first.

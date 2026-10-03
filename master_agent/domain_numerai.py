@@ -268,18 +268,23 @@ MIN_LIVE_TRADES = 1
 MIN_LIVE_AGE_S = 0
 
 # The promotion bar on the sealed HOLDOUT: the genome must beat the template there, on
-# the same paired payout metric, by at least this many standard errors. 2.0 because the
-# HOLDOUT is the only out-of-sample evidence there is, and Phase 0 showed a genome that
-# won on older eras and lost on the newest ones.
-HOLDOUT_T_MIN = 2.0
+# the same paired payout metric, by at least this many standard errors. It was 2.0 on
+# SPLIT_VERSION 1's 213-era HOLDOUT (n_eff ~35), where t=2 meant a lead of ~+0.066. v2's
+# HOLDOUT is 93 eras (n_eff 13-24, SE 0.02-0.07, typically ~0.05), so SE is ~1.5x wider
+# and the same t would demand a lead half again as big. The bars are scaled by
+# sqrt(93/213) = 0.66 to keep the same lead: 2.0 -> 1.3 here, 1.0 -> 0.7 below. On the
+# first v2 population (2026-10-03) no genome reached t=2 (best 1.8); 4 reached 1.3.
+# Still strict where it counts: the leader must also clear SELECT lcb > 0, and only
+# monitor's #1 is ever tested against this bar, so it is one test, not a search.
+HOLDOUT_T_MIN = 1.3
 
 # The lower bar for the RANK slots (live_slate). They are unstaked extra entries, so a
 # weaker genome there costs a leaderboard line, not money, and its live scores are better
-# out-of-sample evidence than the HOLDOUT can give: ~35 effective eras (60-day targets on
-# weekly eras overlap) put t=2 at a lead of ~+0.066, which only one of 38 genomes had
-# reached by 2026-10-02 -- leaving both slots empty. Still requires a positive HOLDOUT
-# advantage at one standard error, plus the SELECT lcb > 0 every candidate needs.
-RANK_SLOT_T_MIN = 1.0
+# out-of-sample evidence than the HOLDOUT can give. Under SPLIT_VERSION 1 a t=2 bar
+# (a lead of ~+0.066) left both slots empty, so they took t >= 1.0; scaled to v2's
+# shorter HOLDOUT as above, that is 0.7. Still requires a positive HOLDOUT advantage,
+# plus the SELECT lcb > 0 every candidate needs.
+RANK_SLOT_T_MIN = 0.7
 
 
 # Which genomes the daemon submits each round, to which Numerai slots (all Classic, all

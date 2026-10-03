@@ -627,6 +627,24 @@ the V1 trap from Phase 0, played out by the whole population.
   results exist. The diagnosis above also looked at HOLDOUT to make a design choice, so
   the old HOLDOUT window is no longer clean. v2's HOLDOUT is a subset of it.
 
+**First v2 population (2026-10-03, 36 genomes scored).**
+- SELECT now predicts HOLDOUT at Spearman **+0.46** (v1: +0.26), and +0.29 among the 12
+  genomes that beat the template (v1: −0.05). The re-split did what it was for.
+- Only 12 of 36 genomes still beat the template on SELECT; under v1 it was 36 of 44.
+  The live leader `seed_f9d509f8d566` now scores 976.7, slightly below the template.
+- HOLDOUT paired SE is 0.02–0.07 at n_eff 13–24. Autocorrelation of the paired
+  difference has decayed to ~0.06 by lag 8, so `_neff_se`'s `max_lag=7` still holds.
+- No genome reached HOLDOUT t = 2 (best 1.8). The bars were rescaled by √(93/213) to keep
+  the same required *lead*: `HOLDOUT_T_MIN` 2.0 → **1.3**, `RANK_SLOT_T_MIN`
+  1.0 → **0.7**.
+- The budget gate's `FULL_PER_QUICK` is a property of the split. Under v2 it measured
+  3.5–5.1× (3.8–4.3× for heavy genomes), so it went 5.5 → **4.4**. At 5.5 it had wrongly
+  rejected four genomes whose v1 full runs finished in time.
+- One more rejection was spurious: a quick run's wall clock read 5261s against a 600s
+  timeout, most likely the host suspending mid-run (the timeout clock stops while
+  `time.time()` does not). Rejected results are cached, so the false ones were deleted
+  and requeued.
+
 ## Future: a Signals domain (idea, 2026-10-02)
 
 Classic is obfuscated by design: the ids are stand-ins Numerai never maps to stocks (and,

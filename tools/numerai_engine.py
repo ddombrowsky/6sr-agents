@@ -126,12 +126,16 @@ EVAL_TIMEOUT_S = {'full': int(os.environ.get('NUMERAI_EVAL_TIMEOUT_S', 1800)),
 EVAL_THREADS = {'full': 8, 'quick': 8, 'smoke': 2, 'live': 8}
 
 # Fail-fast budget gate (_evaluate_locked). A genome's full wall clock is a steady multiple
-# of its quick one -- 4.6-5.5x across the six genomes that had both on 2026-10-01 -- so
-# the quick result predicts an over-budget genome before it holds the heavy lock for the
-# whole 1800s finding out. The gate fires at PROJECT_LIMIT of the budget, not at the
-# budget, because the ratio's spread and any contention eat the margin: 59a38ab6 (quick
-# 312s) finished in 1718s, and d3640b55 (quick 304s) timed out.
-FULL_PER_QUICK = 5.5
+# of its quick one, so the quick result predicts an over-budget genome before it holds
+# the heavy lock for the whole 1800s finding out. The gate fires at PROJECT_LIMIT of the
+# budget, not at the budget, because the ratio's spread and any contention eat the
+# margin. The ratio belongs to the SPLITS layout: 4.6-5.5x under SPLIT_VERSION 1 (whose
+# full split predicted ~2.6M rows); under v2 (~2.0M) it measured 3.5-5.1x across 36
+# genomes on 2026-10-03, median 4.1, and 3.8-4.3x for every genome with a quick run over
+# 200s -- the only ones near the limit (the high ratios are fast genomes, where fixed
+# overhead dominates). Left at 5.5, the gate rejected four genomes whose v1 full runs had
+# finished in 1329-1718s.
+FULL_PER_QUICK = 4.4
 PROJECT_LIMIT = 0.8
 
 
