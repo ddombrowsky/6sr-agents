@@ -18,7 +18,8 @@ LOG=/opt/emperor_logs/monitor-once-$DSTR.log
 echo starting market recorder...
 python3 monitor.py --ensure-recorder
 
-export CYCLE_SLEEP=28800
+# CYCLE_SLEEP is not set here: it lives in env.sh (sourced above), from the domain's
+# PACING dict, so once.sh and emperor.sh run the monitor at the same cadence.
 # comment this out to use ollama if you have any credits left -- irrelevant while
 # REVISION_MODE=manual below, since that path never calls the model, but left set so
 # switching back to auto mode doesn't silently start spending Ollama cloud credits again

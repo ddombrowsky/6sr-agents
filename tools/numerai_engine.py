@@ -1002,7 +1002,11 @@ def current_round(napi=None):
     Not numerapi.check_round_open(): that answers for the STAKING window
     (closeStakingTime, about an hour after the round opens), and observed on round 1367
     it said "not open" an hour into a round that accepts submissions for another 22.
-    An unstaked slot's deadline is closeTime.
+    An unstaked slot's deadline is closeTime -- but only for its FIRST upload. Whatever is
+    selected at closeStakingTime is locked for the round: later uploads are accepted,
+    left unselected and shown as "queued" for the next round (rounds 1368/1369). A slot
+    with nothing selected at the close still takes late uploads, latest wins (1367).
+    `lock_at` is that close, as epoch seconds; _submit_one applies it.
     """
     from datetime import datetime, timezone
     napi = napi or _napi()
@@ -1011,6 +1015,7 @@ def current_round(napi=None):
     parse = lambda t: datetime.fromisoformat(t.replace('Z', '+00:00'))
     now = datetime.now(timezone.utc)
     r['open'] = parse(r['openTime']) <= now < parse(r['closeTime'])
+    r['lock_at'] = parse(r['closeStakingTime']).timestamp()
     return r
 
 
@@ -1078,6 +1083,13 @@ def _submit_one(napi, rnd, entry, ids, X, dry_run=False, force=False):
     if prev and prev.get('status') == 'submitted' and prev.get('genome') == h and not force:
         return {'status': 'skipped', 'slot': slot,
                 'reason': f'genome {h} already submitted for round {round_number}'}
+    # An upload made before the staking close is the one Numerai scores; anything after it
+    # would only queue for the next round and overwrite this record with the wrong genome.
+    if (prev and prev.get('status') == 'submitted' and not force and not dry_run
+            and prev.get('time', 0) < rnd['lock_at'] <= time.time()):
+        return {'status': 'skipped', 'slot': slot,
+                'reason': f'round {round_number} locked at staking close on genome '
+                          f'{prev.get("genome")}; {h} waits for the next round'}
     pred, detail = _live_predictions(h, round_number, ids, X)
     rec = {'round': round_number, 'slot': slot, 'role': entry['role'],
            'strategy': entry['name'], 'genome': h, 'rows': int(len(ids)),
