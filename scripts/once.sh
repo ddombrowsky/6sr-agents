@@ -23,7 +23,7 @@ python3 monitor.py --ensure-recorder
 # comment this out to use ollama if you have any credits left -- irrelevant while
 # REVISION_MODE=manual below, since that path never calls the model, but left set so
 # switching back to auto mode doesn't silently start spending Ollama cloud credits again
-export MASTER_AGENT_MODEL=glm
+export MASTER_AGENT_MODEL=kimi
 
 # Revise by hand through Claude Code instead of the local model: monitor.py dumps the
 # revision prompt to /opt/emperor_logs/pending_revision.md and blocks the whole cycle
