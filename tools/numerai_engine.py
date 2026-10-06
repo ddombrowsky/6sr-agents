@@ -56,6 +56,13 @@ that a paired difference is 2-3x less noisy than an absolute score, and that con
 eras are strongly autocorrelated, so SE(d) uses an autocorrelation-corrected effective
 sample size. Score = STARTING_SCORE + SCORE_SCALE * (mean(d) - SE(d)): a lower confidence
 bound, so a noisy genome cannot outrank a steady one on luck.
+
+Plus a LIVE term for genomes that have been submitted (paired_scores.md): Numerai's own
+live scores, the only results no genome was selected on. update_live_ledger() pairs each
+submitted genome's corr60/mmc60 against the template slot's on the same round, keyed by
+genome hash; live_adjustment() turns that into a shrunk, overlap-discounted mean, added
+to the backtest lcb in the same units. A genome never submitted gets exactly 0.0 and is
+scored as before.
 """
 import fcntl
 import hashlib
@@ -174,6 +181,30 @@ ERROR_SCORE = STARTING_SCORE - 100.0
 # at the bottom rather than trusted.
 PLAUSIBLE_CORR_CEILING = 0.10
 IMPLAUSIBLE_SCORE = STARTING_SCORE - 500.0
+
+# The live term (paired_scores.md). Only 4 genomes are submitted a round, the evolved
+# ones are close relatives (backtest gaps ~0.01 against ~0.03 per-round noise on the
+# payout metric), interim scores early in the 60 days are noisier still, and daily rounds
+# on a 60-day target overlap heavily -- so one round's winner is close to a coin flip, and
+# the term moves slowly, on accumulated evidence:
+#   * each round weighs min(day, 60) / 60 (final = 1.0); rounds before LIVE_MIN_DAY not at all
+#   * n_eff = sum(weights) / LIVE_OVERLAP: ~a week of daily rounds per independent look
+#   * adj = mean * n_eff / (n_eff + LIVE_PRIOR_N): shrunk toward 0 until rounds accumulate
+# adj is a paired payout-metric difference vs the template, the same units as the
+# backtest lcb, so LIVE_WEIGHT 1.0 adds it as is. It is a shrunk MEAN, not a bound: an
+# LCB here would rank every submitted genome below the never-submitted ones and make a
+# slot a penalty. sd (floored at the observed per-round noise, so two lucky rounds cannot
+# claim a tiny one) is reported only. LIVE_OVERLAP and LIVE_PRIOR_N are guesses until
+# final scores exist: recalibrate from the first ~2 months of resolved rounds.
+LIVE_LEDGER_FILE = DATA_DIR / 'live_ledger.json'
+LIVE_BASELINE_SLOT = '6sr_template'     # domain_numerai.BASELINE_SLOT
+LIVE_FULL_DAY = 60
+LIVE_MIN_DAY = 5
+LIVE_SD_FLOOR = 0.03
+LIVE_OVERLAP = 5.0
+LIVE_PRIOR_N = 4.0
+LIVE_WEIGHT = 1.0
+LIVE_LEDGER_EVERY_S = 6 * 3600
 
 
 def log(msg):
@@ -804,8 +835,13 @@ def score(res, ref=None):
     p = paired(res, ref)
     if p is None:
         return STARTING_SCORE, 'reference not evaluated yet'
-    return STARTING_SCORE + SCORE_SCALE * p['lcb'], (
-        f'{p["mean_diff"]:+.4f} +/- {p["se"]:.4f} vs template over {p["eras"]} eras')
+    why = f'{p["mean_diff"]:+.4f} +/- {p["se"]:.4f} vs template over {p["eras"]} eras'
+    adj, live = live_adjustment(res.get('hash'))
+    if live is None:
+        return STARTING_SCORE + SCORE_SCALE * p['lcb'], why
+    return STARTING_SCORE + SCORE_SCALE * (p['lcb'] + LIVE_WEIGHT * adj), (
+        f'{why}; live {adj:+.4f} over {live["used"]} rounds ({live["final"]} final), '
+        f'n_eff {live["n_eff"]:.1f}')
 
 
 # --------------------------------------------------------------- quick / smoke
@@ -1203,11 +1239,14 @@ LIVE_SCORE_NAMES = ('corr60', 'mmc60', 'bmc')
 def live_scores(slot=MODEL_SLOT, last_n_rounds=120, max_age_s=6 * 3600):
     """A slot's live scores from Numerai, interim and final. Cached per slot.
 
-    -> {round: {name: {'value', 'day', 'resolved'}}} for corr60/mmc60/bmc, or None.
+    -> {round: {name: {'value', 'day', 'resolved', 'submission'}}} for corr60/mmc60/bmc,
+    or None.
 
     Numerai scores a round daily while its 60-business-day target resolves: `day` counts
     the business days scored so far and `resolved` turns true at the end. Interim values
-    are noisy early and firm up as `day` grows. From numerapi.submission_scores, filtered
+    are noisy early and firm up as `day` grows. `submission` is the id of the upload
+    Numerai scored, which ties the score to a submission record (and so to a genome)
+    whatever round number that record was filed under. From numerapi.submission_scores, filtered
     (latest value per round, last N rounds): the unfiltered call times out server-side,
     and round_model_performances_v2 is deprecated.
     """
@@ -1224,7 +1263,7 @@ def live_scores(slot=MODEL_SLOT, last_n_rounds=120, max_age_s=6 * 3600):
                 continue
             out.setdefault(int(r['roundNumber']), {})[r['displayName']] = {
                 'value': float(r['value']), 'day': r.get('day'),
-                'resolved': bool(r.get('resolved'))}
+                'resolved': bool(r.get('resolved')), 'submission': r.get('submissionId')}
         _write_json(cache, {'fetched': time.time(), 'rounds': out})
         return out
     except Exception as e:
@@ -1263,6 +1302,127 @@ def live_summary(slot, baseline=None):
     return out
 
 
+def _live_pair(r):
+    """(corr60, mmc60, day, resolved, submission id) of one round's live scores, or None
+    if either payout score is missing."""
+    if 'corr60' not in r or 'mmc60' not in r:
+        return None
+    c, m = r['corr60'], r['mmc60']
+    return (c['value'], m['value'], min(c['day'] or 0, m['day'] or 0),
+            c['resolved'] and m['resolved'], c.get('submission') or m.get('submission'))
+
+
+def build_live_ledger(max_age_s=3600):
+    """The live ledger, rebuilt from scratch: Numerai's live scores plus the submission
+    records, nothing else -- so the file can be deleted and rebuilt at any time.
+
+    -> {'genomes': {hash: {'rounds': {round: entry}}}, 'unattributed': [...]}
+
+    Every evolved slot's scored round is paired with the template slot's score on the
+    same round. The genome is found by the submission id Numerai scored, not by the round
+    a record was filed under: an upload that landed in a different round than the record
+    says is credited where Numerai scored it. Raw corr60/mmc60 are stored, so the payout
+    weights are applied when the ledger is read (as paired() re-weights every backtest
+    era) and `diff` is only the value at the weights current when this was built.
+    Scores with no matching record (or no id and no record for that round) are listed in
+    `unattributed`, not guessed."""
+    records = {}                 # slot -> [record]
+    for rd in SUBMISSIONS_DIR.glob('*'):
+        if not rd.is_dir() or not rd.name.isdigit():
+            continue
+        for f in rd.glob('*.json'):
+            rec = _read_json(f)
+            if rec and rec.get('status') == 'submitted' and rec.get('genome'):
+                records.setdefault(f.stem, []).append(rec)
+    base = live_scores(LIVE_BASELINE_SLOT, max_age_s=max_age_s) or {}
+    w = weights()
+    genomes, unattributed = {}, []
+    for slot in sorted(set(records) - {LIVE_BASELINE_SLOT}):
+        by_sid = {r['submission_id']: r for r in records[slot] if r.get('submission_id')}
+        by_round = {int(r['round']): r for r in records[slot]}
+        for n, sc in sorted((live_scores(slot, max_age_s=max_age_s) or {}).items()):
+            mine = _live_pair(sc)
+            if mine is None:
+                continue
+            sid = mine[4]
+            rec = by_sid.get(sid) if sid else by_round.get(n)
+            if rec is None:
+                unattributed.append({'slot': slot, 'round': n, 'submission': sid})
+                continue
+            tmpl = _live_pair(base.get(n, {}))
+            if tmpl is None:
+                continue
+            entry = {'slot': slot, 'genome_round': int(rec['round']),
+                     'diff': w['corr'] * (mine[0] - tmpl[0]) + w['mmc'] * (mine[1] - tmpl[1]),
+                     'day': min(mine[2], tmpl[2]), 'resolved': bool(mine[3] and tmpl[3]),
+                     'corr60': mine[0], 'mmc60': mine[1],
+                     'tmpl_corr60': tmpl[0], 'tmpl_mmc60': tmpl[1], 'submission': sid}
+            genomes.setdefault(rec['genome'], {'rounds': {}})['rounds'][str(n)] = entry
+    return {'weights': {'corr': w['corr'], 'mmc': w['mmc']}, 'genomes': genomes,
+            'unattributed': unattributed}
+
+
+def update_live_ledger():
+    """Rebuild the ledger and write it if it changed. -> (changed, ledger)."""
+    new = build_live_ledger()
+    old = _read_json(LIVE_LEDGER_FILE) or {}
+    if all(old.get(k) == new[k] for k in new):
+        return False, old
+    new['updated'] = time.time()
+    _write_json(LIVE_LEDGER_FILE, new)
+    return True, new
+
+
+_ledger_cache = (None, {})
+
+
+def _live_ledger():
+    """The ledger file, re-read only when it changes: score() runs for every strategy
+    every cycle. Keyed on inode as well as mtime, since _write_json replaces the file
+    (new inode) and file mtimes are only ~jiffy-resolution. Absent or unreadable -> {}."""
+    global _ledger_cache
+    try:
+        st = LIVE_LEDGER_FILE.stat()
+    except OSError:
+        return {}
+    key = (st.st_ino, st.st_mtime_ns, st.st_size)
+    if _ledger_cache[0] != key:
+        _ledger_cache = (key, _read_json(LIVE_LEDGER_FILE) or {})
+    return _ledger_cache[1]
+
+
+def live_adjustment(h):
+    """-> (adj, detail): genome h's live term, in lcb units (see LIVE_* above). (0.0, None)
+    when h has no ledger rounds old enough to count -- the score is then exactly the
+    backtest's."""
+    try:
+        g = (_live_ledger().get('genomes') or {}).get(h) if h else None
+        if not g:
+            return 0.0, None
+        w = weights()
+        ws, ds, final = [], [], 0
+        for e in g['rounds'].values():
+            day = LIVE_FULL_DAY if e['resolved'] else min(e['day'] or 0, LIVE_FULL_DAY)
+            if day < LIVE_MIN_DAY:
+                continue
+            ws.append(day / LIVE_FULL_DAY)
+            ds.append(w['corr'] * (e['corr60'] - e['tmpl_corr60'])
+                      + w['mmc'] * (e['mmc60'] - e['tmpl_mmc60']))
+            final += bool(e['resolved'])
+        if not ws:
+            return 0.0, None
+        ws, ds = np.array(ws), np.array(ds)
+        m = float(np.average(ds, weights=ws))
+        sd = max(float(np.sqrt(np.average((ds - m) ** 2, weights=ws))), LIVE_SD_FLOOR)
+        n_eff = float(ws.sum()) / LIVE_OVERLAP
+        adj = m * n_eff / (n_eff + LIVE_PRIOR_N)
+        return adj, {'rounds': len(g['rounds']), 'used': len(ws), 'final': final,
+                     'mean': m, 'sd': sd, 'n_eff': n_eff, 'adj': adj}
+    except Exception as e:
+        log(f'live adjustment for {h} failed ({type(e).__name__}: {e}); using 0')
+        return 0.0, None
+
+
 # ---------------------------------------------------------------------- daemon
 
 def _next_job():
@@ -1279,6 +1439,7 @@ def daemon(poll_s=15):
     log(f'numerai evaluator started (pid {os.getpid()})')
     protect_targets()
     last_submit_check = 0.0
+    last_ledger = 0.0
     last_outcome = None
     while True:
         # Submissions first: a round is a daily deadline, an evaluation is not.
@@ -1295,6 +1456,16 @@ def daemon(poll_s=15):
                 last_outcome = outcome
             except Exception:
                 log('submission error:\n' + traceback.format_exc())
+        if time.time() - last_ledger >= LIVE_LEDGER_EVERY_S:
+            last_ledger = time.time()
+            try:
+                changed, led = update_live_ledger()
+                if changed:
+                    log(f'live ledger: {len(led["genomes"])} genome(s), '
+                        f'{sum(len(g["rounds"]) for g in led["genomes"].values())} '
+                        f'paired round(s), {len(led["unattributed"])} unattributed')
+            except Exception:
+                log('live ledger error:\n' + traceback.format_exc())
         try:
             ok, why = ready()
             if not ok:
@@ -1345,6 +1516,11 @@ if __name__ == '__main__':
         print(json.dumps(submit_dry_run(sys.argv[2]), indent=1, default=str))
     elif len(sys.argv) >= 3 and sys.argv[1] == '--export-csv':
         print(json.dumps(export_csv(sys.argv[2], *sys.argv[3:4]), indent=1, default=str))
+    elif len(sys.argv) >= 2 and sys.argv[1] == '--live-ledger':
+        changed, led = update_live_ledger()
+        print(json.dumps({'changed': changed, **led,
+                          'adjustments': {h: live_adjustment(h)[1] for h in led['genomes']}},
+                         indent=1, default=str))
     elif len(sys.argv) >= 2 and sys.argv[1] == '--slate-dry-run':
         print(json.dumps(submit_slate(dry_run=True), indent=1, default=str))
     elif len(sys.argv) >= 2 and sys.argv[1] == '--key-check':

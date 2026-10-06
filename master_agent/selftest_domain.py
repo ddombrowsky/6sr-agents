@@ -1099,6 +1099,118 @@ finally:
     monitor.DOMAIN = _real_domain
     shutil.rmtree(_gate_dir, ignore_errors=True)
 
+# ===================================================== numerai: the live term in score()
+
+# paired_scores.md: numerai_engine.score() adds a live term from Numerai's own scores to
+# the backtest lcb. A genome with no live evidence must score BIT-IDENTICALLY to before --
+# the old expression is written out here, not imported -- and the ledger must credit a
+# score to the genome whose upload Numerai actually scored. Everything runs against a
+# scratch ledger, scratch submission records and stubbed live scores: no network, and
+# nothing under /opt/numerai_data is read or written.
+try:
+    import numerai_engine as NE
+except Exception as e:      # numpy missing outside the container
+    NE = None
+    skip('numerai live term', f'cannot import numerai_engine: {type(e).__name__}: {e}')
+if NE is not None:
+    _ne_saved = (NE.LIVE_LEDGER_FILE, NE.SUBMISSIONS_DIR, NE.live_scores, NE.weights,
+                 NE._ledger_cache)
+    _ne_dir = Path(tempfile.mkdtemp(prefix='numerai_selftest_'))
+    try:
+        NE.LIVE_LEDGER_FILE = _ne_dir / 'live_ledger.json'
+        NE.SUBMISSIONS_DIR = _ne_dir / 'submissions'
+        NE._ledger_cache = (None, {})
+        NE.weights = lambda: {'corr': 3.0, 'mmc': 15.0, 'target': 'target_ender_60'}
+        _rng = random.Random(7)
+        _eras = list(range(1, 61))
+
+        def _res(h, bias):
+            return {'status': 'ok', 'hash': h, 'eras': _eras,
+                    'corr': [0.02 + bias + _rng.gauss(0, 0.02) for _ in _eras],
+                    'bmc': [bias / 4 + _rng.gauss(0, 0.005) for _ in _eras]}
+        _ref, _a, _b = _res('ref0', 0.0), _res('aaaa', 0.004), _res('bbbb', 0.002)
+
+        def _old_score(res):
+            p = NE.paired(res, _ref)
+            return NE.STARTING_SCORE + NE.SCORE_SCALE * p['lcb'], (
+                f'{p["mean_diff"]:+.4f} +/- {p["se"]:.4f} vs template over {p["eras"]} eras')
+
+        check('numerai: no ledger file -> score bit-identical to the backtest-only score',
+              NE.score(_a, _ref) == _old_score(_a), f'{NE.score(_a, _ref)!r}')
+
+        def _rec(rnd, slot, h, sid):
+            NE._write_json(NE.SUBMISSIONS_DIR / str(rnd) / f'{slot}.json',
+                           {'round': rnd, 'slot': slot, 'genome': h, 'status': 'submitted',
+                            'submission_id': sid})
+
+        def _sc(c, m, day, resolved, sid):
+            return {'corr60': {'value': c, 'day': day, 'resolved': resolved, 'submission': sid},
+                    'mmc60': {'value': m, 'day': day, 'resolved': resolved, 'submission': sid}}
+        _rec(10, NE.LIVE_BASELINE_SLOT, 'ref0', 't10')
+        _rec(10, '6sr_evolved', 'aaaa', 's10')
+        _rec(11, '6sr_evolved_2', 'bbbb', 's11')    # filed under 11, scored by Numerai in 12
+        _rec(11, '6sr_evolved', 'aaaa', 's11a')     # scored at day 3: too early to count
+        _rec(12, '6sr_evolved_3', 'dddd', 's12')    # scored in 14, where the template is not
+        _live = {
+            NE.LIVE_BASELINE_SLOT: {10: _sc(0.010, 0.000, 60, True, 't10'),
+                                    11: _sc(0.010, 0.000, 3, False, 't11'),
+                                    12: _sc(0.020, 0.001, 30, False, 't12')},
+            '6sr_evolved': {10: _sc(0.015, 0.002, 60, True, 's10'),
+                            11: _sc(0.000, -0.01, 3, False, 's11a')},
+            '6sr_evolved_2': {12: _sc(0.010, 0.000, 30, False, 's11'),
+                              13: _sc(0.010, 0.000, 30, False, 'nobody')},
+            '6sr_evolved_3': {14: _sc(0.010, 0.000, 30, False, 's12')},
+        }
+        NE.live_scores = lambda slot, max_age_s=None, **kw: _live.get(slot, {})
+
+        check('numerai: an empty ledger still leaves the score bit-identical',
+              not NE._write_json(NE.LIVE_LEDGER_FILE, {'genomes': {}})
+              and NE.score(_a, _ref) == _old_score(_a))
+
+        _changed, _led = NE.update_live_ledger()
+        _g = _led['genomes']
+        check('numerai: ledger is keyed by genome hash, template excluded',
+              set(_g) == {'aaaa', 'bbbb'}, repr(sorted(_g)))
+        check('numerai: a score is credited to the round Numerai scored it in, found by '
+              'submission id', set(_g.get('bbbb', {}).get('rounds', {})) == {'12'},
+              repr(_g.get('bbbb')))
+        check('numerai: a round without a template score is skipped (round 14)',
+              'dddd' not in _g and all('14' not in g['rounds'] for g in _g.values()))
+        check('numerai: an unknown submission id is reported, not guessed',
+              [u['submission'] for u in _led['unattributed']] == ['nobody'],
+              repr(_led['unattributed']))
+        check('numerai: rebuilding an unchanged ledger reports no change',
+              _changed and not NE.update_live_ledger()[0])
+
+        _d = 3.0 * (0.015 - 0.010) + 15.0 * (0.002 - 0.000)    # round 10, final, w = 1
+        _neff = 1.0 / NE.LIVE_OVERLAP
+        _adj, _det = NE.live_adjustment('aaaa')
+        check('numerai: rounds before LIVE_MIN_DAY are ignored',
+              _det is not None and _det['used'] == 1 and _det['rounds'] == 2, repr(_det))
+        check('numerai: adj is the overlap-discounted, shrunk mean',
+              abs(_adj - _d * _neff / (_neff + NE.LIVE_PRIOR_N)) < 1e-12,
+              f'{_adj!r} vs {_d * _neff / (_neff + NE.LIVE_PRIOR_N)!r}')
+        check('numerai: sd is floored', _det is not None and _det['sd'] == NE.LIVE_SD_FLOOR)
+        _s, _why = NE.score(_a, _ref)
+        _lcb = NE.paired(_a, _ref)['lcb']
+        check('numerai: score adds LIVE_WEIGHT * adj to the lcb',
+              _s == NE.STARTING_SCORE + NE.SCORE_SCALE * (_lcb + NE.LIVE_WEIGHT * _adj)
+              and _s != _old_score(_a)[0] and '; live ' in _why, f'{_s!r} {_why!r}')
+        _bd = 3.0 * (0.010 - 0.020) + 15.0 * (0.000 - 0.001)    # interim day 30, w = 0.5
+        _bn = 0.5 / NE.LIVE_OVERLAP
+        check('numerai: an interim round weighs day/60',
+              abs(NE.live_adjustment('bbbb')[0] - _bd * _bn / (_bn + NE.LIVE_PRIOR_N)) < 1e-12)
+        _c = _res('cccc', 0.003)
+        check('numerai: a genome absent from a non-empty ledger is scored as before',
+              NE.score(_c, _ref) == _old_score(_c) and NE.live_adjustment('cccc') == (0.0, None))
+        NE.LIVE_LEDGER_FILE.write_text('{not json')
+        check('numerai: an unreadable ledger falls back to the backtest-only score',
+              NE.score(_a, _ref) == _old_score(_a))
+    finally:
+        (NE.LIVE_LEDGER_FILE, NE.SUBMISSIONS_DIR, NE.live_scores, NE.weights,
+         NE._ledger_cache) = _ne_saved
+        shutil.rmtree(_ne_dir, ignore_errors=True)
+
 # --------------------------------------------------------------------------------- done
 
 mode = 'in the container' if Path('/opt/tools').exists() else 'outside the container'

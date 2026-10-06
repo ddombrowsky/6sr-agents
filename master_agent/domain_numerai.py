@@ -17,8 +17,10 @@ it, the same relationship domain_forecast.py has to forecast_engine.py.
     buys nothing. Not evaluated yet = STARTING_SCORE.
   * The score is a lower confidence bound on the paired per-era difference, against the
     pinned template genome, of CORR_MULT * CORR + MMC_MULT * BMC on the SELECT eras --
-    the live round's payout multipliers, with BMC standing in for MMC. See the engine
-    docstring.
+    the live round's payout multipliers, with BMC standing in for MMC -- plus, for a
+    genome that has been submitted, a slowly-accumulating live term from Numerai's own
+    scores, paired against the template slot (numerai_engine.live_adjustment; exactly 0
+    for a genome never submitted). See the engine docstring and paired_scores.md.
   * HOLDOUT (the most recent validation eras) is scored at evaluation time but written
     to a separate file. Nothing ranks on it; report_experiments() prints it only as an
     aggregate overfitting meter, and it is the bar a strategy will have to clear for
@@ -440,9 +442,13 @@ def leaderboard_cell(name):
         return 'pending' if eng.result(h) is not None else '-'
     cell = f'{hp["mean_diff"]:+.4f} t={hp["t"]:+.1f}'
     if live_track_record(name)[0]:
-        return cell + ' pass'
-    if live_track_record(name, t_min=RANK_SLOT_T_MIN)[0]:
-        return cell + ' pass:slot'
+        cell += ' pass'
+    elif live_track_record(name, t_min=RANK_SLOT_T_MIN)[0]:
+        cell += ' pass:slot'
+    # The live term IS in the score; shown here so a rank change has a visible cause.
+    adj, live = eng.live_adjustment(h)
+    if live and adj:
+        cell += f' live {adj:+.4f}/{live["used"]}r'
     return cell
 
 
@@ -708,7 +714,9 @@ def report_live(live_name):
     (still resolving, labelled with how many of the 60 business days are in) as well as
     final -- with each evolved slot paired against the template slot on the payout
     metric. Interim scores start ~6 days after a round opens and are noisy until late in
-    its 60 days; this is a read-out, not an input to any decision."""
+    its 60 days. The per-slot lines are a read-out; the per-genome lines below them are
+    the live ledger, whose `adj` IS added to each genome's score (see
+    numerai_engine.live_adjustment)."""
     eng = _engine()
     if eng is None:
         return
@@ -738,6 +746,25 @@ def report_live(live_name):
         elif r:
             line += '; no live scores yet (they start ~6 days after a round opens)'
         print(line)
+    led = eng._live_ledger()
+    genomes = led.get('genomes') or {}
+    if genomes:
+        print('  live ledger (per genome, vs template; adj is added to the score):')
+    for h, g in sorted(genomes.items()):
+        rounds = g['rounds']
+        adj, live = eng.live_adjustment(h)
+        line = (f'    [{h}] {len(rounds)} round(s) '
+                f'({sum(e["resolved"] for e in rounds.values())} final), slots '
+                f'{",".join(sorted({e["slot"] for e in rounds.values()}))}')
+        if live:
+            line += (f': mean {live["mean"]:+.4f} sd {live["sd"]:.4f} n_eff '
+                     f'{live["n_eff"]:.2f} -> adj {adj:+.4f}')
+        else:
+            line += f': none past day {eng.LIVE_MIN_DAY} yet, adj 0'
+        print(line)
+    for u in led.get('unattributed') or []:
+        print(f'    unattributed: {u["slot"]} round {u["round"]} submission '
+              f'{u["submission"]} matches no submission record')
 
 
 def _pid_alive():
