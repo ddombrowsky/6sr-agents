@@ -72,8 +72,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -107,7 +109,18 @@ STRATEGIES_DIR = Path(os.environ.get('NUMERAI_STRATEGIES_DIR', '/opt/strategies'
 MODEL_SLOT = os.environ.get('NUMERAI_MODEL_SLOT', '6sr_evolved')
 LIVE_UID = 65000            # not `nobody`: see run_child
 LIVE_ERA = 9999             # the era number predict() sees for live rows
-SUBMIT_CHECK_EVERY_S = 600
+# Staked slots must upload before closeStakingTime, about an hour after the round opens.
+# The submission thread checks this often so a round is seen within a minute of opening.
+SUBMIT_CHECK_EVERY_S = 60
+# Fitted live models, one per genome, trained ahead of the round (prefit_slate) so a round
+# only costs a predict. Keyed by the training data: a new cache or live split is a new
+# subdirectory, and the old ones are pruned.
+LIVE_MODELS_DIR = DATA_DIR / 'live_models'
+LIVE_MODEL_KEEP_S = 7 * 86400       # an off-slate genome's model is kept this long
+LIVE_MODEL_RETRY_S = 86400          # a genome whose model would not save is retried after
+PREDICT_TIMEOUT_S = 300
+# Log a DEADLINE line when a slate slot still has no upload this close to the staking close.
+DEADLINE_WARN_S = 20 * 60
 # A key holding any of these could move NMR. The submission path refuses to run with one.
 FORBIDDEN_SCOPES = ('stake', 'web3_staking')
 
@@ -534,14 +547,12 @@ def child_main(genome_dir, split, out_dir):
 
     timings = {'fit_s': round(fit_s), 'train_rows': int(n_train)}
     if split == 'live':
-        LX = np.load(out / 'live_X.npy')
-        t1 = time.time()
-        pred = np.asarray(predict(model, LX, np.full(len(LX), LIVE_ERA, dtype=np.int16), cfg),
-                          dtype=np.float32).reshape(-1)
-        if pred.shape[0] != LX.shape[0]:
-            raise ValueError(f'predict() returned {pred.shape[0]} values for {LX.shape[0]} rows')
-        np.save(out / 'pred_live.npy', pred)
-        timings['predict_live_s'] = round(time.time() - t1)
+        # Either or both, as run_child asked: keep the model for later rounds
+        # (prefit_slate), predict this round's live features (_live_predictions).
+        if (out / 'save_model').exists():
+            timings.update(_save_model(model, out / 'model.pkl'))
+        if (out / 'live_X.npy').exists():
+            timings.update(_predict_live(predict, model, out, cfg))
         _write_json(out / 'done.json', timings)
         return
 
@@ -559,6 +570,51 @@ def child_main(genome_dir, split, out_dir):
         np.save(out / f'pred_{part}.npy', pred)
         timings[f'predict_{part}_s'] = round(time.time() - t1)
         print(f'predicted {part}: {len(prow)} rows in {time.time() - t1:.0f}s', flush=True)
+    _write_json(out / 'done.json', timings)
+
+
+def _save_model(model, path):
+    """Pickle a fitted live model. One that will not pickle is not an error -- that genome's
+    rounds fall back to fitting at round open -- so the reason is returned, not raised."""
+    import pickle
+    try:
+        data = pickle.dumps(model, protocol=pickle.HIGHEST_PROTOCOL)
+    except Exception as e:
+        try:
+            import cloudpickle
+            data = cloudpickle.dumps(model)
+        except Exception as e2:
+            return {'model_save_error': (f'{type(e).__name__}: {e}; cloudpickle: '
+                                         f'{type(e2).__name__}: {e2}')[:400]}
+    path.write_bytes(data)
+    return {'model_bytes': len(data)}
+
+
+def _predict_live(predict, model, out, cfg):
+    LX = np.load(out / 'live_X.npy')
+    t1 = time.time()
+    pred = np.asarray(predict(model, LX, np.full(len(LX), LIVE_ERA, dtype=np.int16), cfg),
+                      dtype=np.float32).reshape(-1)
+    if pred.shape[0] != LX.shape[0]:
+        raise ValueError(f'predict() returned {pred.shape[0]} values for {LX.shape[0]} rows')
+    np.save(out / 'pred_live.npy', pred)
+    return {'predict_live_s': round(time.time() - t1)}
+
+
+def child_predict(genome_dir, model_path, out_dir):
+    """Runs as LIVE_UID. The live split's predict() with a model prefit_slate kept: the
+    round costs a model load and a predict, not a fit."""
+    import importlib
+    import pickle
+    out = Path(out_dir)
+    cfg = _read_json(Path(genome_dir) / 'config.json', {}) or {}
+    # The genome's own modules first: its pickled classes resolve against them.
+    sys.path.insert(0, str(genome_dir))
+    predict = importlib.import_module('model').predict
+    t0 = time.time()
+    model = pickle.loads(Path(model_path).read_bytes())
+    timings = {'prefit': True, 'load_s': round(time.time() - t0, 1)}
+    timings.update(_predict_live(predict, model, out, cfg))
     _write_json(out / 'done.json', timings)
 
 
@@ -589,8 +645,12 @@ def protect_targets():
         log(f'could not protect {p}: {e}')
 
 
-def run_child(h, split, live_X=None):
+def run_child(h, split, live_X=None, save_model=False, model_path=None):
     """-> (ok, detail_dict, out_dir). Caller removes out_dir.
+
+    `live` only: save_model leaves the fitted model at out_dir/model.pkl (live_X may then
+    be None: fit, keep, predict nothing), and model_path skips the fit altogether and
+    predicts live_X with that saved model (child_predict).
 
     Every split but `live` runs as `nobody` (65534), which cannot read the 0600 held-out
     targets. A split whose training eras reach into the validation cache (full and quick
@@ -608,12 +668,16 @@ def run_child(h, split, live_X=None):
     genome_dir = GENOMES_DIR / h
     out = Path(tempfile.mkdtemp(prefix=f'eval_{h}_{split}_'))
     uid = LIVE_UID if split == 'live' else 65534
-    _, vrows = _train_rows(split)
+    # A predict-only run trains on nothing, so it is handed no targets at all.
+    _, vrows = _train_rows(split) if model_path is None else (None, ())
     if len(vrows):
         VT = np.load(CACHE_DIR / 'validation' / 'targets.npy', mmap_mode='r')
         np.save(out / 'val_targets.npy', np.asarray(VT[vrows]))
     if split == 'live':
-        np.save(out / 'live_X.npy', live_X)
+        if live_X is not None:
+            np.save(out / 'live_X.npy', live_X)
+        if save_model:
+            (out / 'save_model').touch()
         for f in out.iterdir():
             os.chmod(f, 0o600)
             if os.getuid() == 0:
@@ -632,22 +696,27 @@ def run_child(h, split, live_X=None):
            'OMP_NUM_THREADS': threads, 'OPENBLAS_NUM_THREADS': threads,
            'MKL_NUM_THREADS': threads, 'PYTHONDONTWRITEBYTECODE': '1',
            'NUMERAI_DATA_DIR': str(DATA_DIR)}
-    cmd = [PYTHON, '-u', str(Path(__file__).resolve()), '--child', str(genome_dir), split,
-           str(out)]
+    if model_path is None:
+        cmd = [PYTHON, '-u', str(Path(__file__).resolve()), '--child', str(genome_dir),
+               split, str(out)]
+        timeout = EVAL_TIMEOUT_S[split]
+    else:
+        cmd = [PYTHON, '-u', str(Path(__file__).resolve()), '--child-predict',
+               str(genome_dir), str(model_path), str(out)]
+        timeout = PREDICT_TIMEOUT_S
     t0 = time.time()
     proc = subprocess.Popen(cmd, cwd=str(out), env=env, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True,
                             preexec_fn=_drop_privileges(uid))
     try:
-        output, _ = proc.communicate(timeout=EVAL_TIMEOUT_S[split])
+        output, _ = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         try:
             os.killpg(proc.pid, 9)
         except Exception:
             pass
         proc.communicate()
-        return False, {'reason': f'timed out after {EVAL_TIMEOUT_S[split]}s (the {split} '
-                                 f'budget)'}, out
+        return False, {'reason': f'timed out after {timeout}s (the {split} budget)'}, out
     tail = ' | '.join((output or '').strip().splitlines()[-4:])
     if proc.returncode != 0 or not (out / 'done.json').exists():
         return False, {'reason': f'child exited rc={proc.returncode}: {tail[-600:]}'}, out
@@ -930,7 +999,17 @@ def selfcheck(strategy_dir):
 # then, once per round, submits the domain's SLATE (domain_numerai.live_slate): the leader
 # to MODEL_SLOT, the next promotable genomes to their own slots, and the pinned template
 # to a baseline slot. Each distinct genome is trained once on the `live` split, predicts
-# Numerai's live features, and the ranked predictions go up. Unstaked. The gates, in
+# Numerai's live features, and the ranked predictions go up.
+#
+# Staked slots must upload before closeStakingTime, about an hour after the round opens,
+# and a live fit takes ~15 minutes, so the fit is not done at round open: the fit depends
+# only on the genome and the data cache, never on the round. prefit_slate trains each
+# slate genome ahead of time and keeps the model (LIVE_MODELS_DIR); at round open
+# _live_predictions only loads it and predicts, seconds per slot. A genome with no kept
+# model (it joined the slate late, or will not pickle) still fits at round open, after
+# the slots that only predict. All of this runs on the daemon's own submission thread,
+# checking every minute, never behind an evaluation; a third thread logs DEADLINE lines
+# for any slot still missing near the close. This code moves no NMR either way. The gates, in
 # order, all fail closed, and apply to the whole slate:
 #   * a promoted strategy with live.flag present (monitor clears it on the operator's
 #     switch and on a boundary-integrity halt);
@@ -1074,29 +1153,163 @@ def _gates():
     return ready()
 
 
+# Set while the submission thread waits for HEAVY_LOCK: the evaluation loop starts no new
+# job until it is clear, so a live fit waits for at most the evaluation already running.
+HEAVY_WANTED = threading.Event()
+
+
+@contextmanager
+def _heavy_lock():
+    """HEAVY_LOCK for the submission thread, ahead of any queued evaluation. flock is per
+    open file description, so this excludes the evaluation thread's own open() of it."""
+    HEAVY_WANTED.set()
+    try:
+        with open(HEAVY_LOCK, 'a') as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            HEAVY_WANTED.clear()
+            yield
+    finally:
+        HEAVY_WANTED.clear()
+
+
+def _live_model_dir():
+    """LIVE_MODELS_DIR/<key>: the key is the data cache's manifest and the live split, so a
+    rebuilt cache or a changed split never predicts with a model trained on the old one."""
+    k = hashlib.sha256((CACHE_DIR / 'manifest.json').read_bytes()
+                       + json.dumps(SPLITS['live'], sort_keys=True).encode())
+    return LIVE_MODELS_DIR / k.hexdigest()[:12]
+
+
+def live_model_path(h):
+    return _live_model_dir() / f'{h}.pkl'
+
+
+def _keep_live_model(h, out, detail):
+    """Move a live child's model.pkl into the store. The model was trained on validation
+    targets, so it stays LIVE_UID's and 0600, like everything else that child wrote; the
+    directories are 0711, so LIVE_UID can open it by name and nobody can list them."""
+    src = out / 'model.pkl'
+    d = _live_model_dir()
+    for p in (LIVE_MODELS_DIR, d):
+        p.mkdir(parents=True, exist_ok=True)
+        os.chmod(p, 0o711)
+    if not src.exists():
+        _record_live_model_failure(h, detail.get('model_save_error') or 'no model written')
+        return False
+    tmp = d / f'.{h}.pkl.tmp'
+    # A copy, not a rename (/tmp -> the data volume), so it arrives as the copier's: set
+    # the owner and mode back to what the child wrote.
+    shutil.move(str(src), tmp)
+    os.chmod(tmp, 0o600)
+    if os.getuid() == 0:
+        os.chown(tmp, LIVE_UID, LIVE_UID)
+    os.replace(tmp, d / f'{h}.pkl')
+    (d / f'{h}.fail.json').unlink(missing_ok=True)
+    _write_json(d / f'{h}.json', {'time': time.time(), **detail})
+    return True
+
+
+def _record_live_model_failure(h, reason):
+    """prefit_slate skips this genome for LIVE_MODEL_RETRY_S rather than refitting it every
+    minute; its rounds fit at round open meanwhile."""
+    _write_json(_live_model_dir() / f'{h}.fail.json', {'time': time.time(), 'reason': reason})
+
+
+def _check_live_pred(pred, n):
+    if pred.shape[0] != n or not np.isfinite(pred).all() or np.std(pred) == 0:
+        return 'live predictions are the wrong length, non-finite or constant'
+    return None
+
+
 def _live_predictions(h, round_number, ids, X):
-    """(pred, detail) for genome h this round, or (None, detail). One live fit per
-    (round, genome), cached: two slots holding the same genome, or an upload retry ten
-    minutes later, never pay for a second fit."""
+    """(pred, detail) for genome h this round, or (None, detail). The prefit model when
+    there is one (seconds); otherwise one live fit, kept for later rounds. Cached per
+    (round, genome): two slots holding the same genome, or an upload retry a minute later,
+    never pay twice."""
     pred_cache = LIVE_DIR / str(round_number) / f'pred_{h}.npy'
     if pred_cache.exists():
         return np.load(pred_cache), {'cached_predictions': True}
-    with open(HEAVY_LOCK, 'a') as lk:
-        fcntl.flock(lk, fcntl.LOCK_EX)
+    mp = live_model_path(h)
+    if mp.exists():
+        good, detail, out = run_child(h, 'live', live_X=X, model_path=mp)
+        try:
+            if good:
+                pred = np.load(out / 'pred_live.npy')
+                bad = _check_live_pred(pred, len(ids))
+                if bad is None:
+                    np.save(pred_cache, pred)
+                    return pred, detail
+                detail['reason'] = bad
+            log(f'prefit model for {h} failed ({detail.get("reason")}); fitting it now')
+            mp.unlink(missing_ok=True)
+        finally:
+            shutil.rmtree(out, ignore_errors=True)
+    with _heavy_lock():
         if pred_cache.exists():
             return np.load(pred_cache), {'cached_predictions': True}
-        good, detail, out = run_child(h, 'live', live_X=X)
+        good, detail, out = run_child(h, 'live', live_X=X, save_model=True)
         try:
             if not good:
                 return None, {'reason': detail.get('reason')}
             pred = np.load(out / 'pred_live.npy')
-            if pred.shape[0] != len(ids) or not np.isfinite(pred).all() or np.std(pred) == 0:
-                return None, {'reason': 'live predictions are the wrong length, non-finite '
-                                        'or constant'}
+            bad = _check_live_pred(pred, len(ids))
+            if bad:
+                return None, {'reason': bad}
             np.save(pred_cache, pred)
+            _keep_live_model(h, out, detail)
             return pred, detail
         finally:
             shutil.rmtree(out, ignore_errors=True)
+
+
+def prefit_slate():
+    """Fit and keep the live model of ONE slate genome that has none, so the round it is
+    submitted in costs a predict instead of a fit. One per call: the submission thread
+    calls this between round checks, and a fit holds it for ~15 minutes. Also prunes the
+    store. -> a line to log, or None when there was nothing to do."""
+    if promoted() is None:
+        return None
+    slate = _slate()
+    hs = [snapshot(e['dir']) for e in slate]
+    d = _live_model_dir()
+    _prune_live_models(d, set(hs))
+    for h in dict.fromkeys(hs):
+        if (d / f'{h}.pkl').exists():
+            continue
+        fail = _read_json(d / f'{h}.fail.json')
+        if fail and time.time() - fail.get('time', 0) < LIVE_MODEL_RETRY_S:
+            continue
+        with _heavy_lock():
+            if (d / f'{h}.pkl').exists():
+                continue
+            good, detail, out = run_child(h, 'live', save_model=True)
+            try:
+                if good and _keep_live_model(h, out, detail):
+                    return f'prefit {h}: kept ({detail.get("wall_s")}s)'
+                reason = ((detail.get('model_save_error') or 'no model written') if good
+                          else detail.get('reason'))
+                if not good:
+                    _record_live_model_failure(h, reason)
+                return f'prefit {h}: failed, its rounds will fit at round open ({reason})'
+            finally:
+                shutil.rmtree(out, ignore_errors=True)
+    return None
+
+
+def _prune_live_models(current, keep):
+    """Drop stores for other data keys, and off-slate models after LIVE_MODEL_KEEP_S (a
+    genome that drops off the slate often comes back)."""
+    if not LIVE_MODELS_DIR.exists():
+        return
+    for p in LIVE_MODELS_DIR.iterdir():
+        if p.is_dir() and p != current:
+            shutil.rmtree(p, ignore_errors=True)
+    if not current.exists():
+        return
+    for p in current.iterdir():
+        h = p.name.split('.')[0]
+        if h and h not in keep and time.time() - p.stat().st_mtime > LIVE_MODEL_KEEP_S:
+            p.unlink(missing_ok=True)
 
 
 def _submission_frame(ids, pred):
@@ -1173,6 +1386,10 @@ def submit_slate(dry_run=False, force=False):
     if not slate:
         return [{'status': 'skipped', 'reason': 'empty slate'}]
     ids, X = _live_features(rnd['number'])
+    # Slots that only need a predict go first, so one genome without a prefit model (a
+    # ~15-minute fit) cannot hold the others past the staking close. Stable sort: the
+    # domain's order stands otherwise.
+    slate.sort(key=lambda e: not live_model_path(genome_hash(e['dir'])).exists())
     out = []
     for entry in slate:
         try:
@@ -1434,28 +1651,85 @@ def _next_job():
     return entries[0]
 
 
+def _submission_loop():
+    """The daemon's submission thread. A round is a daily deadline and an evaluation runs
+    ~25 minutes, so submissions do not wait for the evaluation loop: this checks the round
+    every SUBMIT_CHECK_EVERY_S, submits the slate when one is open, and otherwise prefits
+    the slate's live models, one genome per pass so a round opening mid-prefit waits for
+    at most one fit."""
+    last_outcome = None
+    while True:
+        try:
+            recs = submit_slate() if promoted() is not None else []
+            # Logged when the outcome changes, not every minute: a closed round on a
+            # weekend would otherwise be 1440 identical lines a day.
+            outcome = [(r.get('slot'), r.get('status'), r.get('reason')) for r in recs]
+            if recs and outcome != last_outcome:
+                for r in recs:
+                    log(f'submission: {json.dumps(r, default=str)}')
+            last_outcome = outcome
+        except Exception:
+            log('submission error:\n' + traceback.format_exc())
+        try:
+            line = prefit_slate()
+            if line:
+                log(line)
+                continue        # straight back to the round check, then the next genome
+        except Exception:
+            log('prefit error:\n' + traceback.format_exc())
+        time.sleep(SUBMIT_CHECK_EVERY_S)
+
+
+def _deadline_check(warned):
+    """Log DEADLINE lines, once each per (round, slot): a slate slot with no upload
+    DEADLINE_WARN_S before the staking close, and again if it misses it. Its own thread,
+    because the submission thread is the one that may be stuck in a fit."""
+    rnd = current_round()
+    now, lock = time.time(), rnd['lock_at']
+    if not rnd['open'] or not lock - DEADLINE_WARN_S <= now < lock + 3600:
+        return
+    kind = 'MISSED' if now >= lock else 'WARNING'
+    ok, why = _gates()
+    slate = _slate() if ok else []
+    if not slate:
+        missing = {'(every slot)': why if not ok else 'empty slate'}
+    else:
+        missing = {}
+        for e in slate:
+            rec = submission_record(rnd['number'], e['slot']) or {}
+            if not (rec.get('status') == 'submitted' and rec.get('time', 0) < lock):
+                missing[e['slot']] = rec.get('reason') or rec.get('status') or 'no upload yet'
+    for slot, reason in missing.items():
+        if (rnd['number'], slot, kind) in warned:
+            continue
+        warned.add((rnd['number'], slot, kind))
+        if kind == 'WARNING':
+            log(f'DEADLINE WARNING: round {rnd["number"]} {slot} has no upload '
+                f'{(lock - now) / 60:.0f} min before the staking close '
+                f'({rnd["closeStakingTime"]}): {reason}')
+        else:
+            log(f'DEADLINE MISSED: round {rnd["number"]} {slot} had no upload at the '
+                f'staking close ({rnd["closeStakingTime"]}): {reason}')
+
+
+def _deadline_loop():
+    warned = set()
+    while True:
+        try:
+            _deadline_check(warned)
+        except Exception:
+            log('deadline check error:\n' + traceback.format_exc())
+        time.sleep(SUBMIT_CHECK_EVERY_S)
+
+
 def daemon(poll_s=15):
     PID_FILE.write_text(str(os.getpid()))
     log(f'numerai evaluator started (pid {os.getpid()})')
     protect_targets()
-    last_submit_check = 0.0
+    for fn in (_submission_loop, _deadline_loop):
+        threading.Thread(target=fn, name=fn.__name__, daemon=True).start()
     last_ledger = 0.0
-    last_outcome = None
     while True:
-        # Submissions first: a round is a daily deadline, an evaluation is not.
-        if time.time() - last_submit_check >= SUBMIT_CHECK_EVERY_S:
-            last_submit_check = time.time()
-            try:
-                recs = submit_slate() if promoted() is not None else []
-                # Logged when the outcome changes, not every 10 minutes: a closed round
-                # on a weekend would otherwise be 144 identical lines a day.
-                outcome = [(r.get('slot'), r.get('status'), r.get('reason')) for r in recs]
-                if recs and outcome != last_outcome:
-                    for r in recs:
-                        log(f'submission: {json.dumps(r, default=str)}')
-                last_outcome = outcome
-            except Exception:
-                log('submission error:\n' + traceback.format_exc())
         if time.time() - last_ledger >= LIVE_LEDGER_EVERY_S:
             last_ledger = time.time()
             try:
@@ -1477,7 +1751,8 @@ def daemon(poll_s=15):
             if ref_h and result(ref_h) is None:
                 request(REFERENCE_REQUESTER, GENOMES_DIR / ref_h if (GENOMES_DIR / ref_h).exists()
                         else TEMPLATE_DIR, priority=True)
-            job = _next_job()
+            # A live fit is waiting for HEAVY_LOCK: let it in before the next evaluation.
+            job = None if HEAVY_WANTED.is_set() else _next_job()
             if job is None:
                 time.sleep(poll_s)
                 continue
@@ -1508,6 +1783,10 @@ def status():
 if __name__ == '__main__':
     if len(sys.argv) >= 2 and sys.argv[1] == '--child':
         child_main(sys.argv[2], sys.argv[3], sys.argv[4])
+    elif len(sys.argv) >= 2 and sys.argv[1] == '--child-predict':
+        child_predict(sys.argv[2], sys.argv[3], sys.argv[4])
+    elif len(sys.argv) >= 2 and sys.argv[1] == '--prefit':
+        print(prefit_slate())
     elif len(sys.argv) >= 2 and sys.argv[1] == '--daemon':
         daemon()
     elif len(sys.argv) >= 3 and sys.argv[1] == '--backtest':
