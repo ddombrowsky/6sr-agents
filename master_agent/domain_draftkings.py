@@ -66,8 +66,8 @@ domain_kalshi had to fix the same problem after the fact -- a tick loop re-forec
 open market produced hundreds of rows resolving against a single outcome, and everything
 that counted rows read one lucky market as hundreds of independent wins. A bet is a
 discrete act rather than a free opinion, so here the duplicate is refused at the write and
-`count` is a count of real games. That is why CONFIDENCE_PRIOR_N/CONFIDENCE_CAP below are
-much smaller than domain_kalshi's: they are denominated in games, not in bucket-hours.
+`count` is a count of real games. That is why CONFIDENCE_PRIOR_N below is much smaller
+than domain_kalshi's: it is denominated in games, not in bucket-hours.
 
 STILL NO MONEY, BY CONSTRUCTION
 ===============================
@@ -129,20 +129,34 @@ RANK_GRACE_S = 72 * 3600
 # and turned them down, short enough that a genome which can never fire is still reaped.
 IDLE_GRACE_S = 48 * 3600
 
-# Each point of mean per-bet edge over the book's own devigged price, weighted by how many
-# games back it, is worth this many score points. Sized so a realistic record lands in a
-# legible band rather than to be exactly right: at the confidence cap, a 5%-per-bet edge
-# (very large for this game) scores about +930, and a strategy with no edge sits at
+# Each point of shrunk, recency-weighted mean per-bet edge over the book's own devigged
+# price is worth this many score points: a 5%-per-bet edge (very large for this game) on
+# a well-evidenced record scores about +50, and a strategy with no edge sits at
 # STARTING_SCORE. Ranking is what the loop actually consumes, so the absolute spread only
 # has to be readable.
-SCORE_SCALE = 100.0
+#
+# Score is deliberately NOT multiplied by the bet count any more. Until 2026-10-08 it was
+# SCORE_SCALE(100) * min(count, CONFIDENCE_CAP=200) * shrunk_edge, and since the cap was
+# never reached (the oldest strategy had 114 settled bets) score grew with every bet a
+# strategy lived long enough to make: a 16-bet record at +0.45/bet ranked 8th, behind
+# 88-bet records at +0.08/bet. Volume already enters once, through the shrinkage prior --
+# that is the honest small-sample penalty, and a second factor of count only measured age.
+SCORE_SCALE = 1000.0
 
-# Denominated in SETTLED GAMES, not in forecasts or bucket-hours -- see the module
-# docstring's ONE BET PER GAME section. A strategy betting its default cap of 5 games a day
-# reaches the prior in three days and the cap in about six weeks. The prior is what stops a
-# strategy that went 3-0 on its first evening from outranking a month-old record.
+# Denominated in SETTLED GAMES (effective games once recency-weighted), not in forecasts
+# or bucket-hours -- see the module docstring's ONE BET PER GAME section. A strategy
+# betting its default cap of 5 games a day reaches the prior in three days. The prior is
+# what stops a strategy that went 3-0 on its first evening from outranking a month-old
+# record.
 CONFIDENCE_PRIOR_N = 15.0
-CONFIDENCE_CAP = 200.0
+
+# Each settled bet's weight in the score halves every EDGE_HALF_LIFE_S, measured from when
+# it was struck (dk_book.decayed_edge). Without it a bet from the first week counted as
+# much as yesterday's, so a long-lived strategy's rank was mostly set by results its
+# current genome may not produce. 21 days keeps roughly 150 effective bets for a strategy
+# betting 5 a day -- ten times the prior, so a steady strategy is still well evidenced --
+# while a hot or cold streak from a month ago has faded to a quarter of its weight.
+EDGE_HALF_LIFE_S = 21 * 86400
 
 # No money exists in this domain. An empty dict is the honest answer (see domain.py's
 # contract): unlike sdex, there is no execution path a smoke run could reach even if it
@@ -468,20 +482,20 @@ def observation_line(obs):
 
 def _shrunk_edge(count, mean_edge):
     """Blend a strategy's observed mean per-bet edge toward ZERO -- the null, i.e. no edge
-    over the book -- weighted down for a small settled sample (CONFIDENCE_PRIOR_N), then
-    weight the result by how many games back it, up to CONFIDENCE_CAP.
+    over the book -- weighted down for a small settled sample (CONFIDENCE_PRIOR_N).
+    `count` may be fractional: score_path passes dk_book.decayed_edge's effective count.
 
-    Structurally domain_kalshi._shrunk_edge with one difference that matters: there the
-    prior is the market's own Brier, because a forecast can be compared against a price
-    directly. Here `mean_edge` is ALREADY a difference from the book's price, so the
-    honest prior mean is 0 -- "this strategy has no edge" -- and shrinking toward it is
-    what stops three lucky Tuesday-night underdogs from outranking a month of work.
+    Structurally domain_kalshi._shrunk_edge with two differences. There the prior is the
+    market's own Brier, because a forecast can be compared against a price directly; here
+    `mean_edge` is ALREADY a difference from the book's price, so the honest prior mean is
+    0 -- "this strategy has no edge" -- and shrinking toward it is what stops three lucky
+    Tuesday-night underdogs from outranking a month of work. And there is no second
+    multiplication by count (kalshi's CONFIDENCE_CAP weight): see SCORE_SCALE for why that
+    ranked records by length rather than quality here.
     """
     if mean_edge is None:
         return 0.0
-    shrunk = (count * mean_edge) / (CONFIDENCE_PRIOR_N + count)
-    weight = min(count, CONFIDENCE_CAP)
-    return weight * shrunk
+    return (count * mean_edge) / (CONFIDENCE_PRIOR_N + count)
 
 
 def score(state_dict, obs):
@@ -495,8 +509,9 @@ def score(state_dict, obs):
 
 
 def score_path(strategy_path, obs):
-    """The authoritative score, computed from the ledger by dk_book.cumulative_pnl() and
-    never from anything main.py claims about itself.
+    """The authoritative score, computed from the ledger by dk_book.decayed_edge() and
+    never from anything main.py claims about itself. Recency-weighted with
+    EDGE_HALF_LIFE_S, so it ranks what a strategy is doing now rather than its lifetime.
 
     None if the ledger cannot be read at all. Nothing settled yet is NOT the same thing --
     that returns STARTING_SCORE, the same distinction domain_kalshi.score_path draws,
@@ -508,11 +523,11 @@ def score_path(strategy_path, obs):
         return None
     name = Path(strategy_path).name
     try:
-        count, _pnl, _staked, _expected, mean_edge = book.cumulative_pnl(name)
+        count, mean_edge = book.decayed_edge(name, EDGE_HALF_LIFE_S)
     except Exception as e:
         print(f'  could not read the ledger for {name} ({e})')
         return None
-    if count == 0:
+    if mean_edge is None:
         return STARTING_SCORE
     return STARTING_SCORE + SCORE_SCALE * _shrunk_edge(count, mean_edge)
 
@@ -1462,7 +1477,7 @@ def prompt_facts():
         'starting_score': STARTING_SCORE,
         'score_scale': SCORE_SCALE,
         'confidence_prior_n': CONFIDENCE_PRIOR_N,
-        'confidence_cap': CONFIDENCE_CAP,
+        'edge_half_life_days': EDGE_HALF_LIFE_S / 86400,
         'stake': getattr(book, 'STAKE', 10.0),
         'bet_time_eastern': '%d:%02d' % (getattr(book, 'BET_HOUR_ET', 8),
                                           getattr(book, 'BET_MINUTE_ET', 30)),

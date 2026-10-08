@@ -467,6 +467,14 @@ check('draftkings refuses live execution',
       DRAFTKINGS.can_execute_live('anything')[0] is False
       and DRAFTKINGS.live_enabled()[0] is False)
 
+# Score ranks per-bet quality, not record length. Until 2026-10-08 the shrunk edge was
+# multiplied by count a second time, so a 16-bet record at +0.45/bet ranked below an
+# 88-bet record at +0.08/bet -- the leaderboard measured age.
+check('draftkings score is bounded by the per-bet edge, whatever the volume',
+      DRAFTKINGS._shrunk_edge(10000, 0.1) <= 0.1)
+check('draftkings ranks a short strong record above a long weak one',
+      DRAFTKINGS._shrunk_edge(16, 0.45) > DRAFTKINGS._shrunk_edge(88, 0.08))
+
 # prepare_smoke_config must set force_slate (a 120s smoke run will essentially never land
 # in the 8:30 window) and sanitize_config must take it back out of a live config. The two
 # are a pair: if either half is dropped, either every candidate fails its smoke test for
@@ -547,6 +555,28 @@ else:
     check('draftkings reads the birth marker strat_manager actually writes',
           _dk_book.BIRTH_FILE == strat_manager_birth_file(),
           f'{_dk_book.BIRTH_FILE} vs {strat_manager_birth_file()}')
+
+    # decayed_edge on a synthetic ledger: an old losing bet must weigh less than a fresh
+    # winning one, and nothing settled must read as no evidence, not as zero edge.
+    _hl = 86400.0
+    _bet = lambda eid, ts: {'type': 'bet', 'event_id': eid, 'side': 'A',
+                            'american': 100, 'fair_prob': 0.5, 'stake': 10.0,
+                            'timestamp': ts}
+    _ledger = [_bet('old', 0.0), {'type': 'settlement', 'event_id': 'old', 'winner': 'B'},
+               _bet('new', 10 * _hl), {'type': 'settlement', 'event_id': 'new',
+                                       'winner': 'A'}]
+    _real_read_rows = _dk_book._read_rows
+    try:
+        _dk_book._read_rows = lambda _name: _ledger
+        _n, _edge = _dk_book.decayed_edge('x', _hl, now=10 * _hl)
+        _dk_book._read_rows = lambda _name: [_bet('open', 0.0)]
+        _none = _dk_book.decayed_edge('x', _hl, now=0.0)
+    finally:
+        _dk_book._read_rows = _real_read_rows
+    check('draftkings decayed_edge: a 10-half-life-old loss barely dents a fresh win',
+          abs(_n - (1.0 + 0.5 ** 10)) < 1e-9 and _edge > 0.99, f'{_n} {_edge}')
+    check('draftkings decayed_edge: nothing settled is no evidence',
+          _none == (0.0, None), str(_none))
 
 _smoked = DRAFTKINGS.prepare_smoke_config({'name': 'x'}, None)
 check('draftkings prepare_smoke_config forces a slate', _smoked.get('force_slate') is True,

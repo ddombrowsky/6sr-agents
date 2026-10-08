@@ -701,6 +701,54 @@ def cumulative_pnl(name):
     return count, pnl_sum, staked_sum, expected_sum, edge_sum / count
 
 
+def decayed_edge(name, half_life_s, now=None):
+    """(effective_count, mean_edge) over `name`'s SETTLED bets, each weighted by
+    0.5 ** (age / half_life_s), age measured from when the bet was struck.
+
+    The same per-bet edge cumulative_pnl() averages, but recency-weighted -- this is what
+    domain_draftkings.score_path ranks on. cumulative_pnl() treats an August bet exactly
+    like yesterday's, so a long-lived strategy's rank was set by results its current
+    main.py/config may no longer produce, and a revision barely moved it. Here old
+    evidence fades, and effective_count (the sum of the weights) is what the shrinkage
+    prior sees: a strategy whose record is mostly stale is correctly treated as one with
+    little current evidence.
+
+    A separate function rather than a change to cumulative_pnl(), whose 5-tuple is read
+    by every strategy's own main.py -- clones copy their parent's main.py, so its
+    signature cannot change without breaking the population.
+
+    (0.0, None) when nothing has settled, the same no-evidence answer cumulative_pnl gives.
+    """
+    now = time.time() if now is None else now
+    rows = _read_rows(name)
+    outcomes = {}
+    bets = []
+    for row in rows:
+        if row.get('type') == 'settlement' and row.get('event_id'):
+            outcomes[row['event_id']] = row.get('winner')
+        elif row.get('type') == 'bet':
+            bets.append(row)
+    weight_sum = edge_sum = 0.0
+    for bet in bets:
+        winner = outcomes.get(bet.get('event_id'))
+        if winner is None:
+            continue
+        pnl, expected = bet_pnl(bet, winner)
+        if pnl is None:
+            continue
+        stake = float(bet.get('stake') or STAKE)
+        if stake <= 0:
+            continue
+        struck = bet.get('timestamp')
+        age = max(0.0, now - float(struck)) if struck is not None else 0.0
+        weight = 0.5 ** (age / half_life_s)
+        weight_sum += weight
+        edge_sum += weight * (pnl - expected) / stake
+    if weight_sum <= 0.0:
+        return 0.0, None
+    return weight_sum, edge_sum / weight_sum
+
+
 def closed_bets(name):
     """`name`'s settled bets joined with their settlement rows, soonest game first.
 

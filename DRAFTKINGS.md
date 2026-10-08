@@ -112,8 +112,24 @@ could only collapse them at read time with hourly bucketing, because a forecast 
 
 A bet is a discrete act, so `dk_book.place_bet()` refuses a second bet on a game this
 strategy has already bet, and `count` is a count of real games. That is why
-`CONFIDENCE_PRIOR_N` (15) and `CONFIDENCE_CAP` (200) are so much smaller than kalshi's:
-different unit, not a different appetite for evidence.
+`CONFIDENCE_PRIOR_N` (15) is so much smaller than kalshi's: different unit, not a
+different appetite for evidence.
+
+### Score ranks recent per-bet edge, not record length — changed 2026-10-08
+
+The score was originally `1000 + 100 × min(count, 200) × shrunk_edge`, kalshi's shape. The
+cap was never reached (the oldest strategy had 114 settled bets after six weeks), so the
+volume weight multiplied count a second time on top of the shrinkage, and score grew with
+every bet a strategy lived long enough to make. Measured that day: a 16-bet record at
++0.45/bet ranked 8th, behind 88- and 99-bet records at +0.08 and +0.14/bet whose last two
+weeks were the weakest in the population. Nor was there any recency: an August bet weighed
+as much as yesterday's, so a revision barely moved a long-lived strategy's rank.
+
+Now `score = 1000 + 1000 × shrunk_edge`, where shrunk_edge comes from
+`dk_book.decayed_edge()`: each settled bet weighted `0.5 ** (age / 21 days)`, the weights'
+sum serving as the effective count that the `CONFIDENCE_PRIOR_N` shrinkage sees. Volume
+enters once, through the prior, as the small-sample penalty it is. `cumulative_pnl()` is
+left unchanged because every strategy's `main.py` reads its 5-tuple.
 
 ### The stake is $10, and it is not in the genome
 
@@ -334,8 +350,8 @@ full and MLB's is empty. So:
 
 ## What would make this worth continuing, and what would close it
 
-Continue if, after a run long enough for `CONFIDENCE_CAP` to matter (~6 weeks at the
-default cap of 5 bets/day), some team appears in `report_experiments()` with a positive
+Continue if, after a run of at least a few `EDGE_HALF_LIFE_S` (~6 weeks at the default
+cap of 5 bets/day), some team appears in `report_experiments()` with a positive
 per-bet edge over a sample large enough not to be noise — and the same team is still there
 a month later. That is the only outcome that distinguishes this from KALSHI.md's.
 
