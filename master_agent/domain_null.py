@@ -80,6 +80,13 @@ PACING = {
 # exists to test.
 RANK_GRACE_S = 3 * 120
 
+# How long a strategy must have had to act before never having acted counts against it.
+# 3h is monitor.py's historical flat default, preserved exactly: this domain's behaviour
+# under the pre-per-domain loop is the baseline selftest_domain.py pins, and a domain that
+# already worked should not change because the constant moved. See domain.py's contract
+# entry for why this is a domain's opinion at all.
+IDLE_GRACE_S = 3 * 3600
+
 # No money exists in this domain, so there is no execution to suppress. An empty dict is
 # the honest answer and the contract explicitly allows it -- unlike sdex, where omitting
 # PAPER_ONLY would let a smoke run place a real order.

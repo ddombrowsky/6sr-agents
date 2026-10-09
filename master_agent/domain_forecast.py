@@ -79,6 +79,13 @@ STARTING_SCORE = 1000.0
 # thousands of resolutions -- unchanged.
 RANK_GRACE_S = 3 * 3600
 
+# How long a strategy must have had to act before never having acted counts against it.
+# 3h is monitor.py's historical flat default, preserved exactly: this domain's behaviour
+# under the pre-per-domain loop is the baseline selftest_domain.py pins, and a domain that
+# already worked should not change because the constant moved. See domain.py's contract
+# entry for why this is a domain's opinion at all.
+IDLE_GRACE_S = 3 * 3600
+
 # Each point of (base_brier - brier), summed over every resolved forecast, is worth this
 # many score points. Summed rather than averaged so volume compounds -- more good calls
 # ranks higher than fewer good calls at the same accuracy, which is this domain's direct

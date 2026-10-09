@@ -105,6 +105,13 @@ STARTING_SCORE = 1000.0
 # CONFIDENCE_PRIOR_N/CONFIDENCE_CAP above.
 RANK_GRACE_S = 24 * 3600
 
+# How long a strategy must have had to act before never having acted counts against it.
+# 3h is monitor.py's historical flat default, preserved exactly: this domain's behaviour
+# under the pre-per-domain loop is the baseline selftest_domain.py pins, and a domain that
+# already worked should not change because the constant moved. See domain.py's contract
+# entry for why this is a domain's opinion at all.
+IDLE_GRACE_S = 3 * 3600
+
 # Each point of (mean_market_brier - mean_brier), summed over every RESOLVED forecast, is
 # worth this many score points -- same summed-not-averaged shape as domain_forecast's
 # SCORE_SCALE, for the same reason (criterion 5: more good calls should outrank fewer

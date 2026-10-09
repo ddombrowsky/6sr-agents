@@ -130,7 +130,20 @@ RETIRE_BELOW_RANK = KEEP_TOP_N * 3 # stopped, never-acted strategies below this 
 # they are still listed, and the existing cull + RETIRE_BELOW_RANK path is what actually
 # reaps them a cycle later. A strategy is only demoted once it has had IDLE_GRACE_S of
 # real market to act in, so a fresh clone is never punished for being new.
-IDLE_GRACE_S = int(os.environ.get('IDLE_GRACE_S', 3 * 3600))
+#
+# Now DOMAIN's opinion rather than the loop's, exactly like YOUNG_GRACE_S below, and for a
+# sharper reason than symmetry. "How long before never-having-acted means something" is a
+# statement about how often a domain OFFERS a chance to act: domain_forecast can act every
+# 30s, while domain_draftkings strikes one board a day and a selective strategy correctly
+# passes on all of it for days. The flat 3h this used to be is retained by every domain
+# that predates the change, so no existing behaviour moves.
+#
+# Getting this too short does more than mis-sort a leaderboard. `idle` is the first key in
+# the rank sort, and the cull's YOUNG_GRACE_S exemption below reads `... and name not in
+# idle_names` -- so a too-short IDLE_GRACE_S silently VOIDS a domain's RANK_GRACE_S for
+# precisely the strategies that grace was written to protect. The env var still forces a
+# value for ops purposes; note that doing so masks the domain's number.
+IDLE_GRACE_S = int(os.environ.get('IDLE_GRACE_S', DOMAIN.IDLE_GRACE_S))
 
 # How long a strategy is exempt from the rank-KEEP_TOP_N cull, counted from when its
 # directory was created (see strategy_age_s). Distinct from IDLE_GRACE_S: that one

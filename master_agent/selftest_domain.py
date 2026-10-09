@@ -50,6 +50,7 @@ in. Run it in the container too before letting a cycle go: only there do the ass
 the recorded basis distribution and the real population get exercised.
 """
 import copy
+import datetime
 import hashlib
 import importlib.util
 import json
@@ -397,8 +398,12 @@ MAKER = domain.get('sdex_maker')
 # never run against, which is exactly the class of bug ("kalshi is missing a required
 # contract member") that adding RANK_GRACE_S below could otherwise introduce silently.
 KALSHI = domain.get('kalshi')
+# Same reasoning as KALSHI above: domain_draftkings is not in the differential sections
+# either (it postdates the pre-refactor monitor.py they pin against), but a domain this
+# file never imports is a domain domain.check() has never been run against.
+DRAFTKINGS = domain.get('draftkings')
 
-for mod in (SDEX, NULL, FORECAST, MAKER, KALSHI):
+for mod in (SDEX, NULL, FORECAST, MAKER, KALSHI, DRAFTKINGS):
     problems = domain.check(mod)
     check(f'{mod.NAME} satisfies the contract', not problems, '; '.join(problems))
 
@@ -422,6 +427,243 @@ for mod in (SDEX, NULL, FORECAST, MAKER):
           f'RANK_GRACE_S={mod.RANK_GRACE_S}, CYCLE_SLEEP={cycle}')
 check('kalshi RANK_GRACE_S exceeds the generic default to match slow real-world resolution',
       KALSHI.RANK_GRACE_S > 3 * 3600, KALSHI.RANK_GRACE_S)
+# draftkings is slower still, and for a different reason than kalshi's: its bets arrive in
+# ONE daily batch rather than continuously, so a grace period shorter than a couple of
+# boards can expire on a strategy that has bet exactly once. Pin that it clears kalshi's,
+# so a later "tuning" pass cannot quietly bring it back down to a single slate.
+# IDLE_GRACE_S became a domain member one domain after RANK_GRACE_S did, for a sharper
+# reason than symmetry -- see domain.py's contract entry. Pin the same two things:
+# every domain that predates the change keeps monitor.py's old flat 3h (so moving the
+# constant moved no behaviour), and the domain it was introduced for genuinely differs.
+check('every pre-existing domain keeps the old flat 3h IDLE_GRACE_S',
+      SDEX.IDLE_GRACE_S == NULL.IDLE_GRACE_S == FORECAST.IDLE_GRACE_S
+      == MAKER.IDLE_GRACE_S == KALSHI.IDLE_GRACE_S == 3 * 3600,
+      f'{SDEX.IDLE_GRACE_S}, {NULL.IDLE_GRACE_S}, {FORECAST.IDLE_GRACE_S}, '
+      f'{MAKER.IDLE_GRACE_S}, {KALSHI.IDLE_GRACE_S}')
+
+# The property that actually matters, and the bug this member was added to fix: monitor's
+# rank-cull exemption reads `age < YOUNG_GRACE_S and name not in idle_names`, so a strategy
+# marked idle loses its domain's RANK_GRACE_S entirely. In a domain where declining to act
+# is valid (check_smoke_state says so in as many words), IDLE_GRACE_S shorter than the
+# interval between opportunities reaps the most selective strategies before they have been
+# offered one. draftkings strikes one board a day, so anything under 24h voids its own 72h
+# grace -- assert it clears a full board with room to spare.
+check('draftkings IDLE_GRACE_S covers at least one full board, so it cannot void '
+      'its own RANK_GRACE_S',
+      DRAFTKINGS.IDLE_GRACE_S >= 24 * 3600
+      and DRAFTKINGS.IDLE_GRACE_S > 3 * 3600,
+      f'IDLE_GRACE_S={DRAFTKINGS.IDLE_GRACE_S}, RANK_GRACE_S={DRAFTKINGS.RANK_GRACE_S}')
+
+check('draftkings RANK_GRACE_S covers more than one daily board',
+      DRAFTKINGS.RANK_GRACE_S >= KALSHI.RANK_GRACE_S >= 3 * 3600,
+      f'{DRAFTKINGS.RANK_GRACE_S} vs kalshi {KALSHI.RANK_GRACE_S}')
+
+# The paper stake must not be reachable from a genome. domain_draftkings scores in dollars
+# won against the book's own price, so a config that could set its own stake would let a
+# revision raise its score by betting more -- the check is cheap and the failure would be
+# silent, since a bigger stake looks exactly like a better strategy on the leaderboard.
+check('draftkings does not carry a stake in its config defaults',
+      'stake' not in DRAFTKINGS.DEFAULTS and 'stake' not in str(DRAFTKINGS.DEFAULTS),
+      sorted(DRAFTKINGS.DEFAULTS))
+check('draftkings caps() is None -- it has no real money to cap',
+      DRAFTKINGS.caps() is None, DRAFTKINGS.caps())
+check('draftkings refuses live execution',
+      DRAFTKINGS.can_execute_live('anything')[0] is False
+      and DRAFTKINGS.live_enabled()[0] is False)
+
+# Score ranks per-bet quality, not record length. Until 2026-10-08 the shrunk edge was
+# multiplied by count a second time, so a 16-bet record at +0.45/bet ranked below an
+# 88-bet record at +0.08/bet -- the leaderboard measured age.
+check('draftkings score is bounded by the per-bet edge, whatever the volume',
+      DRAFTKINGS._shrunk_edge(10000, 0.1) <= 0.1)
+check('draftkings ranks a short strong record above a long weak one',
+      DRAFTKINGS._shrunk_edge(16, 0.45) > DRAFTKINGS._shrunk_edge(88, 0.08))
+
+# prepare_smoke_config must set force_slate (a 120s smoke run will essentially never land
+# in the 8:30 window) and sanitize_config must take it back out of a live config. The two
+# are a pair: if either half is dropped, either every candidate fails its smoke test for
+# the time of day, or a strategy keeps a permanent licence to ignore the shared schedule.
+# 2:30am and 4pm US Eastern, as UTC. Fixed instants rather than "now" so these checks
+# mean the same thing whichever side of the placement time the test happens to run on.
+_DK_PRE_DAWN = datetime.datetime(2026, 8, 24, 6, 30, tzinfo=datetime.timezone.utc)
+_DK_AFTERNOON = datetime.datetime(2026, 8, 24, 20, 0, tzinfo=datetime.timezone.utc)
+
+
+def strat_manager_birth_file():
+    """strat_manager.BIRTH_FILE, so the two modules cannot drift apart on the filename.
+    dk_book names it as a literal on purpose (it is imported by every strategy tick loop
+    and must not pull strat_manager in), and a literal in two places is a literal that
+    will eventually disagree with itself -- see score.py's haircut."""
+    from strat_manager import BIRTH_FILE
+    return BIRTH_FILE
+
+
+# The new-strategy grace (dk_book.NEW_STRATEGY_GRACE_S): for its first 24h a strategy
+# strikes whatever is open on every tick instead of waiting for the next 8:30. Two
+# properties are worth pinning, because getting either backwards is silent.
+#
+#   1. an UNKNOWN age must not read as young. The age comes from strat_manager's
+#      birth.json; if that cannot be read the honest answer is None, and None taking the
+#      permissive branch would hand every strategy with an unreadable marker -- including
+#      every strategy predating the marker -- a permanent licence to bet round the clock.
+#   2. the grace must EXPIRE. A grace that never ended would make the shared schedule
+#      decorative and every strategy's record incomparable with every other's.
+#
+# Tools-dependent, so skipped outside the container -- which is where CLAUDE.md says to
+# trust this file anyway.
+try:
+    sys.path.append('/opt/tools')
+    import dk_book as _dk_book
+except Exception:
+    _dk_book = None
+if _dk_book is None:
+    _skipped.append('the draftkings new-strategy grace (/opt/tools/dk_book.py not importable)')
+else:
+    check('draftkings grace: an unknown age is NOT young',
+          _dk_book.in_bet_window('20260824', now=_DK_PRE_DAWN, age_s=None)[0] is False)
+    check('draftkings grace: a newborn bets pre-dawn even having placed today',
+          _dk_book.in_bet_window('20260824', now=_DK_PRE_DAWN, age_s=60.0)[0] is True)
+    check('draftkings grace expires, restoring the shared morning schedule',
+          _dk_book.in_bet_window(
+              '20260824', now=_DK_PRE_DAWN,
+              age_s=_dk_book.NEW_STRATEGY_GRACE_S + 1)[0] is False)
+    check('draftkings grace does not break the mature once-a-day rule',
+          _dk_book.in_bet_window(None, now=_DK_AFTERNOON, board_open=True,
+                                 age_s=_dk_book.NEW_STRATEGY_GRACE_S + 1)[0] is True
+          and _dk_book.in_bet_window('20260824', now=_DK_AFTERNOON,
+                                     age_s=_dk_book.NEW_STRATEGY_GRACE_S + 1)[0] is False)
+
+    # An EMPTY board must not consume the day's placement. Every genome stamps
+    # last_slate_date inside `if should_place`, so a True here is what burns a whole day:
+    # the strategy places nothing, records the day as done, and sits out the real board
+    # when it appears. That happened to the whole population on 2026-08-24 (see
+    # dk_book.BET_HOUR_ET). The check lives in dk_book rather than in main.py because a
+    # `clone_*` strategy copies its PARENT's main.py -- a template-only fix had reached
+    # one of twenty-six live strategies -- and `board_open` is passed explicitly so these
+    # stay deterministic instead of depending on whatever is on the real board right now.
+    _MATURE = _dk_book.NEW_STRATEGY_GRACE_S + 1
+    check('draftkings: an empty board does not consume the day, however late it is',
+          _dk_book.in_bet_window(None, now=_DK_AFTERNOON, age_s=_MATURE,
+                                 board_open=False)[0] is False)
+    check('draftkings: a board that IS there past the clock places',
+          _dk_book.in_bet_window(None, now=_DK_AFTERNOON, age_s=_MATURE,
+                                 board_open=True)[0] is True)
+    check('draftkings: the empty-board check never overrides the clock',
+          _dk_book.in_bet_window(None, now=_DK_PRE_DAWN, age_s=_MATURE,
+                                 board_open=True)[0] is False)
+    check('draftkings: a newborn still strikes every tick, board check or not',
+          _dk_book.in_bet_window('20260824', now=_DK_PRE_DAWN, age_s=60.0,
+                                 board_open=False)[0] is True)
+    check('draftkings: a board with nothing on it reads False and never raises',
+          _dk_book.board_is_open(leagues=['__no_such_league__']) is False)
+    check('draftkings reads the birth marker strat_manager actually writes',
+          _dk_book.BIRTH_FILE == strat_manager_birth_file(),
+          f'{_dk_book.BIRTH_FILE} vs {strat_manager_birth_file()}')
+
+    # decayed_edge on a synthetic ledger: an old losing bet must weigh less than a fresh
+    # winning one, and nothing settled must read as no evidence, not as zero edge.
+    _hl = 86400.0
+    _bet = lambda eid, ts: {'type': 'bet', 'event_id': eid, 'side': 'A',
+                            'american': 100, 'fair_prob': 0.5, 'stake': 10.0,
+                            'timestamp': ts}
+    _ledger = [_bet('old', 0.0), {'type': 'settlement', 'event_id': 'old', 'winner': 'B'},
+               _bet('new', 10 * _hl), {'type': 'settlement', 'event_id': 'new',
+                                       'winner': 'A'}]
+    _real_read_rows = _dk_book._read_rows
+    try:
+        _dk_book._read_rows = lambda _name: _ledger
+        _n, _edge = _dk_book.decayed_edge('x', _hl, now=10 * _hl)
+        _dk_book._read_rows = lambda _name: [_bet('open', 0.0)]
+        _none = _dk_book.decayed_edge('x', _hl, now=0.0)
+    finally:
+        _dk_book._read_rows = _real_read_rows
+    check('draftkings decayed_edge: a 10-half-life-old loss barely dents a fresh win',
+          abs(_n - (1.0 + 0.5 ** 10)) < 1e-9 and _edge > 0.99, f'{_n} {_edge}')
+    check('draftkings decayed_edge: nothing settled is no evidence',
+          _none == (0.0, None), str(_none))
+
+_smoked = DRAFTKINGS.prepare_smoke_config({'name': 'x'}, None)
+check('draftkings prepare_smoke_config forces a slate', _smoked.get('force_slate') is True,
+      _smoked)
+_dk_dir = Path(tempfile.mkdtemp(prefix='domain_selftest_dk_'))
+_dk_cfg = _dk_dir / 'config.json'
+_dk_cfg.write_text(json.dumps({'name': 'x', 'force_slate': True, 'team_bias': {}}))
+_removed = DRAFTKINGS.sanitize_config(str(_dk_cfg), None)
+check('draftkings sanitize_config strips force_slate from a live config',
+      'force_slate' not in json.loads(_dk_cfg.read_text())
+      and any('force_slate' in line for line in _removed), _removed)
+
+# team_bias entries come in two forms: a number, or {'bias', 'min_ml', 'max_ml'} limiting
+# the correction to a band of that team's own moneyline. Every validator has to accept the
+# second form or repair_config silently strips the hypothesis the report seeded, and has
+# to reject a band that matches no price.
+check('draftkings accepts both team_bias forms',
+      DRAFTKINGS._bias_entry_ok(0.05)
+      and DRAFTKINGS._bias_entry_ok({'bias': 0.05, 'max_ml': 125})
+      and DRAFTKINGS._bias_entry_ok({'bias': -0.05, 'min_ml': -200, 'max_ml': -110}))
+check('draftkings rejects malformed bounded entries',
+      not DRAFTKINGS._bias_entry_ok({'bias': 0.05, 'min_ml': 200, 'max_ml': 100})
+      and not DRAFTKINGS._bias_entry_ok({'bias': 0.05, 'cap': 1})
+      and not DRAFTKINGS._bias_entry_ok({'max_ml': 125})
+      and not DRAFTKINGS._bias_entry_ok({'bias': DRAFTKINGS.MAX_BIAS * 2}))
+_dk_cfg.write_text(json.dumps({
+    'name': 'x', 'leagues': ['MLB', 'NFL'], 'edge_threshold': 0.03, 'max_bets_per_day': 5,
+    'home_bias': 0.0, 'underdog_bias': 0.0,
+    'team_bias': {'MLB:NYY': {'bias': 0.5, 'max_ml': 125.4},
+                  'NFL:NYG': {'bias': 0.03, 'min_ml': 200, 'max_ml': 100},
+                  'NFL:DAL': 0.02}}))
+DRAFTKINGS.repair_config(str(_dk_cfg), 'x', None)
+_repaired = json.loads(_dk_cfg.read_text())
+check('draftkings repair clamps a bounded entry, drops an empty band, keeps a number',
+      _repaired['team_bias'] == {'MLB:NYY': {'bias': DRAFTKINGS.MAX_BIAS, 'max_ml': 125},
+                                 'NFL:DAL': 0.02}
+      and DRAFTKINGS.config_is_sane(_repaired, 'x', None), _repaired['team_bias'])
+_dk_child = _dk_dir / 'child.json'
+DRAFTKINGS.tweak_config(str(_dk_cfg), str(_dk_child), 'y')
+_child_bias = json.loads(_dk_child.read_text())['team_bias']
+check('draftkings tweak keeps a bounded entry bounded, within one step of its parent',
+      isinstance(_child_bias.get('MLB:NYY'), dict)
+      and abs(_child_bias['MLB:NYY']['max_ml'] - 125) <= 10
+      and isinstance(_child_bias.get('NFL:DAL'), float), _child_bias)
+shutil.rmtree(_dk_dir, ignore_errors=True)
+
+# decide() must read the bounded form, and a team view must cut both ways: a negative
+# bias on one side bets the opponent. dk_backtest's fallback rule has to agree with the
+# template exactly, or a candidate whose main.py cannot be imported is replayed as a
+# different strategy.
+try:
+    import dk_backtest as _dk_backtest
+    _spec = importlib.util.spec_from_file_location(
+        '_dk_template_main', '/opt/template_repo_draftkings/main.py')
+    _dk_template = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(_dk_template)
+except Exception as _e:
+    _dk_backtest = _dk_template = None
+    _skipped.append(f'draftkings bounded team_bias decide checks ({_e})')
+if _dk_backtest is not None:
+    def _dk_game(nyg_ml, dal_ml):
+        hp, ap = (0.5, 0.5)
+        try:
+            import dk_odds as _o
+            hp, ap = _o.devig(nyg_ml, dal_ml)
+        except Exception:
+            pass
+        return {'league': 'NFL', 'home': 'NYG', 'away': 'DAL', 'home_ml': nyg_ml,
+                'away_ml': dal_ml, 'home_prob': hp, 'away_prob': ap}
+    _cases = [
+        ({'NFL:NYG': {'bias': 0.10, 'max_ml': 125}}, _dk_game(120, -140), 'home'),
+        ({'NFL:NYG': {'bias': 0.10, 'max_ml': 125}}, _dk_game(150, -175), None),
+        ({'NFL:NYG': -0.10}, _dk_game(-150, 130), 'away'),
+        ({'NFL:NYG': {'bias': -0.10, 'min_ml': -200}}, _dk_game(-250, 210), None),
+    ]
+    for _bias, _game, _want in _cases:
+        _cfg = {'edge_threshold': 0.03, 'home_bias': 0.0, 'underdog_bias': 0.0,
+                'team_bias': _bias}
+        _got_bt = _dk_backtest._default_decide(_cfg)(_game, {}, {}, _cfg)
+        _got_tm = _dk_template.decide(_game, {}, {}, _cfg)
+        check(f'draftkings decide {_bias} NYG {_game["home_ml"]:+d} -> {_want}',
+              _got_bt == _want and _got_tm == _want,
+              f'backtest={_got_bt} template={_got_tm}')
 
 # ------------------------------------------------------------------------- group 8: PACING
 #
@@ -980,6 +1222,20 @@ else:
 # this is what finds it.
 
 import monitor
+
+# The wiring, not just the value: monitor must READ these from the domain rather than
+# keep its own literal. Both were flat constants in monitor.py once, and a revision pass
+# that "tidied" either back to a number would restore the exact bug each was split out to
+# fix -- silently, because a leaderboard sorted on a 3h idle rule looks completely normal.
+# Guarded on the env vars, which deliberately override and would make this a false failure.
+if 'IDLE_GRACE_S' not in os.environ:
+    check('monitor takes IDLE_GRACE_S from the domain',
+          monitor.IDLE_GRACE_S == monitor.DOMAIN.IDLE_GRACE_S,
+          f'{monitor.IDLE_GRACE_S} vs {monitor.DOMAIN.IDLE_GRACE_S}')
+if 'YOUNG_GRACE_S' not in os.environ:
+    check('monitor takes YOUNG_GRACE_S from the domain',
+          monitor.YOUNG_GRACE_S == monitor.DOMAIN.RANK_GRACE_S,
+          f'{monitor.YOUNG_GRACE_S} vs {monitor.DOMAIN.RANK_GRACE_S}')
 
 _real_domain = monitor.DOMAIN
 monitor._strategy_python = lambda: sys.executable     # no strat_manager outside /opt

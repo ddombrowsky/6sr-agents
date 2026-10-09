@@ -67,6 +67,13 @@ STARTING_SCORE = 1000.0
 # the constant every domain shared before this became domain-owned.
 RANK_GRACE_S = 3 * 3600
 
+# How long a strategy must have had to act before never having acted counts against it.
+# 3h is monitor.py's historical flat default, preserved exactly: this domain's behaviour
+# under the pre-per-domain loop is the baseline selftest_domain.py pins, and a domain that
+# already worked should not change because the constant moved. See domain.py's contract
+# entry for why this is a domain's opinion at all.
+IDLE_GRACE_S = 3 * 3600
+
 # The environment the smoke-test harness runs candidate code under. PAPER_ONLY makes the
 # no-live-trading guarantee structural rather than relying on having remembered to drop
 # live.flag from the copy: stellar_trader._paper_only() refuses inside submit_trade, not

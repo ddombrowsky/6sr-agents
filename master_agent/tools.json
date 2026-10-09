@@ -163,6 +163,25 @@
   {
     "type": "function",
     "function": {
+      "name": "backtest_draftkings_strategy",
+      "description": "Replay a DraftKings betting strategy over a fixed set of ALREADY-PLAYED slates and return trades, decide_source, pnl, expected, staked, mean_edge, null_pct and beats_null. Use it as your fitness check instead of guessing. null_pct is what these exact bets were worth at DraftKings' own devigged price -- a NEGATIVE number, because it is the vig -- and beats_null asks whether the picks actually cleared it. trades is the number of bets placed: 0 means decide() never returned a side, which is a real answer (an empty team_bias bets nothing) but leaves beats_null null, so a strategy that will never bet is starting sterile and cannot be measured. Always check decide_source first: 'main.py:decide' means your code was replayed; anything else means the backtester could not import decide() from main.py and replayed the mechanical config-only fallback instead -- a top-level WARNING key is then present and every other number describes the fallback, not your code. Sportsbooks are priced to win, so beats_null being false is not automatically a failure -- but an importable decide() is not optional.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "strategy_path": {
+            "type": "string",
+            "description": "Directory of the strategy to test, e.g. /opt/strategies/clone_ab12cd34ef56"
+          }
+        },
+        "required": [
+          "strategy_path"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
       "name": "get_price_history",
       "description": "Return recent XLM/USD closing prices as a JSON list, oldest first, from real exchange candles (Kraken with a Coinbase fallback, cached and shared). Use when you want to look at the actual recent trend, volatility, or price range before choosing thresholds or indicator periods -- not the single spot price. Defaults to 720 hourly closes (~30 days).",
       "parameters": {

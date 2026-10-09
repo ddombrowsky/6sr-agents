@@ -517,6 +517,34 @@ def backtest_kalshi_strategy(strategy_path: str, rebuild: bool = False) -> str:
         return f'error: {type(e).__name__}: {e}'
 
 
+def backtest_draftkings_strategy(strategy_path: str) -> str:
+    """Replay a DraftKings strategy over a fixed set of already-played slates.
+
+    The draftkings analogue of backtest_kalshi_strategy: same role, same lazy import,
+    and the same decide_source guard. The null here is not 0.25 or a market Brier but
+    what these exact bets were worth at DraftKings' own devigged price -- a negative
+    number, because it is the vig -- so `beats_null` is a genuinely hard bar and
+    `trades == 0` is a real answer (betting nothing is neither an edge nor a failure),
+    not an error.
+    """
+    try:
+        from dk_backtest import replay
+        result = replay(str(strategy_path))
+        if isinstance(result, dict) and result.get('decide_source') not in (None, 'main.py:decide'):
+            result['WARNING'] = (
+                f"decide_source is {result.get('decide_source')!r}: the backtester could "
+                f"NOT import decide() from main.py, so every number here describes the "
+                f"mechanical config-only fallback, NOT this strategy's code. Fix the "
+                f"structure first: main.py's top level may contain only imports, "
+                f"assignments, defs, the docstring and an `if __name__ == '__main__'` "
+                f"guard, with the logic in a top-level "
+                f"decide(game, record, state, config). Then re-run this tool and check "
+                f"that decide_source is 'main.py:decide' before trusting any result.")
+        return json.dumps(result)
+    except Exception as e:
+        return f'error: {type(e).__name__}: {e}'
+
+
 def get_tape_stats(hours: int = 24) -> str:
     """Executed-trade statistics for XLM/USDC by size bucket, as JSON.
 
@@ -653,6 +681,7 @@ TOOLS = {
     'sweep_maker_config': sweep_maker_config,
     'get_tape_stats': get_tape_stats,
     'backtest_kalshi_strategy': backtest_kalshi_strategy,
+    'backtest_draftkings_strategy': backtest_draftkings_strategy,
     'get_price_history': get_price_history,
     'calculate': calculate,
     'get_current_time': get_current_time,

@@ -10,3 +10,5 @@ __pycache__
 .asset_universe_cache.json
 .asset_verify_cache.json
 .price_history_cache.json
+.dk_odds_cache.json
+.dk_backtest_set.json

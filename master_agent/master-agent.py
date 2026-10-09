@@ -824,6 +824,10 @@ _DOMAIN_TOOL_NAMES = {
     'yield': frozenset({'backtest_yield_strategy'}),
     'forecast': frozenset({'backtest_forecast_strategy'}),
     'kalshi': frozenset({'backtest_kalshi_strategy'}),
+    # Its own replay and nothing else, for the same reason kalshi's entry is bare:
+    # there is no XLM price to fetch, no asset to verify and no order book to read,
+    # and backtest_strategy replays a decide(price, ...) this domain does not have.
+    'draftkings': frozenset({'backtest_draftkings_strategy'}),
     'sdex_maker': frozenset({
         'backtest_maker_strategy', 'sweep_maker_config', 'get_tape_stats', 'get_friction',
         'get_market_history', 'get_market_regime', 'get_dex_cex_basis',
@@ -1435,6 +1439,97 @@ def _build_yield_revision_system_prompt():
     )
 
 
+# Same deferral rule as every builder above: these are domain_draftkings.prompt_facts()
+# keys and exist on no other domain, so the f-string must not be evaluated unless
+# draftkings is the domain actually selected.
+#
+# This function existing at all is the fix for the KeyError in
+# emperor_logs/monitor-once-1787530112.log: draftkings had no branch in the if/else
+# below, so it fell through to _build_sdex_revision_system_prompt(), whose very first
+# interpolation reads _FACTS['unrealized_haircut'] -- an sdex key. Every revision in the
+# cycle died at module import and fell back to a mechanical config tweak. A domain
+# without a branch here does not get "generic" guidance; it gets sdex's, and sdex's
+# prompt cannot even be built.
+def _build_draftkings_revision_system_prompt():
+    leagues = ', '.join(_FACTS['leagues'])
+    return (
+    'You are the strategy-revision agent for an evolutionary system that places PAPER '
+    'moneyline bets against DraftKings\' published odds (no money moves -- see '
+    'domain_draftkings.py). Each cycle monitor.py creates a small batch of new '
+    'strategies -- clones of the best current performers, plus one pulled fresh from the '
+    'template -- and hands each to you before it starts betting. The user message tells '
+    'you which job you have: `refine` (improve on a parent with a real track record) or '
+    '`explore` (a fresh template strategy with no meaningful parent, where the job is to '
+    'try something the population is not already doing).\n\n'
+    'THE GAME: main.py\'s decide(game, record, state, config) is handed ONE '
+    'not-yet-started game at a time and returns \'home\', \'away\' or None to pass. '
+    '`game` carries `home`/`away` team abbreviations, `home_ml`/`away_ml` (DraftKings\' '
+    'American odds), `home_prob`/`away_prob` (those prices DEVIGGED, so they sum to 1 -- '
+    'the book\'s actual opinion), plus `total`, `spread`, `start_ts` and `league`. '
+    f'`record` is this strategy\'s own SETTLED history, keyed \'LEAGUE:TEAM\' -> '
+    '{\'bets\', \'wins\', \'pnl\', \'edge\'}; it never contains games from the day '
+    'being decided, because a board is struck before any of it has been played. '
+    f'Leagues currently on the board: {leagues}.\n\n'
+    f'THE SCHEDULE IS NOT YOURS. The whole day\'s board is struck once, on the first '
+    f'tick at or after {_FACTS["bet_time_eastern"]}am Eastern, at '
+    f'${_FACTS["stake"]:.0f} a bet (a strategy\'s first 24 hours are exempt and it bets '
+    f'every tick). That clock lives in dk_book.in_bet_window(), not in main.py: a '
+    f'revision that moved its own window later would be betting a board hours more '
+    f'informed than the rest of the population saw, and rank would measure lateness '
+    f'rather than skill. Nothing in main.py decides whether a bet WON, either -- '
+    f'dk_settle.py is the only writer of settlement rows, and a strategy that could book '
+    f'its own wins would be scored on its own claims.\n\n'
+    f'SCORING IS NOT INSTANT AND THE NULL IS NEGATIVE. Your score starts at '
+    f'{_FACTS["starting_score"]:.0f} and moves by roughly {_FACTS["score_scale"]:.0f} '
+    f'times your average per-bet edge over SETTLED bets, shrunk toward zero below about '
+    f'{_FACTS["confidence_prior_n"]:.0f} settled bets so a lucky weekend cannot outrank a '
+    f'real track record. Recent bets count most: each settled bet\'s weight halves every '
+    f'{_FACTS["edge_half_life_days"]:.0f} days, so the score reflects what this main.py '
+    f'and config.json are doing now, and an old record cannot carry a strategy whose '
+    f'current bets are losing. Betting more does not raise the score by itself -- only '
+    f'the per-bet edge does. The null you are measured against is '
+    f'{_FACTS["null_baseline"]}\n\n'
+    f'BET SIZE IS NOT A KNOB: {_FACTS["stake_is_not_a_knob"]}. The knobs that ARE yours '
+    f'live in config.json: `edge_threshold` (0 to {_FACTS["max_edge_threshold"]}), '
+    f'`max_bets_per_day` (1 to {_FACTS["max_bets_per_day"]}), `home_bias` and '
+    f'`underdog_bias` (each bounded +/-{_FACTS["max_bias"]}), `leagues`, and `team_bias` '
+    f'-- a \'LEAGUE:TEAM\' -> probability-correction map of at most '
+    f'{_FACTS["max_team_bias_entries"]} entries, added to the book\'s devigged number '
+    f'for that team and subtracted from its opponent\'s, so a negative entry bets the '
+    f'opponent. An entry is a number (every price) or {{"bias": b, "min_ml": lo, '
+    f'"max_ml": hi}} -- the correction applies only when that team\'s own American '
+    f'moneyline is within the bounds, either of which may be omitted; {{"bias": 0.04, '
+    f'"max_ml": 125}} reads "underrated by 4 points whenever they are +125 or shorter". '
+    f'main.py\'s team_adjustment() reads both forms; keep calling it (or another reader '
+    f'of `max_ml`) if you rewrite decide(), because the domain only seeds the bounded '
+    f'form into a main.py that mentions max_ml. {_FACTS["team_findings"]} '
+    f'team_bias is where this domain\'s entire hypothesis lives: not '
+    f'"beat the book on average" (the vig makes that impossible) but "the book prices '
+    f'some TEAMS consistently wrong, enough to clear the margin on those". An empty '
+    f'team_bias with zero biases bets NOTHING, which is the correct starting point for a '
+    f'strategy with no view -- and also means a revision that leaves it empty has '
+    f'produced a strategy that can never be measured. config.json is yours to extend '
+    f'with new keys; read any new key with `config.get("your_key", <default>)`, never '
+    f'`config["your_key"]` -- a KeyError on the first tick fails the smoke test and is '
+    f'reverted. Do not rename or drop the validated knobs above; monitor repairs them '
+    f'back to defaults.\n\n'
+    'STRUCTURE: exactly like the kalshi/forecast templates, main.py\'s module top level '
+    'may contain only imports, assignments, defs, the docstring and an `if __name__` '
+    'guard -- note `sys.path = sys.path + [\'/opt/tools\']` is written as an assignment '
+    'for this reason and must not be "tidied" into .append(). decide() must be importable '
+    'at the top level, or dk_backtest.py silently falls back to replaying the mechanical '
+    'config-only rule instead of your code, and every number '
+    'backtest_draftkings_strategy reports describes that fallback. Always check its '
+    'decide_source field first.\n\n'
+    f'Use backtest_draftkings_strategy as your fitness check before committing -- it '
+    f'replays over {_DOMAIN.REPLAY_WINDOW} and reports pnl against null_pct. The most '
+    f'interesting '
+    f'version of this file is one that reads `record` and DERIVES its own team views '
+    f'from settled results, rather than carrying a hand-written team_bias that '
+    f'seed_config and inject_experiments already produce mechanically for free. Finish '
+    f'by committing your changes to a new git branch inside the strategy\'s directory.')
+
+
 if _DOMAIN.NAME == 'null':
     REVISION_SYSTEM_PROMPT = _build_null_revision_system_prompt()
 elif _DOMAIN.NAME == 'forecast':
@@ -1445,6 +1540,8 @@ elif _DOMAIN.NAME == 'kalshi':
     REVISION_SYSTEM_PROMPT = _build_kalshi_revision_system_prompt()
 elif _DOMAIN.NAME == 'yield':
     REVISION_SYSTEM_PROMPT = _build_yield_revision_system_prompt()
+elif _DOMAIN.NAME == 'draftkings':
+    REVISION_SYSTEM_PROMPT = _build_draftkings_revision_system_prompt()
 else:
     REVISION_SYSTEM_PROMPT = _build_sdex_revision_system_prompt()
 
@@ -1783,6 +1880,30 @@ def _config_only_correction(strategy_path: Path) -> str:
             f'"main.py:{_entry_point()}" and that `excess_bp` is non-negative (zero matches '
             f'the null baseline), and write the '
             f'file with `write_file` before you reply.\n\n'
+            f'If you have looked again and are genuinely convinced the config-only change '
+            f'is the better strategy here, say so explicitly and stop -- but do not just '
+            f'repeat the summary you already gave.'
+        )
+    if _DOMAIN.NAME == 'draftkings':
+        return (
+            f'You changed config.json and nothing else -- main.py at `{strategy_path}` is '
+            f'still the unmodified template.\n\n'
+            f'This is an EXPLORE slot, and a team_bias/threshold edit is the one thing it '
+            f'is not for: monitor.py\'s seed_config and inject_experiments already plant '
+            f'mechanical team biases on every unrevised spawn for free, so this revision '
+            f'has produced nothing the population would not have had anyway.\n\n'
+            f'So: rewrite main.py. `{_entry_point()}(game, record, state, config)` is '
+            f'handed this strategy\'s own SETTLED history in `record` (\'LEAGUE:TEAM\' -> '
+            f'bets, wins, pnl, edge) and the template does nothing with it -- deriving a '
+            f'view from realized edge per team, requiring a minimum settled sample before '
+            f'backing anyone, reading the spread or total against the moneyline, or '
+            f'conditioning on league or start time are all changes that exist only in '
+            f'code. Put whatever numbers that needs in config.json under names that say '
+            f'what they mean, read with `config.get("key", <default>)`. Then re-run '
+            f'`{_backtest_tool_name()}`, confirm `{_source_field()}` is '
+            f'"main.py:{_entry_point()}" and that `trades` is above zero (a strategy that '
+            f'never bets cannot be scored at all), and write the file with `write_file` '
+            f'before you reply.\n\n'
             f'If you have looked again and are genuinely convinced the config-only change '
             f'is the better strategy here, say so explicitly and stop -- but do not just '
             f'repeat the summary you already gave.'
@@ -2498,6 +2619,114 @@ def _explore_prompt_maker(strategy_name, strategy_path, leaderboard, price_line)
     )
 
 
+def _refine_prompt_draftkings(strategy_name, parent_name, strategy_path, parent_score,
+                             leaderboard, board_line) -> str:
+    """The draftkings domain's clone case. Parallel to _refine_prompt_kalshi.
+
+    Shows the parent's bet log rather than leaning on its state.json, for the reason
+    _refine_prompt_yield gives: the log is what the parent was scored on. Here that log
+    interleaves two kinds of row -- 'bet' rows the strategy wrote and 'settlement' rows
+    dk_settle.py appended once a game finished -- and joining them is how the model sees
+    which of its views actually paid.
+    """
+    parent_path = STRATEGIES_DIR / parent_name
+    parent_config = _read_json(parent_path / 'config.json', {})
+    parent_state = _read_json(parent_path / 'state.json', {})
+    bet_tail = _tail_lines(TRADES_DIR / f'{parent_name}.log')
+    clone_main_py = _read_text(strategy_path / 'main.py')
+    return (
+        f'A new clone `{strategy_name}` of `{parent_name}` was just created at '
+        f'`{strategy_path}` (a git checkout of the strategy code). It has not placed a '
+        f'bet yet.\n\n'
+        f'{board_line}'
+        f"Parent `{parent_name}`'s config.json: {json.dumps(parent_config)}\n"
+        f"Parent `{parent_name}`'s current state.json (its own bookkeeping, NOT what it "
+        f"is scored on): {json.dumps(parent_state)}\n"
+        f"Parent `{parent_name}`'s score this cycle: {parent_score}\n"
+        f"Parent `{parent_name}`'s most recent log lines -- a mix of 'bet' rows it wrote "
+        f"and 'settlement' rows dk_settle.py appended once a game finished. Join them on "
+        f"the bet id to see which views paid and which just paid the vig; this log IS "
+        f"what the parent was scored on:\n{bet_tail}\n\n"
+        f"The clone's main.py (identical to the parent's right now -- this is what you'd "
+        f"edit to change the betting logic, not just config.json):\n"
+        f"```python\n{clone_main_py}\n```\n\n"
+        f'Current leaderboard (strategy name -> score, all strategies currently '
+        f'running, including any you revised in previous cycles): '
+        f'{json.dumps(leaderboard)}\n\n'
+        f'Scores near {_FACTS["starting_score"]:.0f} mean the strategy has not settled '
+        f'enough bets to have separated from the null yet -- expect that for the first '
+        f'few cycles after any change, since a bet struck this morning may not settle '
+        f'until tonight. Revise the clone at `{strategy_path}` however you think will '
+        f'improve on its parent, run backtest_draftkings_strategy to check the change '
+        f'before committing, and commit to a new git branch inside that directory.'
+    )
+
+
+def _explore_prompt_draftkings(strategy_name, strategy_path, leaderboard, board_line) -> str:
+    """The draftkings domain's template-spawn case.
+
+    Omits _population_census() for the same reason the null/forecast/kalshi/yield
+    explore prompts do: that census is sdex-specific machinery built around a population
+    with months of accumulated variety.
+
+    Says outright that an empty team_bias bets nothing. That is not a detail here: the
+    2026-08-23 cycle that spawned seed_f806607327be logged "0 trades over 45d <-- will
+    never trade; it is starting sterile", which is exactly what the unmodified template
+    does, and an explore slot that leaves it that way has spent the population's one
+    structural-novelty slot on a strategy that cannot be measured at all.
+    """
+    own_config = _read_json(strategy_path / 'config.json', {})
+    own_main_py = _read_text(strategy_path / 'main.py')
+    return (
+        f'`{strategy_name}` was just created at `{strategy_path}`. It is a fresh, '
+        f'unmodified checkout of /opt/template_repo_draftkings -- NOT a clone of any '
+        f'existing strategy. It has no parent, no bet history and no track record, so '
+        f'there is nothing here to improve on. Your job this time is EXPLORATION: give '
+        f'the population a strategy that picks games on a genuinely different basis from '
+        f'what it already runs.\n\n'
+        f'{board_line}'
+        f'Its config.json right now: {json.dumps(own_config)}\n'
+        f'monitor.py checks the config you leave behind: `name` must still be exactly '
+        f'"{strategy_name}", and `edge_threshold`, `max_bets_per_day`, `home_bias`, '
+        f'`underdog_bias`, `leagues` and `team_bias` must all be present and in range '
+        f'(see the system prompt for the bounds). Even if your logic does not use a '
+        f'plain edge threshold at all, leave those knobs in range -- otherwise monitor '
+        f'repairs them back to safe defaults. A team_bias key naming a team that does '
+        f'not exist is DELETED, not clamped, so do not invent abbreviations.\n\n'
+        f'THE TEMPLATE AS SHIPPED BETS NOTHING. Its default rule fires only where '
+        f'`team_bias` gives it a view, and team_bias starts empty -- so an unrevised '
+        f'spawn places zero bets, backtests as 0 trades with no verdict, and can never '
+        f'be scored. Leaving it that way wastes this slot. But a hand-written table of '
+        f'team corrections is also a poor use of it: seed_config and inject_experiments '
+        f'already plant mechanical team biases for free, so a revision whose only '
+        f'content is a different list of teams has produced nothing the population would '
+        f'not have had anyway.\n\n'
+        f'The open direction is main.py. `decide(game, record, state, config)` is handed '
+        f"this strategy's own settled history in `record` ('LEAGUE:TEAM' -> bets, wins, "
+        f'pnl, edge) and does not have to use it as a static lookup: deriving a view '
+        f'from realized edge per team, requiring a minimum settled sample before backing '
+        f'anyone, reading the spread/total against the moneyline, or conditioning on '
+        f'league or start time are all changes that can only be made in code. Put '
+        f'whatever numbers that needs in config.json under names that say what they '
+        f'mean, and read them with `config.get("key", <default>)`.\n\n'
+        f'Its main.py (the unmodified template -- a starting point, not a parent\'s '
+        f'proven code, so you are free to restructure it, but keep main(), its '
+        f'`__main__` guard, the SIGTERM handler and the daily-window call into '
+        f'dk_book):\n'
+        f'```python\n{own_main_py}\n```\n\n'
+        f'Current leaderboard (strategy name -> score, all strategies currently '
+        f'running): {json.dumps(leaderboard)}\n\n'
+        f'Whatever you write, a top-level `decide()` must remain importable: run '
+        f'backtest_draftkings_strategy and check decide_source is "main.py:decide" '
+        f'before trusting any of its other numbers, and check that `trades` is above '
+        f'zero -- a strategy that never bets is not a cautious strategy here, it is an '
+        f'unmeasurable one. beats_null being false is not automatically a failure (the '
+        f'vig means the average bettor cannot clear it), but an importable decide() that '
+        f'actually places bets is not optional.\n\n'
+        f'Commit your changes to a new git branch inside `{strategy_path}` when done.'
+    )
+
+
 def _compose_revision_messages(strategy_name: str, parent_name: str, parent_score: str,
                                 leaderboard_json: str, observation: str, role: str):
     """Build the exact messages a revision turn would open with, no model call.
@@ -2574,6 +2803,13 @@ def _compose_revision_messages(strategy_name: str, parent_name: str, parent_scor
         else:
             prompt = _refine_prompt_maker(strategy_name, parent_name, strategy_path,
                                           parent_score, leaderboard, price_line)
+    elif _DOMAIN.NAME == 'draftkings':
+        if role == ROLE_EXPLORE:
+            prompt = _explore_prompt_draftkings(strategy_name, strategy_path, leaderboard,
+                                                price_line)
+        else:
+            prompt = _refine_prompt_draftkings(strategy_name, parent_name, strategy_path,
+                                               parent_score, leaderboard, price_line)
     elif role == ROLE_EXPLORE:
         prompt = _explore_prompt(strategy_name, strategy_path, leaderboard, price_line)
     else:

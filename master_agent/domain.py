@@ -42,6 +42,7 @@ sixth is one the list omits.
      activity_log_path(name)       -> Path
      config_signature(state_entry) -> hashable | None
      RANK_GRACE_S                  int            seconds before rank-cull trusts a score
+     IDLE_GRACE_S                  int            seconds before never-having-acted counts
 
    `config_signature` is here because the loop dedupes the parents it clones, and "these
    two strategies are the same strategy" is a question only the domain can answer -- for
@@ -50,6 +51,23 @@ sixth is one the list omits.
 
    `obs` is whatever the domain wants -- the loop only ever tests `obs is None` and hands
    it back. Do not make the loop read an attribute of it.
+
+   `IDLE_GRACE_S` is the same kind of fact and became per-domain for the same reason,
+   one domain later. It answers "how long must a strategy have had, before never having
+   acted means something," and monitor.py applied a flat 3h to everyone. That is a
+   statement about how often a domain OFFERS a chance to act, which differs as widely as
+   resolution speed does: domain_forecast can act every 30s, while domain_draftkings
+   strikes one board a day and a selective strategy legitimately passes on all of it for
+   days at a stretch.
+
+   It matters more than it looks, because "idle" is not merely a display state. It is the
+   FIRST key in monitor's rank sort -- an idle strategy sorts below every strategy that
+   has acted regardless of score -- and, decisively, the rank-cull's RANK_GRACE_S
+   exemption explicitly does NOT cover an idle strategy. So a too-short IDLE_GRACE_S
+   silently voids RANK_GRACE_S for exactly the strategies it was written to protect. A
+   domain where declining to act is a valid answer (domain_draftkings says so in as many
+   words in check_smoke_state) must be able to say so here, or the loop reaps its most
+   selective strategies before they have been offered a single opportunity.
 
    `RANK_GRACE_S` used to be a single constant monitor.py applied to every domain alike
    (three cycles' worth at monitor.py's own default CYCLE_SLEEP). That is a fact about how
@@ -399,6 +417,7 @@ CONTRACT = (
     ('activity_log_path', 1),
     ('config_signature', 1),
     ('RANK_GRACE_S', None),
+    ('IDLE_GRACE_S', None),
     # criterion 2
     ('REPLAY_DAYS', None),
     ('REPLAY_WINDOW', None),
