@@ -41,7 +41,7 @@ python emperor-agent.py
 `create.sh` builds a container **and the `v/` volume it runs against**, for one domain:
 
 ```
-./create.sh [--reuse-volume] [<domain>]        # domain defaults to sdex
+./create.sh [--reuse-volume] [--model <nick>] [<domain>]   # domain defaults to sdex
 docker start $(cat .containername)
 ```
 
@@ -54,6 +54,13 @@ directory skeleton, a `./copy.sh --to` deploy, `v/env.sh` (with the key and `DOM
 the `domain-baseline` branch `selftest.sh` needs, and `/opt/agents/venv` built by the
 *container's* interpreter. The container is left **stopped**; the emperor is held inert
 during setup by `v/emperor.sh.UNMANAGED`, which is removed only after the stop.
+
+`--model <nick>` appends `export MASTER_AGENT_MODEL=<nick>` to `v/env.sh`, which beats
+supervisor's `environment=MASTER_AGENT_MODEL=gpt` for both `emperor-agent.py` and
+`master-agent.py` (both read it, with the same nickname table; `glm` is
+`glm-5.3-flash:cloud`). The nickname is checked against `master-agent.py`'s
+`MODEL_NICKNAMES` because an unknown one falls back to `gpt` silently. Omitted, nothing is
+written and the image default stands.
 
 Which template repo a domain seeds from is read out of `master_agent/domain_<name>.py`'s
 `TEMPLATE_REPO` rather than kept in a table — the mapping is not mechanical
@@ -208,13 +215,33 @@ Everything that *is* about a specific way of making money sits behind one module
   is Daily Fantasy, with no odds in it; ESPN publishes DraftKings' line as a named provider
   and that is what is read. See `DRAFTKINGS.md`, and read `KALSHI.md`'s OUTCOME section
   before expecting money out of it.
+- `master_agent/domain_numerai.py` — the Numerai Classic tournament (`DOMAIN=numerai`,
+  seeds from `template_repo_numerai`). The genome is `model.py`'s `fit`/`predict` (every
+  `*.py` except `main.py`, plus `config.json`); the judge is `tools/numerai_engine.py`,
+  whose `--daemon` (kept alive by `ensure_background_jobs`) evaluates one genome at a time
+  in a child process run as `nobody`, which cannot read the chmod-0600 held-out targets.
+  Score is a cache lookup by genome hash: a lower confidence bound on the paired per-era
+  difference from the pinned template genome of `3·CORR + 15·BMC` (the live round's
+  payout multipliers, re-read daily) on SELECT eras; HOLDOUT is sealed. main.py only runs
+  a selfcheck (what the smoke test checks) and queues its genome. Data cache and results
+  live in `/opt/numerai_data/`. "Live" means the daemon submits `live_slate()` once per
+  round (unstaked, each genome trained on every 8th era of all resolved data, as a
+  separate uid): the promoted leader to `6sr_evolved`, the next two genomes that clear
+  the same bar to `6sr_evolved_2/_3`, and the pinned template to `6sr_template` as a live
+  baseline. Every slot stops with the leader's `live.flag`. Promotion requires beating the
+  template on the sealed HOLDOUT (`live_track_record`, t ≥ 1.3); the money cap is the API
+  key (`NUMERAI_MCP_AUTH` in `v/env.sh`), refused if it has any staking scope. Monitor's
+  action-count promotion bars are domain-overridable (`MIN_LIVE_TRADES`,
+  `MIN_LIVE_AGE_S`). Read `NUMERAI.md` first.
+
 Two per-domain grace periods gate the cull, and they are a pair: `RANK_GRACE_S` protects a
 strategy that HAS acted from being stopped on a score it has not had time to earn, and
 `IDLE_GRACE_S` says how long before never having acted counts against it. `IDLE_GRACE_S`
 became a domain member after `RANK_GRACE_S` did and for a sharper reason — `idle` is the
 first key in monitor's rank sort AND the rank-cull's `RANK_GRACE_S` exemption skips idle
 strategies, so setting it too short silently voids the other grace for exactly the
-strategies it protects. Every domain but `draftkings` keeps monitor's historical flat 3h.
+strategies it protects. Every domain but `draftkings` and `numerai` keeps monitor's
+historical flat 3h.
 
 - `master_agent/selftest_domain.py` — run this after touching any of the above. It loads
   the pre-refactor `monitor.py` out of git and requires the new domain members to give the

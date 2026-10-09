@@ -270,8 +270,14 @@ INTEGRITY_BASELINE = Path('/opt/.integrity_baseline.json')
 # MIN_LIVE_SCORE is deliberately NOT collapsed into DOMAIN.STARTING_SCORE even though the
 # two are currently equal. This one is promotion policy -- "must actually be up on where
 # it started" -- and a domain is free to decide a strategy starts at 0.
-MIN_LIVE_TRADES = 20        # actions logged before a strategy may go live
-MIN_LIVE_AGE_S = 2 * 3600   # seconds between its first and last action
+#
+# The first two count ACTIONS, and what one action is worth is the domain's business: 20
+# fills over 2h is a track record for a market maker, but a numerai strategy logs one
+# action per completed evaluation of its genome, which already covers hundreds of eras --
+# it would never reach 20 and could never go live. A domain overrides them the same way
+# it overrides SCORE_TIE_EPS; every domain that does not keeps the values below exactly.
+MIN_LIVE_TRADES = getattr(DOMAIN, 'MIN_LIVE_TRADES', 20)       # actions logged first
+MIN_LIVE_AGE_S = getattr(DOMAIN, 'MIN_LIVE_AGE_S', 2 * 3600)   # first-to-last action span
 MIN_LIVE_SCORE = 1000.0     # must actually be up on its starting balance
 
 # How long a revised main.py gets to prove it runs and persists state before the gate
@@ -313,7 +319,13 @@ REVISION_CHANCE = 0.75
 
 OBSERVE_FAILURE_SLEEP = 300   # seconds to wait before retrying a cycle that got no obs
 # Override with the CYCLE_SLEEP env var rather than editing this literal.
+# It is the cycle *period*, not a gap: the sleep after a cycle is CYCLE_SLEEP minus the
+# time the cycle itself took (see cycle_sleep()), floored at MIN_CYCLE_SLEEP. A numerai
+# cycle with three revisions runs 2h+ on its own -- the revision agent's quick backtests
+# are ~3.5 min each -- and a fixed sleep after it doubled the period and idled a third of
+# every emperor window.
 CYCLE_SLEEP = int(os.environ.get('CYCLE_SLEEP', 3600))
+MIN_CYCLE_SLEEP = int(os.environ.get('MIN_CYCLE_SLEEP', 60))
 
 # Cooperative shutdown request. Touch this file and monitor.py exits the next time it
 # reaches a cycle-boundary sleep instead of sleeping. This is how emperor.sh ends a
@@ -354,6 +366,9 @@ MANUAL_REVISION_POLL_S = int(os.environ.get('MANUAL_REVISION_POLL_S', 30))
 # separate signal for aborting one specific in-flight wait; touching EXIT_FILE keeps
 # meaning exactly what it always has.
 MANUAL_REVISION_ABORT_FILE = Path('/opt/.revision_abort')
+# Revise-session transcripts land here (one file per revision, see
+# _print_revision_transcript); emperor.sh prunes rev_*.log with the other log types.
+EMPEROR_LOG_DIR = MANUAL_REVISION_PROMPT_FILE.parent
 
 
 def _strategy_python():
@@ -386,6 +401,44 @@ def sleep_or_exit(seconds, what='cycle'):
         raise SystemExit(0)
     print(f'Sleeping for {seconds}s...')
     time.sleep(seconds)
+
+
+def cycle_sleep(cycle_start):
+    """Sleep out the rest of this cycle's CYCLE_SLEEP period (or exit, as sleep_or_exit).
+
+    `cycle_start` is the time.monotonic() at the top of the cycle. A cycle that already
+    ran past the period still sleeps MIN_CYCLE_SLEEP, so a run of long cycles cannot
+    turn into a busy loop.
+    """
+    elapsed = time.monotonic() - cycle_start
+    seconds = max(MIN_CYCLE_SLEEP, int(CYCLE_SLEEP - elapsed))
+    print(f'Cycle took {elapsed:.0f}s of a {CYCLE_SLEEP}s period')
+    sleep_or_exit(seconds)
+
+
+def _restore_clone_state(strategy_dir, before_head, name, why):
+    """Put a failed revision's clone back to the exact bytes it was cloned with.
+
+    The fallbacks below a failed session only rewrite config.json, but commit_revision
+    runs `git add -A` over the whole tree, so a session that died -- subprocess error,
+    timeout, tool budget exhausted -- would otherwise commit its unmeasured model.py
+    edits, config probes and untracked helper files and have them started as if
+    sanctioned (found in the wild 2026-10-02: seed_6e7e5d1a42ba, which started with the
+    probe `neutralize: 0.4` / `anchor_weight: 0.0` that no backtest ever approved).
+    reset --hard undoes tracked edits and rewinds branches the session moved; clean -fd
+    removes untracked files but NOT ignored ones (no -x), so state.json and __pycache__
+    survive -- and a revision-written state.json is deleted unconditionally further down
+    provision_strategy anyway.
+    """
+    r = _git(strategy_dir, 'reset', '--hard', before_head or 'HEAD')
+    if r.returncode != 0:
+        print(f'Warning: could not reset {name} to its clone state: '
+              f'{r.stderr.strip() or r.stdout.strip()}')
+    r = _git(strategy_dir, 'clean', '-fd')
+    if r.returncode != 0:
+        print(f'Warning: could not clean untracked files from {name}: '
+              f'{r.stderr.strip() or r.stdout.strip()}')
+    print(f'Restored {name} to the exact state it was cloned in ({why})')
 
 
 def _pid_is_alive(pid):
@@ -739,12 +792,19 @@ def revert_main_py(strategy_dir, before_head, name):
     Reverts to the commit the clone started at rather than HEAD, since the model may
     have already committed the broken main.py onto its own branch.
     """
-    _git(strategy_dir, 'stash', 'push', '--', 'main.py')
-    r = _git(strategy_dir, 'checkout', before_head, '--', 'main.py')
+    # Which files a failed gate rolls back is the domain's call: for most domains main.py
+    # IS the strategy, but where the logic lives elsewhere (numerai's model.py) restoring
+    # only main.py would leave the broken code in place to be started anyway.
+    paths = [p for p in getattr(DOMAIN, 'REVERT_ON_SMOKE_FAILURE', ('main.py',))
+             if _git(strategy_dir, 'cat-file', '-e', f'{before_head}:{p}').returncode == 0]
+    # Never an empty list: `git stash push --` with no paths stashes the whole tree.
+    paths = paths or ['main.py']
+    _git(strategy_dir, 'stash', 'push', '--', *paths)
+    r = _git(strategy_dir, 'checkout', before_head, '--', *paths)
     if r.returncode != 0:
-        print(f'Could not restore main.py for {name}: {r.stderr.strip()}')
+        print(f'Could not restore {", ".join(paths)} for {name}: {r.stderr.strip()}')
         return False
-    print(f"Restored {name}'s main.py to its parent's version")
+    print(f"Restored {name}'s {', '.join(paths)} to its parent's version")
     return True
 
 # Files a strategy rewrites constantly at runtime, which must never be committed:
@@ -949,6 +1009,44 @@ def _check_revision_interpreter():
     return ok
 
 
+TRANSCRIPT_INLINE_TAIL_LINES = 80
+
+
+def _print_revision_transcript(name, what, stdout, role='', tail=TRANSCRIPT_INLINE_TAIL_LINES):
+    """Full revise-session stdout to its own file in /opt/emperor_logs; bounded tail
+    inline, plus the pointer.
+
+    A revision session prints every tool call and result -- thousands of lines. In the
+    2026-10-01 11:31-18:10 window, three such transcripts were ~90% of a 190KB monitor
+    log, and emperor.sh feeds the whole (last-4000-lines) monitor log to the emperor
+    review agent as its prompt -- the direct reason several of those passes burned out
+    re-reading transcripts instead of cycle summaries. The full session stays grep-able
+    in rev_<name>_<role>_<stamp>.log; the cycle log keeps the pointer plus the last
+    `tail` lines, where the session's final summary -- and, on a failure, the reason --
+    actually lands. Short transcripts (<= tail lines) print whole, as before.
+    """
+    text = (stdout or '').strip()
+    if not text:
+        print(f'{what}: <no transcript on stdout>')
+        return
+    lines = text.splitlines()
+    if len(lines) <= tail:
+        print(text)
+        return
+    footer = '\n'.join(lines[-tail:])
+    try:
+        EMPEROR_LOG_DIR.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+        suffix = f'_{role}' if role else ''
+        path = EMPEROR_LOG_DIR / f'rev_{name}{suffix}_{stamp}.log'
+        path.write_text(text)
+        print(footer + f'\n[full transcript ({len(lines)} lines): {path}]')
+    except OSError as e:
+        print(f'[could not file the full transcript under {EMPEROR_LOG_DIR} ({e}) -- '
+              f'tail only]')
+        print(footer)
+
+
 def _run_revision(name, parent_name, score, leaderboard, obs, role=ROLE_REFINE):
     """Hand one strategy to `master-agent.py revise-strategy`. True only on a clean exit.
 
@@ -987,7 +1085,9 @@ def _run_revision(name, parent_name, score, leaderboard, obs, role=ROLE_REFINE):
             # Names the role: emperor_logs are the primary input to the next emperor
             # pass, and "did explore ever produce a top-8 strategy" is otherwise
             # unanswerable from the log alone.
-            print(f'Master agent revised {name} ({role}):\n{result.stdout.strip()}')
+            print(f'Master agent revised {name} ({role}):')
+            _print_revision_transcript(name, f'revision transcript for {name} ({role})',
+                                       result.stdout, role=role)
             return True
         # stdout, not just stderr. stderr carries the one-line '[error: ...]' reason and
         # nothing else; stdout is where master-agent.py prints the '  -> tool(...)' /
@@ -998,8 +1098,13 @@ def _run_revision(name, parent_name, score, leaderboard, obs, role=ROLE_REFINE):
         # REVISION_HISTORY_MAX_MESSAGES, i.e. the last two calls. The failures are exactly
         # the runs worth reading: a success is a revision that worked.
         print(f'Master agent revision failed for {name} ({role}): {result.stderr.strip()}')
+        # Transcript containment: full text to its own rev_ log, tail inline. Failures
+        # are the runs worth reading -- the tail plus the filed file is enough for both
+        # uses.
         if result.stdout.strip():
-            print(f'Master agent transcript for {name} ({role}) before the failure:\n{result.stdout.strip()}')
+            _print_revision_transcript(name,
+                                       f'transcript for {name} ({role}) before the failure',
+                                       result.stdout, role=role)
     except Exception as e:
         print(f'Master agent revision errored for {name} ({role}): {e}')
     return False
@@ -1034,12 +1139,16 @@ def _run_smoke_retry(name, reason, before_head=''):
             capture_output=True, text=True, timeout=REVISION_TIMEOUT,
         )
         if result.returncode == 0:
-            print(f'Master agent retried {name} after smoke failure:\n{result.stdout.strip()}')
+            print(f'Master agent retried {name} after smoke failure:')
+            _print_revision_transcript(name, f'smoke-retry transcript for {name}',
+                                       result.stdout)
             return True
         print(f'Master agent smoke-failure retry failed for {name}: {result.stderr.strip()}')
         # Same reasoning as the stdout print in _run_revision above.
         if result.stdout.strip():
-            print(f'Master agent smoke-retry transcript for {name} before the failure:\n{result.stdout.strip()}')
+            _print_revision_transcript(name,
+                                       f'smoke-retry transcript for {name} before the failure',
+                                       result.stdout)
     except Exception as e:
         print(f'Master agent smoke-failure retry errored for {name}: {e}')
     return False
@@ -1159,6 +1268,15 @@ def provision_strategy(name, source_repo, *, parent_name, parent_cfg, score, lea
     before_head = _git_head(strategy_dir)
 
     revised = _run_revision(name, parent_name, score, leaderboard, obs, role) if revise else False
+    # A failed/abandoned session must not leave its half-experiment on disk: the
+    # fallbacks below only rewrite config.json, but commit_revision runs `git add -A`
+    # over the whole tree, so the model's unmeasured model.py edits and config probes
+    # (seed_6e7e5d1a42ba, 2026-10-02: shipped with `neutralize: 0.4` no backtest ever
+    # approved) would be committed and started as if sanctioned. Restore before anything
+    # else -- gates, injection, normalize -- builds a clean tree on top of it.
+    if revise and not revised and revision_changed_anything(strategy_dir, before_head):
+        _restore_clone_state(strategy_dir, before_head, name,
+                             'revision subprocess failed or was abandoned mid-session')
 
     touched = revision_changed_anything(strategy_dir, before_head)
     if revised and not touched:
@@ -1260,6 +1378,18 @@ def provision_strategy(name, source_repo, *, parent_name, parent_cfg, score, lea
             print(f'Revised {name} replays 0 trades over {DOMAIN.REPLAY_WINDOW}; '
                   f'treating as unrevised')
             revised = False
+
+    # A gate demotion (main.py check, config sanity, replay-0) leaves the same trap from
+    # the other side: the session ended exit-0 but was judged unrevised, revert_main_py
+    # covers only main.py, and commit_revision's `git add -A` would ship the rest of the
+    # session's committed/untracked work under a "mechanical fallback" label. Same
+    # restore; injection is re-applied because this would otherwise wipe it too.
+    if revise and not revised and revision_changed_anything(strategy_dir, before_head):
+        _restore_clone_state(strategy_dir, before_head, name,
+                             'a gate demoted the revision to unrevised')
+        if injected and cfg_path.exists():
+            DOMAIN.inject_experiments(cfg_path, obs)
+            print(f'Re-applied mechanical experiments to {name} after the restore')
 
     fallback = None
     if not revised and cfg_path.exists():
@@ -1596,16 +1726,21 @@ def promote_live_strategy(current_leader, leader_score):
               f'{INTEGRITY_BASELINE} to re-baseline')
         return
 
-    if live and live.get('name') == current_leader:
-        # Re-assert the flag rather than just returning. A halt above clears live.flag
-        # while leaving live_strategy.json pointing at the same name, so this early
-        # return would otherwise never restore it: the system would stay halted forever
-        # even after the operator fixed the boundary and re-baselined, with no path back
-        # short of a leader change. Recovery should follow integrity automatically.
-        flag = STRATEGIES_DIR / current_leader / 'live.flag'
+    # Re-assert the held strategy's flag before anything else. A halt above clears
+    # live.flag while leaving live_strategy.json pointing at the same name, so recovery
+    # has to come from here once the operator re-baselines -- and for the HELD strategy,
+    # not this cycle's leader. Restoring only when the two coincided left the system
+    # halted until some genome cleared the promotion bar (found 2026-10-02: numerai's
+    # leader is rarely the held strategy, since nothing passes HOLDOUT, so round 1368
+    # opened with no slot submitting). Recovery should follow integrity automatically.
+    held = live.get('name') if live else None
+    if held and (STRATEGIES_DIR / held).is_dir():
+        flag = STRATEGIES_DIR / held / 'live.flag'
         if not flag.exists():
-            print(f'Restoring live.flag for {current_leader} (boundary intact again)')
-            set_live_flag(current_leader, True)
+            print(f'Restoring live.flag for {held} (boundary intact again)')
+            set_live_flag(held, True)
+
+    if held == current_leader:
         return
 
     ok, reason = qualifies_for_live(current_leader, leader_score)
@@ -1771,6 +1906,7 @@ def run():
                   f'by create.sh; add `export {key}={wanted}` there (or re-run create.sh) '
                   f'if the cadence matters.')
     while True:
+        cycle_start = time.monotonic()
         print('--- Monitoring cycle', datetime.datetime.now(), '---')
         # Rolled once here, then drawn down by whichever path creates strategies this
         # cycle -- backfill or the clone loop, never both.
@@ -1800,7 +1936,7 @@ def run():
         obs = DOMAIN.observe_population(obs, state)
         if not state:
             bootstrap_initial_strategies(obs, budget=budget)
-            sleep_or_exit(CYCLE_SLEEP)
+            cycle_sleep(cycle_start)
             continue
 
         if len(state) < KEEP_TOP_N:
@@ -2051,14 +2187,31 @@ def run():
             subprocess.run(['/opt/strat_manager.py', 'start', spec['name']])
 
         fresh_state = load_state()
+        restarted = set()
         for name, _ in performances[:KEEP_TOP_N]:
             info = fresh_state.get(name)
             if info and info.get('status') == 'stopped':
                 print(f'Restarting top-{KEEP_TOP_N} strategy that was stopped: {name}')
                 subprocess.run(['/opt/strat_manager.py', 'start', name])
+                restarted.add(name)
+        # The cull exempts the live strategy wherever it ranks ("it must not be
+        # killed while holding a real pubnet position"), but the keep-alive above
+        # only spans top-N-by-rank, so nothing ever revived the live process when
+        # whatever stopped it was not our cull. Found 2026-10-02: an external
+        # deploy stopped every strategy process at ~08:51 while this cycle sat in
+        # a 3h block of revisions; the keep-alive restarted the top 8 and left
+        # seed_f9d509f8d566 -- live and ranked #18 -- stopped for the whole cycle.
+        # Safe to blanket-start: the halt path only clears live.flag and leaves
+        # positions and processes alone, and strat_manager.py start no-ops on an
+        # already-running pid, so this costs nothing when live is healthy.
+        if live_name:
+            live_info = fresh_state.get(live_name)
+            if live_info and live_info.get('status') == 'stopped' and live_name not in restarted:
+                print(f'Restarting live strategy that was stopped: {live_name}')
+                subprocess.run(['/opt/strat_manager.py', 'start', live_name])
 
-        # Wait an hour before next cycle (or exit here if asked to stop)
-        sleep_or_exit(CYCLE_SLEEP)
+        # Sleep out the rest of the period before the next cycle (or exit here if asked to stop)
+        cycle_sleep(cycle_start)
 
 USAGE = """usage: monitor.py [--ensure-recorder | --live-status | --promote NAME [--force]]
 

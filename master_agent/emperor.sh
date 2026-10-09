@@ -138,7 +138,7 @@ duration_to_seconds() {
 # type, so emperor_logs/ doesn't grow unbounded across a script that's
 # designed to run forever.
 prune_logs() {
-    for pattern in "monitor_*.log" "agent_*.log" "prompt_*.txt"; do
+    for pattern in "monitor_*.log" "agent_*.log" "prompt_*.txt" "rev_*.log"; do
         # shellcheck disable=SC2086
         ls -1t "$LOG_DIR"/$pattern 2>/dev/null | tail -n +$((LOG_RETENTION_CYCLES + 1)) | while read -r f; do
             rm -f "$f"
@@ -313,6 +313,13 @@ Your job, using your read_file/search/apply_patch/write_file/exec tools:
        separately -- /opt/tools is its OWN independent git repo, not part of
        master_agent's, so a commit inside master_agent does not cover it:
          cd /opt/tools && git add -A && git commit -m "..."
+   Do NOT delete or edit /opt/.integrity_baseline.json, and do not add code
+   that does. Your commits move both repos' HEADs off it, so the next monitor
+   window halts live trading until the operator reviews your change and
+   re-baselines. That halt is the safety check working, not a fault for you to
+   fix: a pass that re-baselines its own commit has approved unreviewed code
+   at the real-money boundary. List what you committed in SYSTEM_STATE.md so
+   the operator can review it.
 5. Finally, update /opt/SYSTEM_STATE.md: read it first, then revise it in
    place to reflect the current system state (don't just replace it with an
    unrelated fresh draft -- preserve continuity across emperor runs). Write

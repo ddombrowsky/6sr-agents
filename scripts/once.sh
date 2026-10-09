@@ -5,6 +5,15 @@
 # The difference between this and the `emperor.sh --once` call
 # is that this doesn't do any of the emperor revision stuff.
 
+RUN=
+if [ "$1" = "--run" ] ; then
+    RUN=1
+fi
+
+# Captured before env.sh is sourced: env.sh sets MASTER_AGENT_MODEL itself, so reading
+# it afterwards would always see env.sh's value and never the caller's.
+CALLER_MODEL=$MASTER_AGENT_MODEL
+
 . env.sh
 
 DSTR=`date +%s`
@@ -13,11 +22,14 @@ LOG=/opt/emperor_logs/monitor-once-$DSTR.log
 echo starting market recorder...
 python3 monitor.py --ensure-recorder
 
-export CYCLE_SLEEP=28800
-# comment this out to use ollama if you have any credits left -- irrelevant while
-# REVISION_MODE=manual below, since that path never calls the model, but left set so
-# switching back to auto mode doesn't silently start spending Ollama cloud credits again
-export MASTER_AGENT_MODEL=glm
+# CYCLE_SLEEP is not set here: it lives in env.sh (sourced above), from the domain's
+# PACING dict, so once.sh and emperor.sh run the monitor at the same cadence.
+# Which Ollama cloud model master-agent.py revises with (a MODEL_NICKNAMES key in
+# master-agent.py: kimi, glm, ...). Pick per run with `MASTER_AGENT_MODEL=glm ./once.sh`;
+# otherwise kimi, regardless of what env.sh says. An unknown nickname silently falls back
+# to gpt, so check the first revision transcript if in doubt. Ignored when
+# REVISION_MODE=manual below, since that path never calls the model.
+export MASTER_AGENT_MODEL=${CALLER_MODEL:-kimi}
 
 # Revise by hand through Claude Code instead of the local model: monitor.py dumps the
 # revision prompt to /opt/emperor_logs/pending_revision.md and blocks the whole cycle
@@ -26,7 +38,9 @@ export MASTER_AGENT_MODEL=glm
 #export REVISION_MODE=manual
 
 date > $LOG
-touch /opt/.monitor.py.exit
+if [ -z "$RUN" ] ; then
+    touch /opt/.monitor.py.exit
+fi
 # Piped through tee rather than redirected straight to $LOG: under REVISION_MODE=manual
 # the cycle can pause and print a banner asking for action (what to read, what command
 # to run to resume) -- that has to reach this terminal, not just the log file, or

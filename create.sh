@@ -2,7 +2,7 @@
 #
 # Create a container AND the /opt volume it runs against, for one domain, ready to start.
 #
-#     ./create.sh [--reuse-volume] [<domain>]        # domain defaults to sdex
+#     ./create.sh [--reuse-volume] [--model <nick>] [<domain>]   # domain defaults to sdex
 #     docker start $(cat .containername)
 #
 # Those two lines are the whole contract. Everything the running system needs -- the
@@ -92,9 +92,18 @@ usage() {
 # ------------------------------------------------------------------- arguments
 DOMAIN_NAME=
 REUSE_VOLUME=0
+MODEL_NICK=
+EXPECT_MODEL=0
 for arg in "$@" ; do
+    if [ "$EXPECT_MODEL" -eq 1 ] ; then
+        MODEL_NICK=$arg
+        EXPECT_MODEL=0
+        continue
+    fi
     case "$arg" in
         --reuse-volume) REUSE_VOLUME=1 ;;
+        --model) EXPECT_MODEL=1 ;;
+        --model=*) MODEL_NICK=${arg#--model=} ;;
         -h|--help) usage ; exit 0 ;;
         -*) echo "ERROR: unknown flag $arg" >&2 ; usage >&2 ; exit 1 ;;
         *)
@@ -106,6 +115,10 @@ for arg in "$@" ; do
             ;;
     esac
 done
+if [ "$EXPECT_MODEL" -eq 1 ] ; then
+    echo "ERROR: --model needs a nickname" >&2
+    exit 1
+fi
 DOMAIN_NAME=${DOMAIN_NAME:-sdex}
 
 # `stable` is not a domain. It is the standalone stable-pair market maker
@@ -121,6 +134,30 @@ STANDALONE=0
 cd "$REPO"
 
 # ------------------------------------------------------- 1. can we do this at all
+
+# --model <nick>: which LLM the revision agent uses, as one
+# `export MASTER_AGENT_MODEL=<nick>` in v/env.sh. env.sh is sourced by emperor.sh after
+# supervisor's `environment=MASTER_AGENT_MODEL=gpt`, so it wins for master-agent.py.
+# It does NOT reach the emperor: emperor-agent.py reads EMPEROR_MODEL only, with no
+# fallback here -- the two loops picked their models independently from 2026-10-02, and
+# there is deliberately no create.sh flag for the emperor's; set EMPEROR_MODEL in
+# v/env.sh by hand. Checked against master-agent.py's own
+# MODEL_NICKNAMES because an unknown nickname there falls back to 'gpt' SILENTLY -- a
+# typo here would otherwise run a container on a model nobody chose. Omitted, nothing
+# is written and the image's default stands, exactly as before this flag existed.
+if [ -n "$MODEL_NICK" ] ; then
+    if [ "$DOMAIN_NAME" = stable ] ; then
+        echo "ERROR: --model means nothing for stable: it runs no LLM" >&2
+        exit 1
+    fi
+    known_nicks=$(sed -n '/^MODEL_NICKNAMES = {/,/^}/s/^ *'"'"'\([a-z0-9_]*\)'"'"':.*/\1/p' \
+        master_agent/master-agent.py)
+    if ! echo "$known_nicks" | grep -qx "$MODEL_NICK" ; then
+        echo "ERROR: unknown --model '$MODEL_NICK'. master_agent/master-agent.py knows:" >&2
+        echo "$known_nicks" | sed 's/^/         /' >&2
+        exit 1
+    fi
+fi
 if [ -e $CONTAINERNAME ] ; then
     echo "ERROR: $CONTAINERNAME already exists for this worktree" >&2
     echo "       one container per v/ directory. Remove it (and the container it" >&2
@@ -306,6 +343,14 @@ export CLAUDE_CODE_DISABLE_MOUSE=1
 export OLLAMA_API_KEY=$API_KEY
 export DOMAIN=$DOMAIN_NAME
 ENV_EOF
+if [ -n "$MODEL_NICK" ] ; then
+    cat >> v/env.sh <<ENV_EOF
+
+# From create.sh --model. Beats supervisor's environment= line; see create.sh.
+export MASTER_AGENT_MODEL=$MODEL_NICK
+ENV_EOF
+    echo "--- model: MASTER_AGENT_MODEL=$MODEL_NICK"
+fi
 if [ "$STANDALONE" -eq 1 ] ; then
     cat >> v/env.sh <<'ENV_EOF'
 
@@ -499,6 +544,16 @@ if [ "$STANDALONE" -eq 0 ] ; then
     docker exec "$name" sh -c 'command -v apply_patch >/dev/null && apply_patch --help >/dev/null' \
         || { echo "ERROR: apply_patch is not callable in the container" >&2 ; false ; }
     echo "    apply_patch resolves on PATH"
+
+    # Numerai's stack is in requirements.txt for every domain, but only checked for the
+    # one that needs it: lightgbm's wheel links libgomp, which the image may not ship,
+    # and that should not be able to fail an sdex bootstrap.
+    if [ "$DOMAIN_NAME" = numerai ] ; then
+        docker exec "$name" /opt/agents/venv/bin/python -c \
+            'import numerapi, numerai_tools, pyarrow, lightgbm, sklearn, cloudpickle' \
+            || { echo "ERROR: the venv cannot import the numerai stack (lightgbm needs libgomp1 in the image)" >&2 ; false ; }
+        echo "    venv can import numerapi, numerai_tools, pyarrow, lightgbm"
+    fi
 
     container_template=$(docker exec -e "DOMAIN=$DOMAIN_NAME" -w /opt/master_agent "$name" \
         /opt/agents/venv/bin/python -c "

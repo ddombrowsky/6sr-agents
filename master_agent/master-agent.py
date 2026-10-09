@@ -30,6 +30,7 @@ _FACTS = _DOMAIN.prompt_facts()
 MODEL_NICKNAMES = {
     'gpt': 'gpt-oss:120b-cloud',
     'glm': 'glm-5.3-flash:cloud',
+    'kimi': 'kimi-k3:cloud',
     'qwen': 'qwen3.5',
     'buck': 'wonderful_buck_321/sixsr',
     'granite': 'granite4.1:8b',
@@ -828,6 +829,8 @@ _DOMAIN_TOOL_NAMES = {
     # there is no XLM price to fetch, no asset to verify and no order book to read,
     # and backtest_strategy replays a decide(price, ...) this domain does not have.
     'draftkings': frozenset({'backtest_draftkings_strategy'}),
+    # Its quick-split evaluation and nothing else: no price, no assets, no order book.
+    'numerai': frozenset({'backtest_numerai_strategy'}),
     'sdex_maker': frozenset({
         'backtest_maker_strategy', 'sweep_maker_config', 'get_tape_stats', 'get_friction',
         'get_market_history', 'get_market_regime', 'get_dex_cex_basis',
@@ -876,7 +879,7 @@ def _entry_point() -> str:
     'decide' for sdex/forecast/kalshi, 'choose' for yield, 'quote' for maker.
     Correction messages used to hardcode 'decide()' which is wrong for yield and maker.
     """
-    return {'yield': 'choose', 'sdex_maker': 'quote'}.get(_DOMAIN.NAME, 'decide')
+    return {'yield': 'choose', 'sdex_maker': 'quote', 'numerai': 'fit'}.get(_DOMAIN.NAME, 'decide')
 
 
 def _source_field() -> str:
@@ -1528,10 +1531,169 @@ def _build_draftkings_revision_system_prompt():
     f'from settled results, rather than carrying a hand-written team_bias that '
     f'seed_config and inject_experiments already produce mechanically for free. Finish '
     f'by committing your changes to a new git branch inside the strategy\'s directory.')
+# The numerai domain (NUMERAI.md). Built inside a function for the same reason as every
+# other non-sdex prompt: it reads numerai-only _FACTS keys, which do not exist on any
+# other domain, and evaluating them at import would raise KeyError there.
+def _build_numerai_revision_system_prompt():
+    tc = _FACTS.get('template_corr')
+    tb = _FACTS.get('template_bmc')
+    template_line = (f'The template scores a mean per-era CORR of {tc:.4f} and BMC of {tb:+.4f} '
+                     f'on those eras. ' if tc is not None and tb is not None else '')
+    return (
+    'You are the strategy-revision agent for an evolutionary system playing the Numerai '
+    'Classic tournament: predicting which stocks will outperform over the next ~60 '
+    'business days, from obfuscated features, scored per weekly era. There is no price '
+    'and no money here; a strategy is a MODEL. Each cycle monitor.py creates a few new '
+    'strategies (clones of the best performers, plus one fresh from the template) and '
+    'hands each to you before it starts. The user message says which job you have: '
+    '`refine` (improve on a parent with a score) or `explore` (a fresh template spawn: '
+    'try something the population is not already doing). You have full read/write/exec '
+    "access to the strategy's directory.\n\n"
+    'THE GENOME IS model.py, not main.py. It defines `fit(X, y, eras, config, data=None)` '
+    'and `predict(model, X, eras, config)`; read its docstring first -- it states the '
+    'exact shapes, dtypes, what `data` offers (all 41 targets for target ensembles, the '
+    '780 feature names), and the compute budget. Every *.py in the directory except '
+    'main.py is part of the genome, so you may split code into helper modules beside it. '
+    'config.json is passed to both functions; put knobs there under names that say what '
+    'they mean, and read them with `config.get("key", default)`. main.py only runs a '
+    'selfcheck and queues the genome -- leave it alone unless you have a reason.\n\n'
+    'HOW IT IS SCORED -- by /opt/tools/numerai_engine.py, never by anything the strategy '
+    'writes. One evaluator trains your fit() on every 7th era of eras 1-900 (~670k rows) and '
+    'calls your predict() on held-out validation eras, in a separate process run as an '
+    'unprivileged user that cannot read the held-out targets. Only the order of your '
+    'predictions within each era matters. Per held-out era it computes CORR (Numerai\'s '
+    'rank correlation with the payout target) and BMC (your contribution beyond '
+    "Numerai's own benchmark model), and combines them with the live tournament's payout "
+    f'multipliers: {_FACTS["corr_mult"]} x CORR + {_FACTS["mmc_mult"]} x BMC (BMC stands '
+    'in for MMC, which is what Numerai pays). Your score is '
+    f'{_FACTS["starting_score"]:.0f} + {_FACTS["score_scale"]:.0f} x (mean - SE) of the '
+    'per-era DIFFERENCE between your metric and the template genome\'s on the same eras: '
+    'beating the template consistently matters, beating it by luck in a few eras does '
+    f'not. The null baseline is {_FACTS["null_baseline"]}. {template_line}'
+    'Because BMC is weighted five times CORR, a model that merely copies the benchmark '
+    'better scores little; a model that is right in ways the benchmark is not scores '
+    'most.\n\n'
+    'A second, more recent set of eras is held out and SEALED: nothing ranks on it and '
+    'you will never see it, but it is the bar a strategy must clear later to be '
+    'submitted to the real tournament. Overfitting the selection eras therefore loses '
+    'in the end. Prefer changes with a reason to generalize.\n\n'
+    'BUDGET AND RULES. The whole evaluation (fit + predict ~2.0M rows) has '
+    f'{_FACTS["eval_timeout_s"]}s of wall clock on 8 threads and ~10 GB of RAM; the '
+    'template takes about 6 minutes. Over budget is a failed evaluation, scored below '
+    'everything that ran. Do not set n_jobs / num_threads (the engine sets the thread '
+    'count). Do not try to read validation targets or any file under '
+    '/opt/numerai_data/cache/*/validation/targets.npy: the evaluator cannot open it, and '
+    f'a mean CORR above {_FACTS["plausible_corr_ceiling"]} is treated as a leak and '
+    'ranked last, not first. Do not write scores into state.json -- nothing reads them. '
+    'Do not open /opt/numerai_data/results*/*.holdout.json: those are the sealed HOLDOUT '
+    'scores, and a revision steered by them is overfitting the one test that is meant to '
+    'catch overfitting. Use the parent numbers in the task and your backtest tool.\n\n'
+    'KNOWN STARTING POINTS (from Numerai\'s own tutorials, measured on this system): '
+    'neutralizing predictions against the features per era (the template\'s `neutralize` '
+    'knob, 0..1) raised BMC clearly at a small CORR cost; rank-averaging models trained '
+    'on different targets (e.g. target plus target_teager2b_60, target_victor_60, '
+    'target_xerxes_60, via data["train_target"]) raised CORR; doubling the training '
+    'data did nothing. Beyond those: feature subsets or groups, other learners, era-wise '
+    'normalization, partial neutralization against chosen feature groups, ensembling '
+    'across seeds or targets -- anything that fits the budget.\n\n'
+    '`backtest_numerai_strategy(strategy_path)` is your fitness check: a QUICK '
+    'evaluation (training on every 28th era, scoring every 4th selection era) paired '
+    'against the template on the same split. It takes 2-5 minutes, longer for heavier '
+    'models, and may first wait for the evaluator to finish a job, so call it once your '
+    'change is written, and again only after a real change. Its `projected_full_s` is '
+    'the full evaluation\'s estimated wall clock; if the result carries `OVER_BUDGET`, '
+    'the evaluator will reject the genome without running it, so cut the model\'s cost '
+    '(fewer or smaller models, fewer trees) before you finish. It is also the ONLY way '
+    'to time or test a fit: do not run fit() or train models yourself through `exec` -- '
+    'that competes for the same 8 cores as the evaluator\'s running job and can push a '
+    'healthy genome over its budget. Check `status` is "ok" first; `vs_template.t` and '
+    '`vs_template.lcb` are the numbers that matter (lcb > 0 means it beats the template). '
+    'The quick split is noisier than the real one -- a small positive lcb is a reason to '
+    'keep a change, not proof.\n\n'
+    'When you are done, commit your changes on a new git branch inside the '
+    "strategy's own directory (`git checkout -b auto/<timestamp>` then `git add -A "
+    '&& git commit -m ...`). Your working directory is NOT the strategy directory, so '
+    '`cd` into it or use absolute paths.\n\n'
+    'A SUMMARY IS NOT A CHANGE. The only things that modify this strategy are the '
+    '`write_file`, `apply_patch` and `exec` tool calls you actually make. Text in your '
+    'reply reaches nothing. monitor.py reads the directory, never your summary, and a '
+    'revision that left the files untouched is discarded and replaced with a mechanical '
+    'config nudge. Before your final reply, `read_file` every path you claim to have '
+    'changed and confirm it.\n\n'
+    'Finish by replying with a short summary of the changes you have already written to '
+    'disk, and why.'
+    )
+
+
+def _numerai_parent_lines(parent_name):
+    """What the loop knows about a parent's genome, from the engine's cache."""
+    try:
+        if '/opt/tools' not in sys.path:
+            sys.path.append('/opt/tools')
+        import numerai_engine as eng
+        h = eng.genome_hash(STRATEGIES_DIR / parent_name)
+        res = eng.result(h)
+        if res is None:
+            return f'Parent genome {h}: not evaluated yet.\n'
+        if res.get('status') != 'ok':
+            return f'Parent genome {h}: evaluation {res.get("status")}: {res.get("reason")}\n'
+        rh = eng.reference_hash()
+        p = eng.paired(res, eng.result(rh) if rh else None)
+        vs = (f'; vs template: metric diff {p["mean_diff"]:+.4f} (t {p["t"]:+.1f}), '
+              f'CORR {p["corr_diff"]:+.4f}, BMC {p["bmc_diff"]:+.4f}') if p else ''
+        return (f'Parent genome {h}: mean CORR {res["mean_corr"]:.4f}, mean BMC '
+                f'{res["mean_bmc"]:+.4f} over {len(res["eras"])} selection eras, '
+                f'{res.get("wall_s")}s to evaluate{vs}.\n')
+    except Exception as e:
+        return f'(parent evaluation unavailable: {e})\n'
+
+
+def _refine_prompt_numerai(strategy_name, parent_name, strategy_path, parent_score,
+                           leaderboard, obs_line) -> str:
+    parent_config = _read_json(STRATEGIES_DIR / parent_name / 'config.json', {})
+    model_py = _read_text(strategy_path / 'model.py')
+    return (
+        f'A new clone `{strategy_name}` of `{parent_name}` was just created at '
+        f'`{strategy_path}`. Its genome is identical to the parent\'s.\n\n'
+        f'{obs_line}'
+        f"Parent `{parent_name}`'s config.json: {json.dumps(parent_config)}\n"
+        f"Parent `{parent_name}`'s score this cycle: {parent_score}\n"
+        f'{_numerai_parent_lines(parent_name)}\n'
+        f"The clone's model.py (the genome -- edit this, not only config.json):\n"
+        f'```python\n{model_py}\n```\n\n'
+        f'Current leaderboard (strategy name -> score): {json.dumps(leaderboard)}\n\n'
+        f'Revise the clone at `{strategy_path}` however you think will improve on its '
+        f'parent, check it with `backtest_numerai_strategy`, then commit your changes to '
+        f'a new git branch inside that directory.'
+    )
+
+
+def _explore_prompt_numerai(strategy_name, strategy_path, leaderboard, obs_line) -> str:
+    own_config = _read_json(strategy_path / 'config.json', {})
+    model_py = _read_text(strategy_path / 'model.py')
+    return (
+        f'`{strategy_name}` was just created at `{strategy_path}`. It is a fresh copy of '
+        f'/opt/template_repo_numerai -- not a clone of any existing strategy -- so there '
+        f'is nothing to improve on. Your job is EXPLORATION: give the population a model '
+        f'that is structurally different from what it already runs.\n\n'
+        f'{obs_line}'
+        f'Its config.json right now: {json.dumps(own_config)}\n'
+        f'Its model.py (the unmodified template):\n```python\n{model_py}\n```\n\n'
+        f'Current leaderboard (strategy name -> score): {json.dumps(leaderboard)}\n\n'
+        f'Changing only config.json is the weakest thing this slot can produce -- every '
+        f'unrevised spawn already gets mechanically seeded knobs for free. Change model.py: '
+        f'a different learner, a target ensemble, a feature-group scheme, a different '
+        f'neutralization, era-wise preprocessing. Check it with '
+        f'`backtest_numerai_strategy`, keep `name` exactly "{strategy_name}" in '
+        f'config.json, and commit your changes to a new git branch inside '
+        f'`{strategy_path}` when done.'
+    )
 
 
 if _DOMAIN.NAME == 'null':
     REVISION_SYSTEM_PROMPT = _build_null_revision_system_prompt()
+elif _DOMAIN.NAME == 'numerai':
+    REVISION_SYSTEM_PROMPT = _build_numerai_revision_system_prompt()
 elif _DOMAIN.NAME == 'forecast':
     REVISION_SYSTEM_PROMPT = _build_forecast_revision_system_prompt()
 elif _DOMAIN.NAME == 'sdex_maker':
@@ -1766,6 +1928,14 @@ def _main_py_digest(strategy_path: Path):
     None means "cannot tell", and every caller treats that as "assume it changed".
     """
     try:
+        if _DOMAIN.NAME == 'numerai':
+            # The genome there is every *.py except main.py; a change to any of them is
+            # the structural change an explore slot is for.
+            h = hashlib.sha256()
+            for p in sorted(strategy_path.glob('*.py')):
+                if p.name != 'main.py':
+                    h.update(p.name.encode() + p.read_bytes())
+            return h.hexdigest()
         return hashlib.sha256((strategy_path / 'main.py').read_bytes()).hexdigest()
     except Exception:
         return None
@@ -1862,6 +2032,20 @@ def _config_only_correction(strategy_path: Path) -> str:
     the correction ever fired, and the correction it eventually got still told it to
     "import a signal module" in a domain that has none.
     """
+    if _DOMAIN.NAME == 'numerai':
+        return (
+            f'You changed config.json and nothing else -- model.py at `{strategy_path}` is '
+            f'still the unmodified template.\n\n'
+            f'This is an EXPLORE slot, and a knob change is the weakest thing it can '
+            f'produce: every unrevised template spawn already gets mechanically seeded '
+            f'knobs for free. Change the model itself in model.py (or a helper module '
+            f'beside it): a target ensemble via data["train_target"], a different learner, '
+            f'a feature-group scheme, a different neutralization. Then re-run '
+            f'`backtest_numerai_strategy`, confirm `status` is "ok", and write the files '
+            f'with `write_file` before you reply.\n\n'
+            f'If you have looked again and are genuinely convinced the config-only change '
+            f'is the better strategy here, say so explicitly and stop.'
+        )
     if _DOMAIN.NAME == 'yield':
         return (
             f'You changed config.json and nothing else -- main.py at `{strategy_path}` is '
@@ -1975,7 +2159,12 @@ def _smoke_test_correction(reason: str) -> str:
         f'Read main.py back with `read_file`, fix whatever the error above points at '
         f'without discarding your actual strategy logic, and write the corrected file. '
         f'This is your last attempt this cycle -- if it fails again the whole revision '
-        f'is discarded and replaced with a mechanical tweak.'
+        f'is discarded and replaced with a mechanical tweak.' + (
+        '\n\nNUMERAI NOTE: in this domain the smoke test also runs your genome -- '
+        'main.py\'s selfcheck calls fit() and predict() from model.py on a few thousand '
+        'rows with a 100s limit, as an unprivileged user. A "genome selfcheck failed" '
+        'reason points at model.py (or a helper it imports), not at main.py: fix it there.'
+        if _DOMAIN.NAME == 'numerai' else '')
     )
 
 
@@ -2775,6 +2964,13 @@ def _compose_revision_messages(strategy_name: str, parent_name: str, parent_scor
         else:
             prompt = _refine_prompt_null(strategy_name, parent_name, strategy_path,
                                          parent_score, leaderboard, price_line)
+    elif _DOMAIN.NAME == 'numerai':
+        if role == ROLE_EXPLORE:
+            prompt = _explore_prompt_numerai(strategy_name, strategy_path, leaderboard,
+                                             price_line)
+        else:
+            prompt = _refine_prompt_numerai(strategy_name, parent_name, strategy_path,
+                                            parent_score, leaderboard, price_line)
     elif _DOMAIN.NAME == 'forecast':
         if role == ROLE_EXPLORE:
             prompt = _explore_prompt_forecast(strategy_name, strategy_path, leaderboard,

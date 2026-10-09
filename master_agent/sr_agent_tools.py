@@ -1,6 +1,7 @@
 import ast
 import json
 import operator
+import os
 import shlex
 import subprocess
 import sys
@@ -242,10 +243,16 @@ def exec(command: str = '', cmd=None, timeout=None) -> str:
             exec_timeout = max(1, min(t, 600))
         except (TypeError, ValueError):
             pass
+    # Lowest CPU priority. The numerai evaluator serializes its own runs on a lock, but a
+    # model fit the agent starts through exec does not take it: on 2026-10-01 such fits
+    # shared the 8 cores with a full evaluation, and a genome whose quick run projected
+    # ~1650s timed out at 1800s. At nice 19 they get only the cores nothing else wants.
+    # Applies to every caller of exec -- git, grep and the rest are idle-bound anyway.
     try:
         result = subprocess.run(
             ['/bin/sh', '-c', command],
             capture_output=True, text=True, timeout=exec_timeout,
+            preexec_fn=lambda: os.nice(19),
         )
         output = result.stdout + result.stderr
         if result.returncode != 0:
@@ -372,6 +379,51 @@ def backtest_forecast_strategy(strategy_path: str, n: int = 2000) -> str:
                 f"decide(feature, history, state, config). Then re-run this tool and "
                 f"check that decide_source is 'main.py:decide' before trusting any result.")
         return json.dumps(result)
+    except Exception as e:
+        return f'error: {type(e).__name__}: {e}'
+
+
+# Per-process memo for backtest_numerai_strategy, keyed by the genome's content hash.
+# A revise session is one process, so this dies with it -- no staleness across sessions,
+# no repeated ~2min quick evaluations within one.
+_NUMERAI_BACKTEST_MEMO = {}
+
+
+def backtest_numerai_strategy(strategy_path: str) -> str:
+    """QUICK evaluation of a numerai strategy, paired against the template genome.
+
+    The numerai-domain analogue of backtest_strategy. Runs the genome's own fit() and
+    predict() through /opt/tools/numerai_engine.py on the quick split (every 28th
+    training era, every 4th selection era) as an unprivileged user, and scores it the
+    way the domain does: per-era CORR and BMC, combined with the live payout multipliers,
+    minus the template's on the same eras. Synchronous and slow (2-5 min depending on
+    the model, plus any wait for the evaluator daemon's current job), which is why it is
+    one call per real change. The result carries projected_full_s and, when that is over
+    the engine's limit, OVER_BUDGET: the evaluator rejects such a genome unrun.
+    Imported lazily for the same reason backtest_strategy is.
+
+    Memoized on the genome's content hash (numerai_engine.genome_hash -- the very hash
+    the evaluator logs and pairs on: every *.py except main.py plus config.json sans
+    `name`). The quick split is deterministic, so an unchanged genome is the same answer
+    it gave before, and a re-call -- after a patch that failed to apply, or re-measuring
+    the baseline of a revision that only touched comments (both burned ~2 min apiece,
+    repeatedly, in the 2026-10-01 revise transcripts) -- returns instantly. Any edit to
+    model.py / config.json / a satellite *.py changes the hash and forces a real run;
+    errors are never cached. Per-process: a fresh revise session starts empty, and the
+    engine's real evaluation still happens once per distinct genome.
+    """
+    try:
+        from numerai_engine import backtest, genome_hash
+        key = genome_hash(strategy_path)
+        cached = _NUMERAI_BACKTEST_MEMO.get(key)
+        if cached is not None:
+            return cached + ('\n(cached: genome hash unchanged since the last call '
+                             '-- no genome file has changed since it ran)')
+        out = json.dumps(backtest(strategy_path))
+        _NUMERAI_BACKTEST_MEMO[key] = out
+        if len(_NUMERAI_BACKTEST_MEMO) > 12:
+            _NUMERAI_BACKTEST_MEMO.pop(next(iter(_NUMERAI_BACKTEST_MEMO)))
+        return out
     except Exception as e:
         return f'error: {type(e).__name__}: {e}'
 
@@ -676,6 +728,7 @@ TOOLS = {
     'get_news_sentiment': get_news_sentiment,
     'backtest_strategy': backtest_strategy,
     'backtest_forecast_strategy': backtest_forecast_strategy,
+    'backtest_numerai_strategy': backtest_numerai_strategy,
     'backtest_yield_strategy': backtest_yield_strategy,
     'backtest_maker_strategy': backtest_maker_strategy,
     'sweep_maker_config': sweep_maker_config,

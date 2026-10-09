@@ -187,7 +187,7 @@ sixth is one the list omits.
      check_smoke_state(raw_state, cfg, obs) -> (ok, detail)
      cleanup_scratch(scratch_name)  -> None
 
-And two groups that are not criteria at all but have to live somewhere:
+And three groups that are not criteria at all but have to live somewhere:
 
 7. FACTS THE REVISION PROMPT MUST NOT RESTATE.
      prompt_facts()                -> dict
@@ -224,6 +224,14 @@ And two groups that are not criteria at all but have to live somewhere:
 
    Omitting it entirely is fine and means "the image's settings are right for me": every
    domain but null does exactly that.
+
+9. ONE COLUMN ON THE LEADERBOARD. OPTIONAL.
+     LEADERBOARD_COLUMN            str             the column header
+     leaderboard_cell(name)        -> str          that strategy's cell
+
+   Read only by leaderboard.py, which shows it in place of sdex's BORROWED column. Display
+   only: it never feeds the ranking, so a domain can put evidence here that it deliberately
+   keeps out of the score (numerai shows its sealed HOLDOUT). Declare both or neither.
 
 
 WHAT IS DELIBERATELY NOT HERE

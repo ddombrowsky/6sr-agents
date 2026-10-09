@@ -65,12 +65,23 @@ import sr_agent_tools  # noqa: E402
 
 MODEL_NICKNAMES = {
     'gpt': 'gpt-oss:120b-cloud',
-    'glm': 'glm-5.2:cloud',
+    'kimi': 'kimi-k3:cloud',
+    'glm': 'glm-5.3-flash:cloud',
     'qwen': 'qwen3.5',
     'buck': 'wonderful_buck_321/sixsr',
     'granite': 'granite4.1:8b',
 }
-MODEL = MODEL_NICKNAMES['gpt']
+# The emperor's model, and ONLY the emperor's: EMPEROR_MODEL, with deliberately NO
+# fallback to MASTER_AGENT_MODEL. That var belongs to master-agent.py, the revision
+# agent monitor.py spawns per cycle. Sharing it coupled the once-a-window self-revision
+# of the system's own code to the per-cycle strategy revisions, so changing one loop's
+# model silently changed the other's -- and the claim that the two files were one
+# selector had already rotted: defaults differed ('kimi' here, 'gpt' there) and 'kimi'
+# is absent from master-agent.py's nickname table. Set EMPEROR_MODEL in v/env.sh;
+# unset, the literal default below applies. create.sh --model writes MASTER_AGENT_MODEL
+# and no longer reaches this file at all. `/model <nick>` in the REPL still overrides
+# it for a session.
+MODEL = MODEL_NICKNAMES.get(os.environ.get('EMPEROR_MODEL', 'kimi'), MODEL_NICKNAMES['kimi'])
 
 
 def _is_cloud_model(model: str) -> bool:

@@ -7,3 +7,11 @@ pandas
 scipy
 stellar-sdk
 aquarius-sdk
+# numerai domain (NUMERAI.md): data download/submission, official scoring, the
+# template genome's learner, parquet reads, and pickled predict() for model uploads.
+numerapi
+numerai-tools
+pyarrow
+lightgbm
+scikit-learn
+cloudpickle
