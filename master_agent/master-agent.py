@@ -3033,6 +3033,10 @@ def revise_strategy(strategy_name: str, parent_name: str, parent_score: str = ''
     messages, role, strategy_path = _compose_revision_messages(
         strategy_name, parent_name, parent_score, leaderboard_json, observation, role)
     print(f'[revise-strategy] {strategy_name} role={role}')
+    # The transcript is the only record of which model did a revision. The nickname is
+    # printed beside the resolved name because an unknown one falls back to gpt silently.
+    print(f'[revise-strategy] model={MODEL} '
+          f'(MASTER_AGENT_MODEL={os.environ.get("MASTER_AGENT_MODEL", "<unset>")})')
 
     # The retry loop. `before` is captured once, outside: the question at every attempt is
     # "has anything changed since the clone was handed to me", not "since the last turn",
