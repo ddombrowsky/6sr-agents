@@ -7,3 +7,5 @@ selftest-logs
 scripts/env.sh
 env.sh
 example-scripts
+numerai_pkl/
+.numerai_pkl_venv/
