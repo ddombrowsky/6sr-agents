@@ -50,6 +50,7 @@ import json
 import os
 import random
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -184,10 +185,104 @@ def score_path(strategy_path, obs):
     if eng is None:
         return None
     try:
-        return eng.score(eng.result(eng.genome_hash(strategy_path)))[0]
+        s = eng.score(eng.result(eng.genome_hash(strategy_path)))[0]
     except Exception as e:
         print(f'could not score {strategy_path}: {e}')
         return None
+    if Path(strategy_path).name in duplicates():
+        return min(s, DUPLICATE_SCORE)
+    return s
+
+
+# ------------------------------------------------------------------- duplicates
+#
+# genome_hash() is identity of code, so a revision that adds a mechanism and ships it
+# default-off is a "new" genome that predicts exactly what its parent does. On
+# 2026-10-12 three of the eight running slots held one model that way (clone_63ee6df001e3
+# and two such revisions of it), and two of the three live slots were queued with it.
+# Dedupe is on numerai_engine.prediction_fingerprint instead: the first holder of a
+# prediction keeps its score, every other tracked strategy predicting the same thing
+# scores DUPLICATE_SCORE -- below anything that ran and differs, above a failed
+# evaluation -- so the rank-cull frees its slot.
+
+DUPLICATE_SCORE = STARTING_SCORE - 50.0
+_DUP_TTL_S = 120
+_dup_cache = {}
+
+
+def _fingerprints(split):
+    """{name: (prediction fingerprint, genome hash, result finished)} for every tracked
+    strategy with an ok `split` result. Cached: monitor scores every tracked strategy
+    each cycle, and each call would otherwise re-hash the whole population."""
+    eng = _engine()
+    if eng is None:
+        return {}
+
+    def mtime(p):
+        try:
+            return p.stat().st_mtime
+        except OSError:
+            return None
+
+    key = (mtime(domain.STATE_FILE), mtime(eng.LIVE_STRATEGY_FILE), mtime(eng.RESULTS_DIR))
+    hit = _dup_cache.get(split)
+    if hit and hit[0] == key and time.time() - hit[1] < _DUP_TTL_S:
+        return hit[2]
+    try:
+        state = json.load(open(domain.STATE_FILE))
+    except Exception:
+        state = {}
+    out = {}
+    for name in state:
+        try:
+            h = eng.genome_hash(domain.STRATEGIES_DIR / name)
+        except Exception:
+            continue
+        res = eng.result(h, split)
+        fp = eng.prediction_fingerprint(res)
+        if fp:
+            out[name] = (fp, h, res.get('finished') or 0.0)
+    _dup_cache[split] = (key, time.time(), out)
+    return out
+
+
+def duplicates():
+    """{name: name of the strategy it duplicates} over the tracked population, on FULL
+    results. Of each group predicting the same thing, the one kept is the live strategy,
+    else a running one, else the earliest evaluated -- so the cull never takes the live
+    model, and a running copy outranks the stopped original it copies."""
+    eng = _engine()
+    if eng is None:
+        return {}
+    try:
+        live = json.load(open(eng.LIVE_STRATEGY_FILE)).get('name')
+    except Exception:
+        live = None
+    try:
+        state = json.load(open(domain.STATE_FILE))
+    except Exception:
+        state = {}
+    groups = {}
+    for name, (fp, _h, finished) in _fingerprints('full').items():
+        groups.setdefault(fp, []).append(
+            (name != live, (state.get(name) or {}).get('status') != 'running', finished,
+             name))
+    out = {}
+    for members in groups.values():
+        if len(members) > 1:
+            members.sort()
+            keep = members[0][-1]
+            out.update({m[-1]: keep for m in members[1:]})
+    return out
+
+
+def twin_of(h, fp, split):
+    """A tracked strategy whose genome is not `h` but whose `split` result has prediction
+    fingerprint `fp`, or None. numerai_engine.backtest's IDENTICAL_PREDICTIONS hint."""
+    for name, (f, gh, _finished) in sorted(_fingerprints(split).items()):
+        if f == fp and gh != h:
+            return name
+    return None
 
 
 def activity_log_path(name):
@@ -214,13 +309,15 @@ def activity(name):
 
 
 def config_signature(state_entry):
-    """The genome hash: two strategies are the same strategy exactly when their model
-    code and config (name aside) are byte-identical."""
+    """What the genome predicts once it has a full result (prediction_fingerprint), else
+    the genome hash: two strategies are the same strategy when they submit the same
+    thing, whatever their code says -- see duplicates()."""
     eng = _engine()
     if eng is None:
         return None
     try:
-        return eng.genome_hash(state_entry['path'])
+        h = eng.genome_hash(state_entry['path'])
+        return eng.prediction_fingerprint(eng.result(h)) or h
     except Exception:
         return None
 
@@ -319,13 +416,20 @@ def live_slate():
         return []
     leader, leader_dir = p
     slate = [{'slot': LEADER_SLOT, 'role': 'leader', 'name': leader, 'dir': str(leader_dir)}]
-    taken = {eng.genome_hash(leader_dir)}
+    # Distinct by prediction, not by code: two genomes that submit the same thing would
+    # spend a slot on a leaderboard line that says nothing new.
+    def submits(h):
+        return eng.prediction_fingerprint(eng.result(h)) or h
+    taken = {submits(eng.genome_hash(leader_dir))}
     try:
         state = json.load(open(domain.STATE_FILE))
     except Exception:
         state = {}
     candidates = []
+    dups = duplicates()
     for name in state:
+        if name in dups:
+            continue
         path = domain.STRATEGIES_DIR / name
         try:
             h = eng.genome_hash(path)
@@ -338,12 +442,12 @@ def live_slate():
     for _score, name, h, path in sorted(candidates, reverse=True):
         if len(slate) > len(RANK_SLOTS):
             break
-        if h in taken:
+        if submits(h) in taken:
             continue
         ok, _why = live_track_record(name, t_min=RANK_SLOT_T_MIN)
         if not ok:
             continue
-        taken.add(h)
+        taken.add(submits(h))
         slate.append({'slot': RANK_SLOTS[len(slate) - 1], 'role': 'rank',
                       'name': name, 'dir': str(path)})
     rh = eng.reference_hash()
@@ -456,6 +560,9 @@ def leaderboard_cell(name):
     adj, live = eng.live_adjustment(h)
     if live and adj:
         cell += f' live {adj:+.4f}/{live["used"]}r'
+    twin = duplicates().get(name)
+    if twin:
+        cell += f' dup={twin}'
     return cell
 
 
@@ -825,6 +932,7 @@ def prompt_facts():
         'payout_target': w.get('target', 'target_ender_60'),
         'eval_timeout_s': eng.EVAL_TIMEOUT_S['full'] if eng else 1800,
         'plausible_corr_ceiling': eng.PLAUSIBLE_CORR_CEILING if eng else 0.10,
+        'duplicate_score': DUPLICATE_SCORE,
         'template_corr': (ref or {}).get('mean_corr'),
         'template_bmc': (ref or {}).get('mean_bmc'),
         'null_baseline': ("the template genome (Numerai's example LightGBM model, which "

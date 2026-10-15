@@ -889,6 +889,26 @@ def paired(res, ref, w=None):
             'corr_diff': float(dc), 'bmc_diff': float(db)}
 
 
+def prediction_fingerprint(res):
+    """-> str | None: identity of what a genome PREDICTS, where genome_hash() is identity
+    of what it IS. Two genomes with different code -- a revision that ships its new
+    mechanism default-off, say -- can predict identically, and to the loop they are one
+    strategy holding two slots (domain_numerai.duplicates).
+
+    Hashed from the per-era CORR and BMC of an ok result, not from the prediction arrays:
+    those are never kept, so this works on every cached result rather than only on ones
+    evaluated from now on. Both metrics are functions of each era's prediction ranks alone
+    (only the order within an era is scored, or submitted), so equal fingerprints mean
+    the same submission, and a monotone rescale cannot dodge it. Per split: a quick
+    fingerprint is never equal to a full one."""
+    if not res or res.get('status') != 'ok' or not res.get('eras'):
+        return None
+    h = hashlib.sha256(str(res.get('split')).encode())
+    for e, c, b in zip(res['eras'], res['corr'], res['bmc']):
+        h.update(f'{e}:{c:.12g}:{b:.12g};'.encode())
+    return h.hexdigest()[:16]
+
+
 def score(res, ref=None):
     """-> (score, why). The number monitor.py ranks on."""
     if res is None:
@@ -914,6 +934,21 @@ def score(res, ref=None):
 
 
 # --------------------------------------------------------------- quick / smoke
+
+def _quick_twin(h, res):
+    """Name of a tracked strategy whose genome's QUICK result predicts exactly what this
+    one does, or None. Fails open: a hint for the revision agent, never a gate."""
+    try:
+        fp = prediction_fingerprint(res)
+        if fp is None:
+            return None
+        if '/opt/master_agent' not in sys.path:
+            sys.path.append('/opt/master_agent')
+        import domain
+        return domain.get('numerai').twin_of(h, fp, 'quick')
+    except Exception:
+        return None
+
 
 def backtest(strategy_dir):
     """Synchronous QUICK evaluation of a strategy directory, paired against the template's
@@ -946,9 +981,15 @@ def backtest(strategy_dir):
     else:
         out['full_evaluation'] = ('queued' if (QUEUE_DIR / f'{h}.json').exists()
                                   else full.get('status') if full else 'not requested')
+    twin = _quick_twin(h, res)
+    if twin:
+        out['IDENTICAL_PREDICTIONS'] = (
+            f'this genome predicts exactly what {twin} already does (same per-era scores '
+            f'to 12 digits). Different code, same submission: once evaluated it is scored '
+            f'as a duplicate and culled. Ship a change that alters the predictions.')
     why = over_budget(res)
     if why:
-        out['OVER_BUDGET'] = (f'{why}. The evaluator rejects this genome without running '
+        out['OVER_BUDGET'] =(f'{why}. The evaluator rejects this genome without running '
                               f'it, and it scores below everything that ran. Make fit() '
                               f'cheaper -- fewer or smaller models, fewer trees -- and '
                               f'backtest again until this warning is gone.')
