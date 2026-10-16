@@ -29,7 +29,7 @@ python3 monitor.py --ensure-recorder
 # otherwise kimi, regardless of what env.sh says. An unknown nickname silently falls back
 # to gpt, so check the first revision transcript if in doubt. Ignored when
 # REVISION_MODE=manual below, since that path never calls the model.
-export MASTER_AGENT_MODEL=${CALLER_MODEL:-kimi}
+export MASTER_AGENT_MODEL=${CALLER_MODEL:-glm}
 
 # Revise by hand through Claude Code instead of the local model: monitor.py dumps the
 # revision prompt to /opt/emperor_logs/pending_revision.md and blocks the whole cycle
