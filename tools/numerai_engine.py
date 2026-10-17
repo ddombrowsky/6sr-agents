@@ -1070,12 +1070,27 @@ def _auth():
     return (pub, sec) if pub and sec else None
 
 
+class NumeraiAPIError(RuntimeError):
+    """The Numerai API gave no answer. numerapi logs a connection, timeout or HTTP error
+    and returns {}, so without this every caller, numerapi's own methods included, fails
+    later with a bare KeyError: 'data'."""
+
+
 def _napi():
     from numerapi import NumerAPI
+
+    class _NumerAPI(NumerAPI):
+        def raw_query(self, query, *args, **kwargs):
+            result = super().raw_query(query, *args, **kwargs)
+            if not isinstance(result, dict) or result.get('data') is None:
+                raise NumeraiAPIError('no data from api-tournament.numer.ai (network or '
+                                      'HTTP error; numerapi logged the cause above)')
+            return result
+
     a = _auth()
     if a is None:
         raise RuntimeError('no Numerai API key in the environment (NUMERAI_MCP_AUTH)')
-    return NumerAPI(public_id=a[0], secret_key=a[1], verbosity='warning')
+    return _NumerAPI(public_id=a[0], secret_key=a[1], verbosity='warning')
 
 
 def key_check(max_age_s=6 * 3600):
@@ -1709,6 +1724,8 @@ def _submission_loop():
                 for r in recs:
                     log(f'submission: {json.dumps(r, default=str)}')
             last_outcome = outcome
+        except NumeraiAPIError as e:
+            log(f'submission skipped this pass: {e}')
         except Exception:
             log('submission error:\n' + traceback.format_exc())
         try:
@@ -1758,6 +1775,8 @@ def _deadline_loop():
     while True:
         try:
             _deadline_check(warned)
+        except NumeraiAPIError as e:
+            log(f'deadline check skipped this pass: {e}')
         except Exception:
             log('deadline check error:\n' + traceback.format_exc())
         time.sleep(SUBMIT_CHECK_EVERY_S)
