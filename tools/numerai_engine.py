@@ -36,6 +36,15 @@ open, so the parent hands it exactly the training eras' targets (run_child) -- t
 mechanism the `live` split uses. Those eras end 13 before SELECT begins, so nothing the
 child is given overlaps a scored era.
 
+EVALUATED == SUBMITTED. Live rows reach predict() as one era, LIVE_ERA, with features
+only, and no benchmark or meta-model predictions exist for them in any cache. So the
+child cannot read bench.npy or meta.npy either (CHILD_UNREADABLE), and held-out rows reach
+predict() under opaque era numbers (PREDICT_ERA_BASE), exactly as live rows do. Until
+SPLIT_VERSION 3 every top genome added a benchmark column it looked up by era number;
+the lookup found nothing live, so the model scored was not the model submitted.
+fit() may still use benchmark columns for its own training rows (data["train_bench"]),
+which the live fit has too.
+
 Until 2026-10-02 (SPLIT_VERSION 1) the full split trained on every 4th era of 1..574 and
 ranked on every 2nd era of 588..1000, with HOLDOUT 1014..1226. Across 44 evaluated
 genomes SELECT advantage predicted HOLDOUT advantage at Spearman +0.26 overall and -0.05
@@ -49,8 +58,12 @@ the window moved instead. See NUMERAI.md.
 THE SCORE
 =========
 Per SELECT era, metric = CORR_MULT * CORR + MMC_MULT * BMC, with the multipliers read
-from the live round's payout config (BMC against Numerai's v53_lgbm_ender60 benchmark is
-the offline stand-in for MMC). The genome's per-era metric minus the REFERENCE genome's
+from the live round's payout config. BMC -- the offline stand-in for MMC, since SELECT
+has no meta-model data -- is contribution beyond BOTH v5.3 benchmark models jointly
+(BMC_BENCHMARKS), not beyond one. On HOLDOUT, eras 1134-1226, Numerai's meta model
+exists, so HOLDOUT results also carry real MMC, and the promotion gate
+(domain_numerai.live_track_record, via holdout_paired) uses CORR_MULT * CORR + MMC_MULT *
+MMC: the paid metric. The genome's per-era metric minus the REFERENCE genome's
 (the template, pinned on first evaluation) is the paired difference d. Phase 0 measured
 that a paired difference is 2-3x less noisy than an absolute score, and that consecutive
 eras are strongly autocorrelated, so SE(d) uses an autocorrelation-corrected effective
@@ -84,10 +97,13 @@ DATA_DIR = Path(os.environ.get('NUMERAI_DATA_DIR', '/opt/numerai_data'))
 CACHE_DIR = DATA_DIR / 'cache' / 'v5.3_medium'
 GENOMES_DIR = DATA_DIR / 'genomes'
 QUEUE_DIR = DATA_DIR / 'queue'
-# A score is only comparable with scores from the same SPLITS layout, so each layout
-# caches into its own directory. Bump SPLIT_VERSION whenever a full or quick range
-# changes. Older directories are left in place as the record of what they measured.
-SPLIT_VERSION = 2
+# A score is only comparable with scores from the same SPLITS layout and the same metric,
+# so each caches into its own directory. Bump SPLIT_VERSION whenever a full or quick range,
+# the per-era metric, or what the child may see changes. Older directories are left in
+# place as the record of what they measured. v3 (2026-10-17): BMC against both benchmark
+# columns jointly, MMC on HOLDOUT, and predict() blind to the benchmark and meta files
+# (NUMERAI.md "Scoring what we submit").
+SPLIT_VERSION = 3
 LEGACY_RESULTS_DIR = DATA_DIR / 'results'
 RESULTS_DIR = DATA_DIR / f'results_v{SPLIT_VERSION}'
 HEAVY_LOCK = DATA_DIR / '.heavy.lock'
@@ -109,6 +125,11 @@ STRATEGIES_DIR = Path(os.environ.get('NUMERAI_STRATEGIES_DIR', '/opt/strategies'
 MODEL_SLOT = os.environ.get('NUMERAI_MODEL_SLOT', '6sr_evolved')
 LIVE_UID = 65000            # not `nobody`: see run_child
 LIVE_ERA = 9999             # the era number predict() sees for live rows
+# The era numbers predict() sees for held-out rows: PREDICT_ERA_BASE + 0, 1, 2 ... in era
+# order. Opaque, like LIVE_ERA, so nothing keyed by era number -- a lookup into the
+# benchmark or meta-model columns, say -- can work in evaluation when it cannot work live.
+# Only the grouping into eras means anything.
+PREDICT_ERA_BASE = 10000
 # Staked slots must upload before closeStakingTime, about an hour after the round opens.
 # The submission thread checks this often so a round is seen within a minute of opening.
 SUBMIT_CHECK_EVERY_S = 60
@@ -126,7 +147,17 @@ FORBIDDEN_SCOPES = ('stake', 'web3_staking')
 
 REFERENCE_REQUESTER = '__reference__'
 SMOKE_PREFIX = 'smoketest_'     # monitor.main_py_is_sane's scratch-run names
-BMC_BENCHMARK = 'v53_lgbm_ender60'
+# BMC is contribution beyond ALL of these jointly: the prediction is orthogonalized against
+# their span, not against one of them. Scored against ender60 alone, the search's top
+# genomes mixed in ender20 (~0.82 aligned with ender60) and stripped ender60's span from
+# the blend, which credited part of ender20 as "contribution". Against both, either
+# benchmark submitted as is scores exactly 0.
+BMC_BENCHMARKS = ('v53_lgbm_ender20', 'v53_lgbm_ender60')
+# Files the child may not read: benchmark and meta-model predictions exist for the eras we
+# score but not for live rows, so a genome that used them at predict time was scored on a
+# model it never submitted. fit() gets the benchmark columns for its own training rows
+# through data["train_bench"] instead (run_child hands them over).
+CHILD_UNREADABLE = ('targets.npy', 'bench.npy', 'meta.npy')
 
 # (first, last, step) era ranges. `train` may run past 574 into the validation cache.
 SPLITS = {
@@ -385,11 +416,15 @@ def pin_reference():
     if h:
         return h
     # A new SPLIT_VERSION keeps the same reference GENOME: only its scores are redone.
-    old = _read_json(LEGACY_RESULTS_DIR / 'reference.json')
-    if old and old.get('hash') and (GENOMES_DIR / old['hash']).exists():
-        _write_json(REFERENCE_FILE, {**old, 'carried_from': str(LEGACY_RESULTS_DIR),
-                                     'carried': time.time()})
-        return old['hash']
+    # Newest previous version first.
+    prev = [DATA_DIR / f'results_v{v}' for v in range(SPLIT_VERSION - 1, 1, -1)]
+    for d in prev + [LEGACY_RESULTS_DIR]:
+        old = _read_json(d / 'reference.json')
+        if old and old.get('hash') and (GENOMES_DIR / old['hash']).exists():
+            old = {k: v for k, v in old.items() if k not in ('carried_from', 'carried')}
+            _write_json(REFERENCE_FILE, {**old, 'carried_from': str(d),
+                                         'carried': time.time()})
+            return old['hash']
     if not (TEMPLATE_DIR / 'model.py').exists():
         return None
     h = snapshot(TEMPLATE_DIR)
@@ -520,15 +555,27 @@ def child_main(genome_dir, split, out_dir):
     Tkeep = Tall[keep]
     y = np.ascontiguousarray(Tkeep[:, targets.index(tname)])
     del Tall
+    bench_names = list(m['splits']['train'].get('bench_cols') or [])
+    # The training rows' benchmark columns, from the parent (bench.npy is unreadable here).
+    Bkeep = (np.load(out / 'train_bench.npy')[keep] if (out / 'train_bench.npy').exists()
+             else None)
 
     def train_target(name):
         """Any cached target for exactly the training rows fit() was given (NaN where
         that target has not resolved)."""
         return np.ascontiguousarray(Tkeep[:, targets.index(name)])
+
+    def train_bench(name):
+        """A Numerai benchmark model's predictions for exactly the training rows fit() was
+        given (NaN where absent). Training rows only: predict() never gets these."""
+        if Bkeep is None:
+            raise ValueError('no benchmark columns were handed to this run')
+        return np.ascontiguousarray(Bkeep[:, bench_names.index(name)])
     parts = {'live': None} if split == 'live' else _split_eras(split)[1]
 
     data = {'feature_names': m['features'], 'target_names': targets,
-            'train_target': train_target}
+            'train_target': train_target, 'bench_names': bench_names,
+            'train_bench': train_bench}
 
     sys.path.insert(0, str(genome_dir))
     model_mod = importlib.import_module('model')
@@ -562,7 +609,7 @@ def child_main(genome_dir, split, out_dir):
     for part, wanted in parts.items():
         t1 = time.time()
         prow = _rows_for(VE, wanted)
-        pred = predict(model, np.asarray(VX[prow]), VE[prow], cfg)
+        pred = predict(model, np.asarray(VX[prow]), _opaque_eras(VE[prow]), cfg)
         pred = np.asarray(pred, dtype=np.float32).reshape(-1)
         if pred.shape[0] != prow.shape[0]:
             raise ValueError(f'predict() returned {pred.shape[0]} values for '
@@ -571,6 +618,13 @@ def child_main(genome_dir, split, out_dir):
         timings[f'predict_{part}_s'] = round(time.time() - t1)
         print(f'predicted {part}: {len(prow)} rows in {time.time() - t1:.0f}s', flush=True)
     _write_json(out / 'done.json', timings)
+
+
+def _opaque_eras(eras):
+    """The era labels predict() sees for held-out rows: same grouping, numbers that exist
+    in no cache (PREDICT_ERA_BASE)."""
+    _, inv = np.unique(eras, return_inverse=True)
+    return (PREDICT_ERA_BASE + inv).astype(eras.dtype)
 
 
 def _save_model(model, path):
@@ -635,14 +689,19 @@ def _drop_privileges(uid=65534):
 
 
 def protect_targets():
-    """Held-out targets readable by their owner and root only -- never by `nobody`.
-    Training targets stay readable: fit() needs them."""
-    p = CACHE_DIR / 'validation' / 'targets.npy'
-    try:
-        if p.exists() and (p.stat().st_mode & 0o077):
-            os.chmod(p, 0o600)
-    except Exception as e:
-        log(f'could not protect {p}: {e}')
+    """Held-out targets readable by their owner and root only -- never by `nobody` -- and
+    the benchmark and meta-model columns likewise, in both caches (CHILD_UNREADABLE).
+    Training targets stay readable: fit() needs them. fit() gets its training rows'
+    benchmark columns from run_child instead."""
+    paths = [CACHE_DIR / 'validation' / 'targets.npy']
+    paths += [CACHE_DIR / part / f for part in ('train', 'validation')
+              for f in CHILD_UNREADABLE if f != 'targets.npy']
+    for p in paths:
+        try:
+            if p.exists() and (p.stat().st_mode & 0o077):
+                os.chmod(p, 0o600)
+        except Exception as e:
+            log(f'could not protect {p}: {e}')
 
 
 def run_child(h, split, live_X=None, save_model=False, model_path=None):
@@ -669,10 +728,16 @@ def run_child(h, split, live_X=None, save_model=False, model_path=None):
     out = Path(tempfile.mkdtemp(prefix=f'eval_{h}_{split}_'))
     uid = LIVE_UID if split == 'live' else 65534
     # A predict-only run trains on nothing, so it is handed no targets at all.
-    _, vrows = _train_rows(split) if model_path is None else (None, ())
+    none = np.empty(0, dtype=np.int64)
+    trows, vrows = _train_rows(split) if model_path is None else (none, none)
     if len(vrows):
         VT = np.load(CACHE_DIR / 'validation' / 'targets.npy', mmap_mode='r')
         np.save(out / 'val_targets.npy', np.asarray(VT[vrows]))
+    if len(trows) or len(vrows):
+        # Benchmark columns for the training rows only, in child_main's row order.
+        np.save(out / 'train_bench.npy', np.concatenate([
+            np.asarray(np.load(CACHE_DIR / part / 'bench.npy', mmap_mode='r')[rows])
+            for part, rows in (('train', trows), ('validation', vrows))]))
     if split == 'live':
         if live_X is not None:
             np.save(out / 'live_X.npy', live_X)
@@ -737,43 +802,71 @@ def _fast_corr(pred, target):
     return float(np.corrcoef(p, t)[0, 1])
 
 
+def _gauss_rank(x):
+    from scipy.stats import norm, rankdata
+    return norm.ppf((rankdata(x, method='average') - 0.5) / len(x))
+
+
+def _contribution(p, refs, t):
+    """numerai_tools.scoring.correlation_contribution generalized to several reference
+    columns: tie-kept rank and gaussianize the prediction and each column of `refs`
+    (n, k), orthogonalize the prediction against their joint span, and dot with the
+    centered target (bins x4, as numerai_tools does) over n. With k = 1 it is exactly
+    correlation_contribution, which is what Numerai's BMC and MMC are."""
+    P = _gauss_rank(p)
+    R = np.column_stack([_gauss_rank(refs[:, j]) for j in range(refs.shape[1])])
+    coef, *_ = np.linalg.lstsq(R, P, rcond=None)
+    resid = P - R @ coef
+    tt = t * 4 if ((t >= 0).all() and (t <= 1).all()) else t
+    tt = tt - tt.mean()
+    return float(resid @ tt / len(tt))
+
+
 def score_part(pred, wanted):
-    """Per-era CORR and BMC of `pred` over the validation rows of eras `wanted`.
-    -> (eras, corr, bmc, problems)."""
-    import pandas as pd
-    from numerai_tools.scoring import correlation_contribution
+    """Per-era CORR, BMC and MMC of `pred` over the validation rows of eras `wanted`.
+    BMC is contribution beyond every BMC_BENCHMARKS column jointly. MMC is contribution
+    beyond Numerai's meta model, None in eras without one (it exists only for 1133-1226,
+    i.e. HOLDOUT). -> (eras, corr, bmc, mmc, problems)."""
     va = CACHE_DIR / 'validation'
     m = manifest()
     VE = np.asarray(np.load(va / 'era.npy', mmap_mode='r'))
     rows = _rows_for(VE, wanted)
     VT = np.asarray(np.load(va / 'targets.npy', mmap_mode='r')[rows, 0], dtype=np.float64)
-    b_idx = m['splits']['validation']['bench_cols'].index(BMC_BENCHMARK)
-    VB = np.asarray(np.load(va / 'bench.npy', mmap_mode='r')[rows, b_idx], dtype=np.float64)
+    cols = m['splits']['validation']['bench_cols']
+    b_idx = [cols.index(c) for c in BMC_BENCHMARKS]
+    VB = np.asarray(np.load(va / 'bench.npy', mmap_mode='r')[rows][:, b_idx],
+                    dtype=np.float64)
+    VM = np.asarray(np.load(va / 'meta.npy', mmap_mode='r')[rows], dtype=np.float64)
     eras_of = VE[rows]
     problems = []
     if not np.isfinite(pred).all():
         problems.append(f'{int((~np.isfinite(pred)).sum())} non-finite predictions')
         pred = np.nan_to_num(pred, nan=0.5, posinf=1.0, neginf=0.0)
-    out_eras, corr, bmc, flat = [], [], [], 0
+    out_eras, corr, bmc, mmc, flat = [], [], [], [], 0
     for era in np.unique(eras_of):
-        sel = (eras_of == era) & ~np.isnan(VT)
+        sel = (eras_of == era) & ~np.isnan(VT) & np.isfinite(VB).all(axis=1)
         if sel.sum() < 100:
             continue
-        p, t, b = pred[sel], VT[sel], VB[sel]
+        p, t = pred[sel], VT[sel]
+        has_meta = np.isfinite(VM[sel])
+        mm = None
         if np.std(p) == 0:
             flat += 1
             c = bm = 0.0
+            if has_meta.sum() >= 100:
+                mm = 0.0
         else:
             c = _fast_corr(p, t)
-            bm = float(correlation_contribution(
-                pd.DataFrame({'prediction': p}), pd.Series(b, name='benchmark'),
-                pd.Series(t, name='target'))['prediction'])
+            bm = _contribution(p, VB[sel], t)
+            if has_meta.sum() >= 100:
+                mm = _contribution(p[has_meta], VM[sel][has_meta, None], t[has_meta])
         out_eras.append(int(era))
         corr.append(c)
         bmc.append(bm)
+        mmc.append(mm)
     if flat:
         problems.append(f'constant predictions in {flat} of {len(out_eras)} eras')
-    return out_eras, corr, bmc, problems
+    return out_eras, corr, bmc, mmc, problems
 
 
 def evaluate(h, split='full'):
@@ -822,11 +915,15 @@ def _evaluate_locked(h, split):
             problems_all = []
             for part, wanted in parts.items():
                 pred = np.load(out / f'pred_{part}.npy')
-                eras, corr, bmc, problems = score_part(pred, wanted)
+                eras, corr, bmc, mmc, problems = score_part(pred, wanted)
                 problems_all += [f'{part}: {p}' for p in problems]
                 block = {'eras': eras, 'corr': corr, 'bmc': bmc,
                          'mean_corr': float(np.mean(corr)) if corr else None,
                          'mean_bmc': float(np.mean(bmc)) if bmc else None}
+                got = [x for x in mmc if x is not None]
+                if got:
+                    block['mmc'] = mmc
+                    block['mean_mmc'] = float(np.mean(got))
                 if part == 'holdout':
                     _write_json(holdout_path(h), {'hash': h, **block})
                 else:
@@ -864,29 +961,42 @@ def _neff_se(d, max_lag=7):
     return float(n_eff), float(np.std(d) / np.sqrt(n_eff))
 
 
-def paired(res, ref, w=None):
+def paired(res, ref, w=None, contrib='bmc'):
     """Paired per-era comparison of a result against the reference's, on the payout
-    metric. -> dict, or None if either is unusable."""
+    metric CORR_MULT * CORR + MMC_MULT * <contrib>, where contrib is 'bmc' (SELECT, the
+    ranking) or 'mmc' (HOLDOUT, the promotion gate; holdout_paired). Eras where either
+    side has no value for contrib are left out. -> dict, or None if either is unusable."""
     if not res or not ref or res.get('status') != 'ok' or ref.get('status') != 'ok':
         return None
+    if contrib not in res or contrib not in ref:
+        return None
     w = w or weights()
-    a = {e: w['corr'] * c + w['mmc'] * b
-         for e, c, b in zip(res['eras'], res['corr'], res['bmc'])}
-    r = {e: w['corr'] * c + w['mmc'] * b
-         for e, c, b in zip(ref['eras'], ref['corr'], ref['bmc'])}
+
+    def per_era(x):
+        return {e: (c, b) for e, c, b in zip(x['eras'], x['corr'], x[contrib])
+                if b is not None}
+    a, r = per_era(res), per_era(ref)
     common = sorted(set(a) & set(r))
     if len(common) < 5:
         return None
-    d = np.array([a[e] - r[e] for e in common])
-    dc = np.mean([c for e, c in zip(res['eras'], res['corr']) if e in r]) - \
-        np.mean([c for e, c in zip(ref['eras'], ref['corr']) if e in a])
-    db = np.mean([b for e, b in zip(res['eras'], res['bmc']) if e in r]) - \
-        np.mean([b for e, b in zip(ref['eras'], ref['bmc']) if e in a])
+    metric = lambda cb: w['corr'] * cb[0] + w['mmc'] * cb[1]
+    d = np.array([metric(a[e]) - metric(r[e]) for e in common])
+    dc = np.mean([a[e][0] - r[e][0] for e in common])
+    db = np.mean([a[e][1] - r[e][1] for e in common])
     n_eff, se = _neff_se(d)
     mean = float(d.mean())
     return {'eras': len(common), 'mean_diff': mean, 'se': se, 'n_eff': round(n_eff),
             't': (mean / se) if se else 0.0, 'lcb': mean - se,
-            'corr_diff': float(dc), 'bmc_diff': float(db)}
+            'corr_diff': float(dc), f'{contrib}_diff': float(db)}
+
+
+def holdout_paired(hold, ref_hold):
+    """The promotion gate's comparison: paired() on the sealed HOLDOUT with real MMC
+    against Numerai's meta model in place of BMC. None without MMC on both sides -- a
+    result cached before SPLIT_VERSION 3 has none, and the gate fails closed."""
+    if not hold or not ref_hold:
+        return None
+    return paired({**hold, 'status': 'ok'}, {**ref_hold, 'status': 'ok'}, contrib='mmc')
 
 
 def prediction_fingerprint(res):

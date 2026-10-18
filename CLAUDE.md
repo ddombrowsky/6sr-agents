@@ -222,14 +222,19 @@ Everything that *is* about a specific way of making money sits behind one module
   in a child process run as `nobody`, which cannot read the chmod-0600 held-out targets.
   Score is a cache lookup by genome hash: a lower confidence bound on the paired per-era
   difference from the pinned template genome of `3·CORR + 15·BMC` (the live round's
-  payout multipliers, re-read daily) on SELECT eras; HOLDOUT is sealed. main.py only runs
+  payout multipliers, re-read daily) on SELECT eras, BMC being contribution beyond both
+  v5.3 benchmarks jointly; HOLDOUT is sealed and scored on real MMC against the meta
+  model. Since `SPLIT_VERSION` 3 the child cannot read `bench.npy`/`meta.npy` and
+  `predict()` sees opaque era numbers, so what is scored is what gets submitted (NUMERAI.md
+  "Scoring what we submit"). Strategy processes import the engine at start: restart them
+  after deploying an engine change, or they keep reading the old results dir. main.py only runs
   a selfcheck (what the smoke test checks) and queues its genome. Data cache and results
   live in `/opt/numerai_data/`. "Live" means the daemon submits `live_slate()` once per
   round (unstaked, each genome trained on every 8th era of all resolved data, as a
   separate uid): the promoted leader to `6sr_evolved`, the next two genomes that clear
   the same bar to `6sr_evolved_2/_3`, and the pinned template to `6sr_template` as a live
   baseline. Every slot stops with the leader's `live.flag`. Promotion requires beating the
-  template on the sealed HOLDOUT (`live_track_record`, t ≥ 1.3); the money cap is the API
+  template on the sealed HOLDOUT on CORR + MMC (`live_track_record`, t ≥ 1.3); the money cap is the API
   key (`NUMERAI_MCP_AUTH` in `v/env.sh`), refused if it has any staking scope. Monitor's
   action-count promotion bars are domain-overridable (`MIN_LIVE_TRADES`,
   `MIN_LIVE_AGE_S`). Read `NUMERAI.md` first.

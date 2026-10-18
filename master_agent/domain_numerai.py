@@ -17,14 +17,15 @@ it, the same relationship domain_forecast.py has to forecast_engine.py.
     buys nothing. Not evaluated yet = STARTING_SCORE.
   * The score is a lower confidence bound on the paired per-era difference, against the
     pinned template genome, of CORR_MULT * CORR + MMC_MULT * BMC on the SELECT eras --
-    the live round's payout multipliers, with BMC standing in for MMC -- plus, for a
+    the live round's payout multipliers, with BMC (contribution beyond both v5.3
+    benchmark models jointly) standing in for MMC -- plus, for a
     genome that has been submitted, a slowly-accumulating live term from Numerai's own
     scores, paired against the template slot (numerai_engine.live_adjustment; exactly 0
     for a genome never submitted). See the engine docstring and paired_scores.md.
   * HOLDOUT (the most recent validation eras) is scored at evaluation time but written
-    to a separate file. Nothing ranks on it; report_experiments() prints it only as an
-    aggregate overfitting meter, and it is the bar a strategy will have to clear for
-    promotion in Phase 2.
+    to a separate file, with real MMC against Numerai's meta model (which exists only
+    for those eras). Nothing ranks on it; report_experiments() prints it only as an
+    aggregate overfitting meter, and CORR + MMC there is the promotion bar.
 
 ACTIVITY
 ========
@@ -39,8 +40,8 @@ Promotion (monitor.py's usual path) makes a strategy "live"; the evaluator daemo
 submits live_slate() once per round: the leader to `6sr_evolved`, the next two genomes
 that clear the same bar to `6sr_evolved_2/_3`, and the pinned template to `6sr_template`
 as a live baseline -- each trained on every 8th era of all resolved data. The bar is
-live_track_record(): beating the template on the sealed HOLDOUT by HOLDOUT_T_MIN
-standard errors. No money moves: the API key is refused if it has any staking scope.
+live_track_record(): beating the template on the sealed HOLDOUT, on CORR + MMC, by
+HOLDOUT_T_MIN standard errors. No money moves: the API key is refused if it has any staking scope.
 live_enabled() honours domain.live_switch() like every other domain, and every slot
 stops with the leader's live.flag.
 
@@ -374,7 +375,8 @@ MIN_LIVE_TRADES = 1
 MIN_LIVE_AGE_S = 0
 
 # The promotion bar on the sealed HOLDOUT: the genome must beat the template there, on
-# the same paired payout metric, by at least this many standard errors. It was 2.0 on
+# the paired payout metric with real MMC in place of BMC (SPLIT_VERSION 3: HOLDOUT is the
+# only span with meta-model data), by at least this many standard errors. It was 2.0 on
 # SPLIT_VERSION 1's 213-era HOLDOUT (n_eff ~35), where t=2 meant a lead of ~+0.066. v2's
 # HOLDOUT is 93 eras (n_eff 13-24, SE 0.02-0.07, typically ~0.05), so SE is ~1.5x wider
 # and the same t would demand a lead half again as big. The bars are scaled by
@@ -503,8 +505,8 @@ def _holdout(eng, name):
     sel = eng.paired(eng.result(h), eng.result(rh))
     hold = eng._read_json(eng.holdout_path(h))
     ref_hold = eng._read_json(eng.holdout_path(rh))
-    hp = eng.paired({**hold, 'status': 'ok'}, {**ref_hold, 'status': 'ok'}) \
-        if hold and ref_hold else None
+    # On HOLDOUT the comparison uses real MMC against Numerai's meta model, the paid metric.
+    hp = eng.holdout_paired(hold, ref_hold)
     return h, rh, sel, hp
 
 
@@ -524,12 +526,12 @@ def live_track_record(name, t_min=HOLDOUT_T_MIN):
     if not sel or sel['lcb'] <= 0:
         return False, 'does not beat the template on SELECT'
     if not hp:
-        return False, 'no HOLDOUT evaluation for this genome'
+        return False, 'no HOLDOUT evaluation with MMC for this genome'
     if hp['t'] < t_min:
-        return False, (f'HOLDOUT advantage {hp["mean_diff"]:+.4f} is only t={hp["t"]:.1f} '
-                       f'(need {t_min})')
-    return True, (f'HOLDOUT {hp["mean_diff"]:+.4f} vs template, t={hp["t"]:.1f} over '
-                  f'{hp["eras"]} eras')
+        return False, (f'HOLDOUT advantage {hp["mean_diff"]:+.4f} (CORR+MMC) is only '
+                       f't={hp["t"]:.1f} (need {t_min})')
+    return True, (f'HOLDOUT {hp["mean_diff"]:+.4f} (CORR+MMC) vs template, t={hp["t"]:.1f} '
+                  f'over {hp["eras"]} eras, dMMC {hp["mmc_diff"]:+.4f}')
 
 
 # leaderboard.py's domain column (domain.py group 9): the HOLDOUT paired advantage over
@@ -811,7 +813,7 @@ def report_experiments():
         hold = eng._read_json(eng.holdout_path(res['hash']))
         if not sp or not hold or sp['lcb'] <= 0:
             continue
-        hp = eng.paired({**hold, 'status': 'ok'}, {**ref_hold, 'status': 'ok'})
+        hp = eng.holdout_paired(hold, ref_hold)
         if hp:
             sel_diffs.append(sp['mean_diff'])
             hold_diffs.append(hp['mean_diff'])

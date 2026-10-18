@@ -645,6 +645,54 @@ the V1 trap from Phase 0, played out by the whole population.
   `time.time()` does not). Rejected results are cached, so the false ones were deleted
   and requeued.
 
+## Scoring what we submit: SPLIT_VERSION 3 (2026-10-17)
+
+**Why.** Live MMC was negative in almost every round while the leader's offline BMC was
++0.0106 on SELECT and +0.0076 on HOLDOUT. Two causes, both in the scoring rather than in
+the models:
+
+1. **The evaluated model was not the submitted one.** The leader and every one of the
+   top 15 genomes had `donors_pre: [{col: v53_lgbm_ender20, w: 1.2}]`: add 1.2× the
+   gaussianized `ender20` benchmark column, looked up by era number in
+   `cache/*/validation/bench.npy`, before the strip stages. Live rows come in as era
+   9999, which that file does not have, so live the donor was silently skipped (the
+   genome's own comment says so). Offline numbers described a model we never submitted.
+2. **BMC against one column was gameable.** The strips remove `ender60`'s span, and the
+   donor mixes in `ender20`, which is ~0.82 aligned with it. On its own `ender20` scores
+   ≈0 BMC against `ender60` (−0.0004 over 10 HOLDOUT eras), so the credit came from the
+   donor and strips together. None of it is contribution the meta model lacks.
+
+**What changed** (`numerai_engine.py`, `SPLIT_VERSION = 3`, results in `results_v3/`):
+
+- `predict()` is blind to everything live rows lack. `bench.npy` and `meta.npy` join the
+  validation targets as unreadable from the child (`CHILD_UNREADABLE`, enforced by
+  `protect_targets`), and held-out rows reach `predict()` under opaque era numbers
+  (`PREDICT_ERA_BASE` + 0, 1, …), as live rows do under `LIVE_ERA`. `fit()` can still use
+  the benchmark columns for its own training rows through `data["train_bench"](name)`.
+  The parent hands those over in `train_bench.npy`, and the live fit gets them the same way.
+- BMC is contribution beyond **both** v5.3 benchmarks jointly (`BMC_BENCHMARKS`,
+  `_contribution`: orthogonalize against their span). With one column it is
+  bit-for-bit `numerai_tools.correlation_contribution` (checked: |diff| 3e-18). Either
+  benchmark submitted as is now scores exactly 0.
+- HOLDOUT results carry **real MMC** against `meta_model.parquet`, which covers eras
+  1133–1226, i.e. all of HOLDOUT. The promotion gate (`live_track_record`, the
+  leaderboard column and the overfitting meter, all through `holdout_paired`) now
+  compares `3·CORR + 15·MMC` with the template. SELECT still ranks on BMC: it has no
+  meta-model data, and the gate stays a single test rather than a search. The t bars
+  are unchanged (1.3 / 0.7) until a v3 population shows how wide the MMC SE is.
+- The revision prompt says all of the above and points at what pays MMC: less common
+  targets, neutralization, learners and feature subsets unlike LightGBM.
+
+Measured once on HOLDOUT, for scale: the `ender20` / `ender60` columns themselves score
+CORR +0.026 / +0.031 and MMC **+0.008 / +0.013**. So over those eras the meta model was
+weaker than the benchmarks, and the template should clear HOLDOUT MMC > 0 too. The gate
+compares against it, not against zero.
+
+**Not done.** A wider benchmark set exists only in v6.0, whose
+`validation_benchmark_models.parquet` probably holds many more models (not yet checked). Using it means
+rebuilding the cache on v6.0's features, which is a migration, not a scoring change.
+The live term still pairs live corr60/mmc60 against the template, unchanged.
+
 ## Future: a Signals domain (idea, 2026-10-02)
 
 Classic is obfuscated by design: the ids are stand-ins Numerai never maps to stocks (and,
