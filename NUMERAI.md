@@ -695,6 +695,11 @@ The live term still pairs live corr60/mmc60 against the template, unchanged.
 
 ## Future: a Signals domain (idea, 2026-10-02)
 
+**Scoped in `SIGNALS.md` (2026-10-22)**, which supersedes the sketch below. The main
+change: Signals v3.1 now ships its own 1,040-feature matrix, so no price pipeline is
+needed. The design problem becomes keeping outside information separate from a better fit
+over Numerai's features.
+
 Classic is obfuscated by design: the ids are stand-ins Numerai never maps to stocks (and,
 as far as we know, are not stable across eras), the features are binned and anonymised,
 and the targets are factor-neutralised forward returns. You cannot learn which stocks a
