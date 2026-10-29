@@ -66,6 +66,118 @@ permanently inert), running on claudio:
 - The operator borrows AQUA (XOXNO) and manages that loan by hand. Nothing here reads or
   touches it.
 
+## Direction (agreed 2026-10-29)
+
+The goal: run the live bot to gather data without losing money, then use that data in a
+Numerai-style trainer for re-centring strategies. **The live bot and the trained
+strategies stay unlinked for now. This is research.**
+
+**What each part is for:**
+
+- **The training data is public, not the bot's own record.** The pool's full event stream
+  (every trade, every `pool_state` with its active liquidity, every position change, and
+  the 12-hourly `set_rewards_config` reward rate since 2026-10-06) is enough to simulate any
+  re-centring policy, now that the reward rule is known exactly. One input is not in the
+  event stream: the total reward weight, `working_supply`. Its history has to be estimated
+  (today it is about 1.5× the pool's active liquidity, the average boost); from now on the
+  recorder captures it every 5 minutes.
+- **The live bot calibrates the simulator.** One bot running one configuration is a single
+  trajectory of a single policy, so it can't score others. What it can measure, and the
+  simulator can't, is where reality differs from the model:
+  1. `actual / model` accrual for a small unboosted range (the recorder report);
+  2. execution: deposit and withdrawal slippage, failed transactions, gas;
+  3. re-centre latency: how long the range really sits out before it moves.
+
+  Those become the simulator's correction factors.
+- **The simulator reuses the live manager's code.** It calls
+  `aqua_lp_manager.centred_range` and `size_range` rather than reimplementing them, so a
+  policy the trainer likes describes something the live bot can actually run.
+
+**Risk while it runs (corrected by the backtest below).** The exposure isn't the $40 range.
+It is every token the manager is allowed to use. With the AQUA borrowed the book starts
+flat. Each exit downwards turns the range's USDC into AQUA, and the next range spends more
+of the wallet's USDC, so a falling price converts **all USDC above `wallet_keep_usdc`** into
+AQUA. Each exit upwards does the same to the AQUA above `wallet_keep_aqua`, making the book
+short against the loan. At the defaults (`wallet_keep_usdc=5`, `wallet_keep_aqua=0`), that's
+about $88 that can go long and $50 that can go short. Cap it before going live: set the
+keep values so that only the amount you're willing to have converted is usable.
+
+**Cautions for the trainer:**
+
+- **The regime is young.** On 2026-10-29 the in-range rule had been live for 23 days, about
+  46 reward periods. Walk-forward eras would be short and highly correlated, which is where
+  a trainer finds noise. If the reward mechanics change again, as they did on 2026-10-06,
+  trained strategies describe a game that no longer exists.
+- **The kill criterion is set before the trainer is built** (YIELD.md §5: a criterion has to
+  block something to mean anything). Build the trainer only if, after 1–2 weeks live:
+  1. live `actual / model` accrual is within ±10%, **and**
+  2. the best simulated re-centring policy beats doing nothing after all costs over the
+     post-upgrade window, with the simulator corrected by the live numbers.
+
+  If either fails, stop at the measurement.
+
+**Sequence:**
+1. Re-centring backtest over the post-upgrade window (below), for a prior.
+2. Start the live bot.
+3. After 1–2 weeks, check the calibration against the kill criterion.
+4. Only then build the trainer on the simulator, with the live corrections.
+
+## Re-centring backtest under the current rule (2026-10-29, `aqua_lp/recenter.py`)
+
+The live manager's policy (its own `centred_range` / `size_range`) runs on replayed pool
+trades:
+- **Rewards** use the contract's formula, `tps × L / (working_supply + L)`, in range only,
+  with tps from every `set_rewards_config`.
+- **The one estimated input:** `working_supply` is taken as 1.5× the pool's active
+  liquidity, the ratio measured live on 2026-10-29; 1.2 and 2.0 are swept.
+- **The book:** $50 of borrowed AQUA plus claudio's $92.60 USDC, with the loan at 10% (0% and
+  30% swept).
+- **The baseline:** doing nothing (holding the borrowed AQUA) is flat by construction, so
+  every PnL figure is the policy's alone.
+- `rebalance=True` adds the one thing the live bot doesn't do: swap the long token for the
+  short one, at 0.6%, when the wallet can't fund a range.
+
+Results are in `aqua_lp/out/recenter_post.txt` and `recenter_pool.txt`.
+
+**Post-upgrade, 2026-10-06 → 10-28 (22.4 days, AQUA −21%). Every one of the 90 configurations
+loses.**
+
+| policy | PnL | rewards | fees | price exposure | gas + swaps | in range | idle |
+|---|---|---|---|---|---|---|---|
+| **live default** (120 ticks, 15 min grace, no swaps) | **−$17.37** | $0.33 | $0.15 | −$17.46 | $0.15 | 5% | 95% |
+| best overall (240 ticks, 1 h grace, swaps) | −$2.39 | $4.60 | $1.64 | −$6.33 | $2.05 | 96% | 0% |
+| most rewards (60 ticks, swaps) | −$3.05 | $18.61 | $5.09 | −$14.01 | $12.49 | 94% | 0% |
+| widest (1920 ticks, no swaps) | −$4.63 | $0.65 | $0.27 | −$5.22 | $0.09 | 99.5% | 0% |
+
+**Whole pool history, 2026-04-29 → 10-28** (182 days, AQUA −16%; rewards before 10-06 are
+hypothetical, using the post-upgrade median rate):
+- **With swaps, so always funded and in range 98–100% of the time:** every row loses. The
+  best is −$7.53 at 1920 ticks. Rewards and fees come out about equal, and both are smaller
+  than the loss from price exposure.
+- **The no-swap rows show up to +$17, and that's a direction bet, not the strategy.** They sit
+  idle 83–98% of the time: the wallet sold out of AQUA in the May–June rally and then held
+  USDC through the decline. Rewards in those rows are under $9.
+
+**What it says:**
+1. **Price exposure is the whole result.** In-range rewards are real but small: about
+   $0.85/day for $40 kept in range at the narrowest width, $0.20/day at 240 ticks. That's
+   one AQUA move of a few percent. The reward-model inputs barely matter (boost ratio,
+   loan rate and reward multiplier each move PnL by under $1), because rewards are a small
+   term.
+2. **The live default is the worst shape for a falling market.** It ends up idle and
+   fully converted, holding the bad side.
+3. **Narrow ranges earn the most rewards and pay it back in swaps and price exposure.**
+   Wider ranges lose least, because they do the least.
+4. **So no policy tested pays for itself.** With the live data still to come, the backtest
+   puts kill-criterion item 2 (simulated policy beats doing nothing) at **failed on the data
+   available**. Over a 22-day falling window that's no surprise, and it's why the live
+   calibration still matters. A re-run on a flat or rising stretch is the missing check.
+
+**For the live run:** the measurement's job is item 1, `actual/model` accrual. That only
+needs time in range, not profit. Narrow the exposure so the measurement is cheap: cap the
+usable USDC and AQUA with the keep values (see "Risk while it runs") and expect it to
+lose roughly in proportion to how far AQUA moves.
+
 ## Verdict (2026-10-28, superseded by the correction above)
 
 **The kill criterion passes, but only at ±0.3%, and only because of how Aquarius pays
