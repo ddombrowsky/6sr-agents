@@ -103,6 +103,14 @@ container rather than running beside a domain because it quotes real money whene
 runs, and should not share a machine with an agent that runs `exec` as root and may
 edit `/opt/tools`.
 
+`./create.sh aqua_lp` is the second standalone bot, built the same way: the AQUA/USDC
+concentrated-LP measurement (`AQUA_LP.md`, "Live measurement"). `aqua_lp_recorder`
+autostarts and never signs. `aqua_lp_manager` never autostarts (`/opt/aqua_lp.sh start`)
+and keeps one range centred on the price, without swapping. `tools/aqua_lp_trader.py` is
+its money boundary, with its own caps, and the only file that signs. Runtime files live in
+`/opt/aqua_lp/`. Read AQUA_LP.md's correction section first: since the pool's 2026-10-06
+upgrade only in-range liquidity earns rewards.
+
 Every other domain declares no `PACING` and runs at the image's cadence, unchanged. The
 dict is read off the domain module's *source* by `ast.literal_eval` on the host — never
 imported, so `create.sh` cannot fail on a dependency — and its values are validated by

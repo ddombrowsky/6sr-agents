@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+"""Keep one AQUA/USDC concentrated range centred on the price (AQUA_LP.md, "Live").
+
+The purpose is MEASUREMENT, not yield: since the pool's 2026-10-06 upgrade only in-range
+liquidity earns AQUA, and the open question is what a small, re-centred range actually
+collects against what re-centring costs. aqua_lp_recorder.py samples the reward state;
+this process only places and moves the range, and logs every action it takes.
+
+Each pass:
+  1. read the price, our ranges in this pool and the wallet
+  2. no range -> open one `width_ticks` wide, centred on the current tick, sized to
+     `deploy_usd` or to whichever token the wallet runs out of first
+  3. a range the price has been outside for `recenter_grace_s` (and none moved within
+     `recenter_min_interval_s`) -> withdraw it, then step 2 re-opens centred in the same
+     pass from whatever the withdrawal returned to the wallet
+  4. every `claim_every_s`, claim pending AQUA (0 = never; claiming is not needed for the
+     measurement, since the recorder reads accrual from the contract either way)
+
+It never swaps. A range the price leaves upwards comes back as all USDC, downwards as all
+AQUA, so the wallet's mix drifts with every exit. When one token is too short for a range
+worth `min_usd`, the pass logs what is missing and waits for the operator; buying the
+missing side would turn a measurement into a trading strategy.
+
+Stopping the process leaves the range in place, by design. It stops earning the moment the
+price leaves it and is otherwise harmless; the next start picks it up from chain.
+
+Files, all in AQUA_LP_DIR (default /opt/aqua_lp, outside every watched git repo):
+  config.json   the parameters; re-read every pass, so edits apply without a restart
+  state.json    when the range went out of range, the last re-centre and claim
+  events.jsonl  one row per transaction: open / withdraw / claim, with amounts and hashes
+
+    aqua_lp_manager.py              run forever
+    aqua_lp_manager.py --once       one pass
+    aqua_lp_manager.py --dry-run    one pass that prints what it would do, submits nothing
+    aqua_lp_manager.py --status     config, state and the account's ranges
+    aqua_lp_manager.py --close-all  withdraw every range in the pool, then exit
+"""
+import fcntl
+import json
+import os
+import sys
+import time
+import traceback
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import aqua_lp_trader as lt
+
+AQUA_LP_DIR = Path(os.environ.get('AQUA_LP_DIR', '/opt/aqua_lp'))
+CONFIG_PATH = AQUA_LP_DIR / 'config.json'
+STATE_PATH = AQUA_LP_DIR / 'state.json'
+EVENTS_PATH = AQUA_LP_DIR / 'events.jsonl'
+LOCK_PATH = AQUA_LP_DIR / '.manager.lock'
+
+DEFAULT_CONFIG = {
+    'width_ticks': 120,            # two spacings, ~1.2% wide (about +-0.6%)
+    'deploy_usd': 40.0,            # target size of the range, both tokens at the price
+    'min_usd': 5.0,                # smaller than this is not worth a 0.15 XLM deposit
+    'wallet_keep_aqua': 0.0,       # AQUA the bot never deposits (e.g. a repayment float)
+    'wallet_keep_usdc': 5.0,       # USDC the bot never deposits
+    'recenter_grace_s': 900,       # out of range this long before moving
+    'recenter_min_interval_s': 1800,
+    'claim_every_s': 0,
+    'interval_s': 60,
+}
+
+
+def log(msg):
+    print(f'{time.strftime("%Y-%m-%d %H:%M:%S")} {msg}', flush=True)
+
+
+def _read_json(path, default=None):
+    try:
+        return json.loads(path.read_text())
+    except Exception:
+        return default
+
+
+def _write_json(path, value):
+    tmp = path.with_suffix('.tmp')
+    tmp.write_text(json.dumps(value, indent=2))
+    tmp.replace(path)
+
+
+def _append(path, row):
+    with path.open('a') as f:
+        f.write(json.dumps(row, separators=(',', ':')) + '\n')
+
+
+def validate_config(cfg):
+    """(merged config, None) or (None, reason)."""
+    merged = {**DEFAULT_CONFIG, **(cfg or {})}
+    try:
+        merged['width_ticks'] = int(merged['width_ticks'])
+        for key in ('deploy_usd', 'min_usd', 'wallet_keep_aqua', 'wallet_keep_usdc',
+                    'recenter_grace_s', 'recenter_min_interval_s', 'claim_every_s',
+                    'interval_s'):
+            merged[key] = float(merged[key])
+    except (TypeError, ValueError) as e:
+        return None, f'bad config: {e}'
+    checks = [
+        (merged['width_ticks'] % lt.TICK_SPACING == 0,
+         f'width_ticks must be a multiple of {lt.TICK_SPACING}'),
+        (lt.MIN_WIDTH_TICKS <= merged['width_ticks'] <= lt.MAX_WIDTH_TICKS,
+         f'width_ticks must be in [{lt.MIN_WIDTH_TICKS}, {lt.MAX_WIDTH_TICKS}]'),
+        (0 < merged['min_usd'] <= merged['deploy_usd'] <= lt.MAX_DEPOSIT_USD,
+         f'need 0 < min_usd <= deploy_usd <= {lt.MAX_DEPOSIT_USD}'),
+        (merged['recenter_grace_s'] >= 0 and merged['recenter_min_interval_s'] >= 0,
+         'recenter timings must be >= 0'),
+        (merged['interval_s'] >= 15, 'interval_s must be >= 15'),
+    ]
+    for ok, reason in checks:
+        if not ok:
+            return None, reason
+    return merged, None
+
+
+def load_config():
+    if not CONFIG_PATH.exists():
+        _write_json(CONFIG_PATH, DEFAULT_CONFIG)
+    return validate_config(_read_json(CONFIG_PATH, {}))
+
+
+def centred_range(tick, width):
+    """Ticks (lower, upper), `width` apart on the spacing grid, containing `tick`."""
+    lower = (tick - width // 2) // lt.TICK_SPACING * lt.TICK_SPACING
+    if lower + width <= tick:
+        lower += lt.TICK_SPACING
+    return lower, lower + width
+
+
+def size_range(tick_lower, tick_upper, price, wallet, cfg):
+    """(aqua, usdc, value_usd, binding) for the largest range within deploy_usd that the
+    wallet can fund at this price without swapping."""
+    per_l_aqua, per_l_usdc = lt.amounts_for(1.0, tick_lower, tick_upper, price)
+    per_l_aqua, per_l_usdc = per_l_aqua / lt.SCALE, per_l_usdc / lt.SCALE
+    per_l_usd = per_l_aqua * price + per_l_usdc
+    avail_aqua = max(0.0, wallet['AQUA'] - cfg['wallet_keep_aqua'])
+    avail_usdc = max(0.0, wallet['USDC'] - cfg['wallet_keep_usdc'])
+    limits = {'deploy_usd': cfg['deploy_usd'] / per_l_usd}
+    if per_l_aqua > 0:
+        limits['AQUA'] = avail_aqua / per_l_aqua
+    if per_l_usdc > 0:
+        limits['USDC'] = avail_usdc / per_l_usdc
+    binding = min(limits, key=limits.get)
+    liq = limits[binding]
+    # 0.5% headroom on each leg: the contract refunds what the range does not use, and
+    # a deposit that asks for exactly the estimate fails if the price ticks in between.
+    aqua = min(avail_aqua, liq * per_l_aqua * 1.005)
+    usdc = min(avail_usdc, liq * per_l_usdc * 1.005)
+    return aqua, usdc, liq * per_l_usd, binding
+
+
+def one_pass(cfg, state, dry_run=False):
+    now = time.time()
+    tick, price = lt.slot0()
+    held, _, _ = lt.positions()
+    wallet = lt.balances()
+
+    def act(kind, fn, **detail):
+        if dry_run:
+            log(f'DRY RUN would {kind}: {json.dumps(detail)}')
+            return None
+        result = fn()
+        row = {'ts': int(now), 'event': kind, 'tick': tick, 'price': price,
+               'tx': getattr(result, 'tx_hash', None), **detail}
+        for attr in ('amounts', 'liquidity', 'amount'):
+            if hasattr(result, attr):
+                value = getattr(result, attr)
+                row[attr] = ([a / lt.SCALE for a in value] if isinstance(value, list)
+                             else value / lt.SCALE if attr == 'amount' else value)
+        _append(EVENTS_PATH, row)
+        log(f'{kind}: {json.dumps(row)}')
+        return result
+
+    # 3. re-centre: the range the price has left, once the grace period has run.
+    for pos in held:
+        key = f"{pos['tick_lower']}:{pos['tick_upper']}"
+        if pos['in_range']:
+            state.get('out_since', {}).pop(key, None)
+            continue
+        since = state.setdefault('out_since', {}).setdefault(key, now)
+        waited = now - since
+        cooled = now - state.get('last_recenter', 0) >= cfg['recenter_min_interval_s']
+        if waited >= cfg['recenter_grace_s'] and cooled:
+            act('withdraw', lambda p=pos: lt.withdraw(p['tick_lower'], p['tick_upper']),
+                tick_lower=pos['tick_lower'], tick_upper=pos['tick_upper'],
+                value_usd=round(pos['value_usd'], 4), out_for_s=int(waited))
+            if not dry_run:
+                state['last_recenter'] = now
+                state['out_since'].pop(key, None)
+                held = [p for p in held if p is not pos]
+                wallet = lt.balances()
+
+    # 2. open: nothing held (a fresh start, or the range just withdrawn above).
+    if not held:
+        tl, tu = centred_range(tick, cfg['width_ticks'])
+        aqua, usdc, value, binding = size_range(tl, tu, price, wallet, cfg)
+        if value < cfg['min_usd']:
+            short = 'AQUA' if binding == 'AQUA' else 'USDC' if binding == 'USDC' else None
+            if state.get('last_short') != short or now - state.get('last_short_log', 0) > 3600:
+                log(f'cannot fund a ${cfg["min_usd"]:.0f} range [{tl}, {tu}): wallet has '
+                    f'{wallet["AQUA"]:.0f} AQUA / {wallet["USDC"]:.2f} USDC, short on '
+                    f'{short or "nothing?"} -- waiting for the operator (no swaps)')
+                state['last_short'], state['last_short_log'] = short, now
+        else:
+            act('open', lambda: lt.deposit(tl, tu, aqua, usdc), tick_lower=tl,
+                tick_upper=tu, want_aqua=round(aqua, 7), want_usdc=round(usdc, 7),
+                value_usd=round(value, 4), binding=binding)
+            state.pop('last_short', None)
+
+    # 4. claim, if configured.
+    if cfg['claim_every_s'] > 0 and now - state.get('last_claim', 0) >= cfg['claim_every_s']:
+        act('claim', lt.claim_rewards)
+        if not dry_run:
+            state['last_claim'] = now
+    return state
+
+
+def close_all():
+    held, _, _ = lt.positions()
+    for pos in held:
+        result = lt.withdraw(pos['tick_lower'], pos['tick_upper'])
+        row = {'ts': int(time.time()), 'event': 'withdraw', 'reason': 'close-all',
+               'tick_lower': pos['tick_lower'], 'tick_upper': pos['tick_upper'],
+               'tx': result.tx_hash, 'amounts': [a / lt.SCALE for a in result.amounts]}
+        _append(EVENTS_PATH, row)
+        log(f'withdraw: {json.dumps(row)}')
+    log(f'closed {len(held)} range(s)')
+
+
+def status():
+    cfg, reason = load_config()
+    print('config: ' + (json.dumps(cfg) if cfg else f'INVALID: {reason}'))
+    print('state:  ' + json.dumps(_read_json(STATE_PATH, {})))
+    tick, price = lt.slot0()
+    print(f'price:  {price:.7f} USDC/AQUA  tick {tick}')
+    print('wallet: ' + json.dumps(lt.balances()))
+    held, raw, weighted = lt.positions()
+    for p in held:
+        print('range:  ' + json.dumps(p))
+    print(f'liquidity: raw {raw} weighted {weighted}')
+    print('rewards: ' + json.dumps(lt.reward_state()))
+
+
+def main():
+    args = set(sys.argv[1:])
+    AQUA_LP_DIR.mkdir(parents=True, exist_ok=True)
+    if '--status' in args:
+        return status()
+    lock = open(LOCK_PATH, 'w')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        log('another aqua_lp_manager holds the lock; exiting')
+        return 1
+    if '--close-all' in args:
+        return close_all()
+    once = '--once' in args or '--dry-run' in args
+    dry_run = '--dry-run' in args
+    log(f'aqua_lp_manager starting ({"dry run" if dry_run else "LIVE"}) on {lt.address()}')
+    while True:
+        cfg, reason = load_config()
+        if cfg is None:
+            log(f'config invalid, doing nothing: {reason}')
+        else:
+            state = _read_json(STATE_PATH, {})
+            try:
+                state = one_pass(cfg, state, dry_run=dry_run)
+            except lt.Refused as e:
+                log(f'REFUSED by aqua_lp_trader: {e}')
+            except Exception:
+                log('pass failed:\n' + traceback.format_exc())
+            if not dry_run:
+                _write_json(STATE_PATH, state)
+        if once:
+            return 0
+        time.sleep(cfg['interval_s'] if cfg else 60)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

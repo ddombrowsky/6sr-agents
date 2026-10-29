@@ -7,7 +7,66 @@ AQUA tranche the operator already holds. Code in `aqua_lp/` (`fetch.py` → `pre
 ~40 min at stellar.expert's rate limit); of `aqua_lp/out/`, only the two `report_*.txt`
 sweep summaries are committed.
 
-## Verdict
+## CORRECTION, 2026-10-29: the reward rule changed on 2026-10-06. Read this first.
+
+**The verdict below described a regime that no longer exists.** On 2026-10-06 the pool's
+contract was upgraded (`apply_upgrade`, then a `set_rewards_config` every 12 hours from
+that afternoon on). The contract now keeps each user's reward weight itself, and it can be
+read directly:
+
+- `get_user_position_snapshot(user)` returns `raw_liquidity` (every range, in range or
+  not) and `weighted_liquidity`. `get_rewards_info(user)` returns `working_balance` (equal
+  to the weighted figure), `working_supply`, `tps` and `boost`.
+- **Out-of-range liquidity weighs zero.** Checked live: both owners whose every range was
+  narrow and out of range had their full liquidity as raw and **0 weighted**. One of them
+  (GA7YZYB4) held 4.4e14, 55% of the pool's raw liquidity, in 60-tick ranges about 25%
+  above the price, which is exactly the farm the verdict describes. It earns nothing now.
+- In range, the weight is the liquidity times the ICE boost (2.5× and 1.38× seen; 1.0 for
+  an account with no ICE, such as claudio). Rewards accrue at
+  `tps × working_balance / working_supply`.
+- The claims agree. Over windows wholly *before* the upgrade the all-liquidity rule fits
+  better (log-spread 1.02 against 1.42). Over windows wholly *after* it, the in-range rule
+  fits far better (0.24 against 0.75; 42 claims). `prep.py`'s test ran over both regimes
+  at once and was dominated by the 443 older claims, which is how calibration 2 below came
+  out wrong for today.
+
+Consequences:
+
+- **The ±0.3% +56% result is history.** The current-regime row is "rewards paid only in
+  range": −31%. Nothing in the sweep beats holding by more than a couple of dollars under
+  that rule.
+- **Delta-neutral farming with borrowed AQUA does not work** (it was discussed in chat,
+  not built). It needed ranges that are never touched; those now earn nothing, and a range
+  the price is inside holds both tokens, so it cannot be neutral.
+- **The open question is different, and was never backtested:** a narrow range that is
+  *re-centred* whenever the price leaves it. That earns in-range rewards (on 2026-10-29
+  numbers, a $40 range 120 ticks wide would hold about 0.8% of the weight, roughly 2,000
+  AQUA ≈ $0.57 a day while in range). Against that it pays the cost of being pushed out
+  and re-entering. The strategy in `backtest.py` never re-centres, which is why its time
+  in range was 4–20%. That question is what the live measurement below is for.
+
+## Live measurement (`./create.sh aqua_lp`)
+
+A standalone container, built exactly like `stable` (no population, no LLM, emperor
+permanently inert), running on claudio:
+
+- `tools/aqua_lp_trader.py` is the money boundary and the only code that signs. It
+  allowlists this one pool, and its module-level caps can't be changed from config: 2
+  ranges, $120 per deposit, $200 in total, 60–4000 ticks wide, centre within 1000 ticks of
+  the price, 3 XLM kept spendable. `PAPER_ONLY=1` refuses every write.
+- `tools/aqua_lp_manager.py` keeps one range (`width_ticks`, default 120) centred on the
+  price, sized to `deploy_usd` (default $40). It re-centres after `recenter_grace_s` out of
+  range, using whatever the wallet holds. **It never swaps**: when one token runs short it
+  logs that and waits. It never autostarts (`/opt/aqua_lp.sh start`). Stopping it leaves
+  the range in the pool.
+- `tools/aqua_lp_recorder.py` is read-only and autostarts. Every 5 minutes it samples the
+  price, claudio's ranges and the contract's reward bookkeeping for claudio. `/opt/aqua_lp.sh
+  report [H]` compares actual accrual against `∫ tps × working_balance / working_supply dt`
+  and reports time in range, the reward yield on deployed dollars and re-centre counts.
+- The operator borrows AQUA (XOXNO) and manages that loan by hand. Nothing here reads or
+  touches it.
+
+## Verdict (2026-10-28, superseded by the correction above)
 
 **The kill criterion passes, but only at ±0.3%, and only because of how Aquarius pays
 rewards.** Fees, borrow cost and the put-like payoff do not make money at any width. What
