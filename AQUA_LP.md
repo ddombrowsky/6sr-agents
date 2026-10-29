@@ -169,20 +169,38 @@ trades:
 
 Results are in `aqua_lp/out/recenter_post.txt` and `recenter_pool.txt`.
 
-**Post-upgrade, 2026-10-06 → 10-28 (22.4 days, AQUA −21%). Every one of the 90 configurations
-loses.**
+**Re-run 2026-10-29 after two fixes** (same data, so only these changed):
+`centred_range` used to floor the lower edge, which could leave the price at the very top
+of a two-spacing range (the live bot opened one 2 ticks under its upper edge); it now
+rounds, keeping the price within 30 ticks of the centre. And there is no loan: PnL is
+against holding the same AQUA and USDC, and doing nothing itself lost $10.57 post-upgrade
+($8.17 over the whole history) on the $50 of AQUA. The old outputs had 10% interest in
+them; with it added back, **the centring fix moves the average row by −$0.04
+post-upgrade (21 better, 21 worse) and +$1.15 over the whole history (13 better, 27
+worse)**, but single rows swing by up to ±$8 and ±$31. Width 60 is unchanged (a
+one-spacing range has only one placement). That instability is the finding: moving a
+range by one tick spacing reorders the ranking, so these PnLs are mostly path luck.
+
+**Post-upgrade, 2026-10-06 → 10-28 (22.4 days, AQUA −21%). Every one of the 78 configurations
+loses against holding.**
 
 | policy | PnL | rewards | fees | price exposure | gas + swaps | in range | idle |
 |---|---|---|---|---|---|---|---|
-| **live default** (120 ticks, 15 min grace, no swaps) | **−$17.37** | $0.33 | $0.15 | −$17.46 | $0.15 | 5% | 95% |
-| best overall (240 ticks, 1 h grace, swaps) | −$2.39 | $4.60 | $1.64 | −$6.33 | $2.05 | 96% | 0% |
-| most rewards (60 ticks, swaps) | −$3.05 | $18.61 | $5.09 | −$14.01 | $12.49 | 94% | 0% |
-| widest (1920 ticks, no swaps) | −$4.63 | $0.65 | $0.27 | −$5.22 | $0.09 | 99.5% | 0% |
+| **live default** (120 ticks, 15 min grace, no swaps) | **−$16.73** | $0.44 | $0.17 | −$17.13 | $0.21 | 5% | 94.5% |
+| best now: most rewards (60 ticks, 15 min grace, swaps) | −$2.81 | $18.61 | $5.09 | −$14.01 | $12.49 | 94% | 0% |
+| best before the fix (240 ticks, 1 h grace, swaps) | −$10.21 (was −$2.15) | $4.76 | $1.69 | −$13.47 | $3.19 | 95% | 0% |
+| widest (1920 ticks, 1 h grace, no swaps) | −$4.53 | $0.65 | $0.28 | −$5.37 | $0.09 | 99.6% | 0% |
+
+**Why the live default sits idle 94.5% of the time.** The price fell steadily from the
+start. Seven downward exits in the first ~30 hours turned all the USDC above
+`wallet_keep_usdc` into AQUA, and a centred range needs both tokens, so the wallet could
+not fund another for the remaining 21 days. The live bot has the same failure mode;
+it has not hit it only because the price has been roughly flat since it started.
 
 **Whole pool history, 2026-04-29 → 10-28** (182 days, AQUA −16%; rewards before 10-06 are
 hypothetical, using the post-upgrade median rate):
-- **With swaps, so always funded and in range 98–100% of the time:** every row loses. The
-  best is −$7.53 at 1920 ticks. Rewards and fees come out about equal, and both are smaller
+- **With swaps, so always funded and in range 96–100% of the time:** every row loses. The
+  best is −$3.41 at 1920 ticks (was −$7.53 with interest). Rewards and fees are both smaller
   than the loss from price exposure.
 - **The no-swap rows show up to +$17, and that's a direction bet, not the strategy.** They sit
   idle 83–98% of the time: the wallet sold out of AQUA in the May–June rally and then held

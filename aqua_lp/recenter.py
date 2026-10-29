@@ -13,11 +13,12 @@ wallet then holds. Range placement and sizing call `aqua_lp_manager.centred_rang
 The `rebalance` flag tests the one thing the live bot deliberately does not do: swap the
 long token for the short one when the wallet can no longer fund a range.
 
-The book is the live one. Borrowed AQUA (`aqua_usd`, ~$50 per the operator) sits beside
-claudio's USDC, and the loan is owed in AQUA, so doing nothing is flat by construction
-(the AQUA held cancels the AQUA owed). That makes the null zero, and every row's PnL is
-the policy's alone: in-range rewards + fees, minus the LP's price exposure, gas, swaps
-and the loan's interest.
+The book is the live one: ~$50 of the operator's AQUA (`aqua_usd`) beside claudio's USDC.
+Every row's PnL is against doing nothing, i.e. holding that same AQUA and USDC, so it is
+the policy's alone: in-range rewards + fees, minus the LP's price exposure, gas and swaps.
+The AQUA was first planned as an XOXNO loan; XOXNO turned out not to lend AQUA
+(2026-10-29), so `loan_apr` defaults to 0 and is no longer swept. With no loan, doing
+nothing is not flat: it carries the AQUA's own price move, reported in the header.
 
 Reward accrual is the contract's rule (get_rewards_info, verified 2026-10-29):
     our AQUA/s = tps * L_ours / (working_supply + L_ours), only while in range,
@@ -52,10 +53,10 @@ UPGRADE_FIRST_CONFIG = 1791302460   # 2026-10-06 16:01, the first set_rewards_co
 
 DEFAULTS = dict(mgr.DEFAULT_CONFIG, **{
     "era": "post",
-    "aqua_usd": 50.0,         # borrowed AQUA, at the window's opening price
+    "aqua_usd": 50.0,         # the operator's AQUA, at the window's opening price
     "usdc": 92.60,            # claudio's USDC on 2026-10-29
     "boost_ratio": 1.5,       # working_supply / active liquidity
-    "loan_apr": 0.10,         # XOXNO AQUA borrow rate: unknown, swept
+    "loan_apr": 0.0,          # no loan (XOXNO does not lend AQUA); kept for what-ifs
     "gas_deposit_xlm": 0.15,  # measured on this pool
     "gas_other_xlm": 0.0075,
     "xlm_usd": 0.19,
@@ -262,8 +263,6 @@ def grid(era):
     for width in (60, 120, 240, 480, 960, 1920):
         for br in (1.2, 2.0):
             configs.append(dict(era=era, width_ticks=width, boost_ratio=br))
-        for apr in (0.0, 0.30):
-            configs.append(dict(era=era, width_ticks=width, loan_apr=apr))
         for rm in (0.5, 0.0):
             configs.append(dict(era=era, width_ticks=width, reward_mult=rm))
         configs.append(dict(era=era, width_ticks=width, deploy_usd=100.0))
@@ -293,11 +292,12 @@ def sweep(era):
     with open(path, "w") as fh:
         r0 = rows[0]
         head = ("era %s: %.1f days, AQUA %+.1f%% over the window, %d configs in %.0fs\n"
-                "PnL is against doing nothing (borrowed AQUA held, USDC idle), which is flat"
-                " by construction.\n" % (era, r0["days"], r0["price_move"] * 100, len(rows),
-                                          time.time() - t0))
+                "PnL is against doing nothing (the same AQUA held, USDC idle); doing nothing"
+                " itself made %+.2f USD on the $%.0f of AQUA.\n" % (
+                    era, r0["days"], r0["price_move"] * 100, len(rows), time.time() - t0,
+                    DEFAULTS["aqua_usd"] * r0["price_move"], DEFAULTS["aqua_usd"]))
         fh.write(head)
-        fh.write("\nGRID (boost_ratio 1.5, loan 10%, rewards at the contract formula), best first\n")
+        fh.write("\nGRID (boost_ratio 1.5, no loan, rewards at the contract formula), best first\n")
         grid_rows = [r for c, r in zip(configs, rows) if set(c) <= {
             "era", "width_ticks", "recenter_grace_s", "recenter_min_interval_s", "rebalance"}]
         for r in sorted(grid_rows, key=lambda r: -r["pnl_usd"]):
