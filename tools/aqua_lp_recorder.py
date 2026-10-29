@@ -104,13 +104,24 @@ def report(hours):
         if dt > 3 * 600:          # recorder was down; do not integrate across the hole
             gaps += 1
             continue
-        model += (a['model_aqua_per_s'] + b['model_aqua_per_s']) / 2 * dt
+        # A re-centre (or the first open) between two samples changes the ranges. The
+        # interval then belongs to the NEW position: the manager acts within a minute of
+        # the earlier sample, so averaging in the old rate (0 for a first open) would
+        # undercount the model by up to half an interval at every re-centre.
+        ranges_a = [(p['tick_lower'], p['tick_upper']) for p in a['ranges']]
+        ranges_b = [(p['tick_lower'], p['tick_upper']) for p in b['ranges']]
+        if ranges_a != ranges_b:
+            model += b['model_aqua_per_s'] * dt
+            ref = b
+        else:
+            model += (a['model_aqua_per_s'] + b['model_aqua_per_s']) / 2 * dt
+            ref = a
         claims = sum(v for t, v in claimed.items() if a['ts'] < t <= b['ts'])
         if a['r_pending'] is not None and b['r_pending'] is not None:
             actual += b['r_pending'] - a['r_pending'] + claims
-        if a['in_range']:
+        if ref['in_range']:
             in_range_s += dt
-        dollar_s += a['position_usd'] * dt
+        dollar_s += ref['position_usd'] * dt
     span = rows[-1]['ts'] - rows[0]['ts']
     price = rows[-1]['price']
     opens = sum(1 for e in events if e['event'] == 'open')
