@@ -202,16 +202,15 @@ hypothetical, using the post-upgrade median rate):
 - **With swaps, so always funded and in range 96–100% of the time:** every row loses. The
   best is −$3.41 at 1920 ticks (was −$7.53 with interest). Rewards and fees are both smaller
   than the loss from price exposure.
-- **The no-swap rows show up to +$17, and that's a direction bet, not the strategy.** They sit
+- **The no-swap rows show up to +$19, and that's a direction bet, not the strategy.** They sit
   idle 83–98% of the time: the wallet sold out of AQUA in the May–June rally and then held
   USDC through the decline. Rewards in those rows are under $9.
 
 **What it says:**
 1. **Price exposure is the whole result.** In-range rewards are real but small: about
    $0.85/day for $40 kept in range at the narrowest width, $0.20/day at 240 ticks. That's
-   one AQUA move of a few percent. The reward-model inputs barely matter (boost ratio,
-   loan rate and reward multiplier each move PnL by under $1), because rewards are a small
-   term.
+   one AQUA move of a few percent. The reward-model inputs barely matter (boost ratio and
+   reward multiplier each move PnL by under $1), because rewards are a small term.
 2. **The live default is the worst shape for a falling market.** It ends up idle and
    fully converted, holding the bad side.
 3. **Narrow ranges earn the most rewards and pay it back in swaps and price exposure.**
