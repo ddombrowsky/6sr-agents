@@ -122,10 +122,16 @@ def load_config():
 
 
 def centred_range(tick, width):
-    """Ticks (lower, upper), `width` apart on the spacing grid, containing `tick`."""
-    lower = (tick - width // 2) // lt.TICK_SPACING * lt.TICK_SPACING
+    """Ticks (lower, upper), `width` apart on the spacing grid, containing `tick`, with
+    `tick` as near the middle as the grid allows. The ideal lower edge is rounded to the
+    nearest grid line, not floored: flooring put tick -81542 in [-81660, -81540), two
+    ticks under the top of a 120-wide range, instead of [-81600, -81480)."""
+    s = lt.TICK_SPACING
+    lower = (tick - width // 2 + s // 2) // s * s
     if lower + width <= tick:
-        lower += lt.TICK_SPACING
+        lower += s
+    elif lower > tick:
+        lower -= s
     return lower, lower + width
 
 
