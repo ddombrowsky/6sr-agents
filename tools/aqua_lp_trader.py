@@ -53,7 +53,7 @@ TICK_SPACING = 60
 
 # --- safety caps ------------------------------------------------------------------------
 # Module-level, never caller-supplied, never read from the bot's config.json. Sized for
-# claudio at ~$190 plus the ~$50 of borrowed AQUA the operator adds.
+# claudio at ~$190 plus the ~$50 of AQUA the operator adds (their own; nothing is borrowed).
 MAX_RANGES = 2                  # the bot runs one; the second is slack for a manual test
 MAX_DEPOSIT_USD = 120.0         # any single deposit, both tokens at the pool price
 MAX_TOTAL_USD = 200.0           # every position this account holds in the pool, at once

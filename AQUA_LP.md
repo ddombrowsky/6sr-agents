@@ -63,8 +63,37 @@ permanently inert), running on claudio:
   price, claudio's ranges and the contract's reward bookkeeping for claudio. `/opt/aqua_lp.sh
   report [H]` compares actual accrual against `∫ tps × working_balance / working_supply dt`
   and reports time in range, the reward yield on deployed dollars and re-centre counts.
-- The operator borrows AQUA (XOXNO) and manages that loan by hand. Nothing here reads or
-  touches it.
+  It also records the training-data inputs below ("Training data").
+- **No borrowing (corrected 2026-10-29).** XOXNO turned out to allow depositing AQUA but
+  not borrowing it, so the AQUA in the wallet is the operator's own and there is no loan or
+  borrow cost to model. The "borrowed AQUA" in the sections below describes the plan as
+  first written.
+- Rewards are claimed once a day (`claim_every_s` 86400, since 2026-10-29). A re-centre
+  does not claim them: they accrue per account, not per range.
+
+### Training data (recorded since 2026-10-29)
+
+The event stream rebuilds the price path, every trade and every position change, but not
+the reward weight of anyone else's liquidity, nor what decides the next period's emission.
+Those exist only as current values, so the recorder snapshots them, all in `/opt/aqua_lp/`:
+
+| File | Every | What |
+|---|---|---|
+| `pool_samples.jsonl` | 5 min | `liquidity_net` at each initialised tick within ±40 spacings (±2400 ticks) of the price; active, total raw and total weighted liquidity |
+| `lp_samples.jsonl` | 1 h | every LP holding liquidity: its ranges with liquidity, weighted liquidity, working balance, ICE boost |
+| `market.jsonl` | 1 h | the Aquarius AMM API's pool row (volume, TVL, APYs, `reward_tps`), the AQUA/USDC market's daily AMM/SDEX reward split, its vote snapshot (rank, votes by asset) and the vote totals |
+| `pool_events.jsonl` | 1 h | the pool's stellar.expert event stream, appended past a cursor in `stream_state.json`, which also keeps the LP owner list. Same rows as `aqua_lp/fetch.py`; de-duplicate on `id` |
+| `tx_costs.jsonl` | 1 h | for each manager tx: Horizon's `fee_charged`, ledger and close time (latency = close − `decided_ts`) |
+
+The LP and tick captures are what let a replay compute `working_supply` at any price:
+Σ over LPs of boost × the liquidity of their ranges that contain it. On the first pass the
+LPs' summed raw and weighted liquidity came within 0.5% of the pool's totals (before the
+stream had caught up past 2026-10-28); 65 of 183 owners held liquidity in 121 ranges, with
+boosts from 1.0 to 2.5. An LP pass takes about 90 s of contract reads.
+
+The stream was seeded from `aqua_lp/data/pool_events.jsonl`. On a new container, copy that
+file into `/opt/aqua_lp/` before the recorder's first hourly pass, or it starts from the
+pool's creation and catches up 25 pages (5,000 events) an hour.
 
 ## Direction (agreed 2026-10-29)
 
@@ -94,8 +123,9 @@ strategies stay unlinked for now. This is research.**
   policy the trainer likes describes something the live bot can actually run.
 
 **Risk while it runs (corrected by the backtest below).** The exposure isn't the $40 range.
-It is every token the manager is allowed to use. With the AQUA borrowed the book starts
-flat. Each exit downwards turns the range's USDC into AQUA, and the next range spends more
+It is every token the manager is allowed to use. (This was written with the AQUA borrowed,
+when the book started flat; with no loan the AQUA is a long position from the start, and
+"short against the loan" below means only that AQUA above the keep is sold.) Each exit downwards turns the range's USDC into AQUA, and the next range spends more
 of the wallet's USDC, so a falling price converts **all USDC above `wallet_keep_usdc`** into
 AQUA. Each exit upwards does the same to the AQUA above `wallet_keep_aqua`, making the book
 short against the loan. At the defaults (`wallet_keep_usdc=5`, `wallet_keep_aqua=0`), that's
