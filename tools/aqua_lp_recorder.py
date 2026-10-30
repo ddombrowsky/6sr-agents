@@ -40,6 +40,7 @@ Each capture fails on its own: a dead API skips its row and is logged, never the
 Files in AQUA_LP_DIR (default /opt/aqua_lp): the above, and events.jsonl from the manager
 (read by --report to put claims and re-centres back into the accrual).
 """
+import calendar
 import json
 import os
 import sys
@@ -332,6 +333,106 @@ def _rows(path, since):
     return out
 
 
+def _asset(code, issuer):
+    """'AQUA' / 'USDC' for the two tokens net_worth_usd counts, else None (XLM included:
+    net worth holds none, so XLM moving in or out is not a flow it has to net)."""
+    if (code, issuer) == ('AQUA', lt.AQUA_ISSUER):
+        return 'AQUA'
+    if (code, issuer) == ('USDC', lt.USDC_ISSUER):
+        return 'USDC'
+    return None
+
+
+def external_flows(who, start, end, internal_txs):
+    """AQUA and USDC that entered (+) or left (-) the account between start and end in
+    transactions the manager did not make: operator deposits and withdrawals, airdrops,
+    the operator's own swaps. Returns [(ts, asset, amount)]. Read from Horizon's payments,
+    which since Protocol 20 also lists Soroban transfers as asset_balance_changes."""
+    flows = []
+    url = f'{lt._HORIZON}/accounts/{who}/payments?order=desc&limit=200'
+    while url:
+        records = _get_json(url)['_embedded']['records']
+        for rec in records:
+            ts = calendar.timegm(time.strptime(rec['created_at'], '%Y-%m-%dT%H:%M:%SZ'))
+            if ts < start:
+                return flows
+            if ts > end or rec['transaction_hash'] in internal_txs:
+                continue
+            legs = []
+            if rec['type'] in ('payment', 'path_payment_strict_send',
+                               'path_payment_strict_receive'):
+                legs.append((rec.get('asset_code'), rec.get('asset_issuer'),
+                             rec['from'], rec['to'], rec['amount']))
+                if rec['type'] != 'payment':
+                    legs.append((rec.get('source_asset_code'), rec.get('source_asset_issuer'),
+                                 rec['from'], None, rec['source_amount']))
+            for c in rec.get('asset_balance_changes') or []:
+                legs.append((c.get('asset_code'), c.get('asset_issuer'),
+                             c.get('from'), c.get('to'), c['amount']))
+            for code, issuer, src, dst, amount in legs:
+                asset = _asset(code, issuer)
+                if asset is None or src == dst:
+                    continue
+                if dst == who:
+                    flows.append((ts, asset, float(amount)))
+                elif src == who:
+                    flows.append((ts, asset, -float(amount)))
+        url = records and len(records) == 200 and \
+            f'{lt._HORIZON}/accounts/{who}/payments?order=desc&limit=200' \
+            f'&cursor={records[-1]["paging_token"]}'
+    return flows
+
+
+def tx_fees_xlm(events):
+    """Fee in XLM for each manager tx, from tx_costs.jsonl or (for the last hour, which
+    the recorder has not costed yet) straight from Horizon. Writes nothing."""
+    costed = {row['tx']: row['fee_xlm'] for row in _rows(COSTS_PATH, 0)}
+    total = 0.0
+    for ev in events:
+        tx = ev.get('tx')
+        if not tx:
+            continue
+        if tx not in costed:
+            costed[tx] = int(_get_json(f'{lt._HORIZON}/transactions/{tx}')['fee_charged']) / lt.SCALE
+        total += costed[tx]
+    return total
+
+
+def xlm_price():
+    book = _get_json(f'{lt._HORIZON}/order_book?selling_asset_type=native'
+                     f'&buying_asset_type=credit_alphanum4&buying_asset_code=USDC'
+                     f'&buying_asset_issuer={lt.USDC_ISSUER}&limit=1')
+    return (float(book['bids'][0]['price']) + float(book['asks'][0]['price'])) / 2
+
+
+def aqua_exit_quote(aqua):
+    """Best USDC out for selling `aqua` now: Aquarius' router (which sees this pool and the
+    other Soroban pools) or Horizon's classic paths. Returns (usdc, venue)."""
+    quotes = []
+    try:
+        resp = requests.post(f'{AMM_API}/api/external/v1/find-path/', headers=HEADERS,
+                             json={'token_in_address': lt.AQUA_SAC,
+                                   'token_out_address': lt.USDC_SAC,
+                                   'amount': str(int(aqua * lt.SCALE))}, timeout=30)
+        data = resp.json()
+        if data.get('success'):
+            quotes.append((int(data['amount']) / lt.SCALE, 'Aquarius'))
+    except (requests.RequestException, ValueError, KeyError) as e:
+        log(f'Aquarius quote failed: {e!r}')
+    try:
+        paths = _get_json(f'{lt._HORIZON}/paths/strict-send?source_asset_type=credit_alphanum4'
+                          f'&source_asset_code=AQUA&source_asset_issuer={lt.AQUA_ISSUER}'
+                          f'&source_amount={aqua:.7f}'
+                          f'&destination_assets=USDC:{lt.USDC_ISSUER}')['_embedded']['records']
+        if paths:
+            quotes.append((max(float(p['destination_amount']) for p in paths), 'Horizon'))
+    except (RuntimeError, KeyError) as e:
+        log(f'Horizon quote failed: {e!r}')
+    if not quotes:
+        raise RuntimeError('no AQUA->USDC quote from either venue')
+    return max(quotes)
+
+
 def report(hours):
     since = time.time() - hours * 3600
     rows = _rows(SAMPLES_PATH, since)
@@ -382,8 +483,53 @@ def report(hours):
     print(f're-centres    {opens} open(s), {withdraws} withdrawal(s)')
     first, last = rows[0], rows[-1]
     print(f'net worth     ${first["net_worth_usd"]:.4f} -> ${last["net_worth_usd"]:.4f} '
-          f'(both at their own time\'s AQUA price; deposits by the operator are not '
-          f'netted out)')
+          f'(AQUA, USDC, ranges and pending rewards, each at its own time\'s pool price)')
+    change = last['net_worth_usd'] - first['net_worth_usd']
+    who = lt.address()
+    pnl = None
+    try:
+        internal = {e['tx'] for e in _rows(EVENTS_PATH, 0) if e.get('tx')}
+        flows = external_flows(who, first['ts'], last['ts'], internal)
+        # Each flow is valued at the pool price of the sample nearest it, as net worth is.
+        price_at = lambda t: min(rows, key=lambda r: abs(r['ts'] - t))['price']
+        flow_usd = sum(amt * (price_at(t) if asset == 'AQUA' else 1.0)
+                       for t, asset, amt in flows)
+        net = {a: sum(amt for _, x, amt in flows if x == a) for a in ('AQUA', 'USDC')}
+        print(f'flows in/out  {net["AQUA"]:+,.1f} AQUA, {net["USDC"]:+,.4f} USDC = '
+              f'${flow_usd:+.4f} over {len(flows)} transfer(s) the manager did not make '
+              f'(deposits, airdrops, the operator\'s own swaps)')
+        pnl = change - flow_usd
+        print(f'p&l at mid    ${change:+.4f} net worth change - ${flow_usd:+.4f} flows = '
+              f'${pnl:+.4f}')
+    except Exception as e:
+        print(f'flows         unavailable ({e!r:.200}); p&l not computed')
+    try:
+        fees = tx_fees_xlm(events)
+        xlm = xlm_price()
+        fees_usd = fees * xlm
+        print(f'tx fees       {fees:.4f} XLM over {sum(1 for e in events if e.get("tx"))} tx(s) '
+              f'= ${fees_usd:.4f} at XLM {xlm:.4f} (paid in XLM, which net worth leaves out)')
+    except Exception as e:
+        fees_usd = None
+        print(f'tx fees       unavailable ({e!r:.200})')
+    # The manager never swaps, so the only swap the strategy owes is the one that turns
+    # its AQUA back into USDC. Net worth marks that AQUA at mid; this is the haircut.
+    aqua_held = (last['wallet']['AQUA'] + (last['r_pending'] or 0)
+                 + sum(p['aqua'] + p['fee_aqua'] for p in last['ranges']))
+    try:
+        usdc_out, venue = aqua_exit_quote(aqua_held)
+        exit_usd = aqua_held * price - usdc_out
+        print(f'exit cost     ${exit_usd:.4f} to sell all {aqua_held:,.0f} AQUA held '
+              f'(${aqua_held * price:.4f} at mid, ${usdc_out:.4f} via {venue}); '
+              f'a one-off, not per window')
+    except Exception as e:
+        exit_usd = None
+        print(f'exit cost     unavailable ({e!r:.200})')
+    if pnl is not None and fees_usd is not None:
+        line = f'net p&l       ${pnl - fees_usd:+.4f} after fees'
+        if exit_usd is not None:
+            line += f', ${pnl - fees_usd - exit_usd:+.4f} if the AQUA were sold now'
+        print(line)
     print(f'pool          tps {last["r_tps"]:.4f} AQUA/s, working_supply '
           f'{last["r_working_supply"]:.3e}, boost {last["r_boost"]:.2f}')
 
