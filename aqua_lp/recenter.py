@@ -20,6 +20,21 @@ The AQUA was first planned as an XOXNO loan; XOXNO turned out not to lend AQUA
 (2026-10-29), so `loan_apr` defaults to 0 and is no longer swept. With no loan, doing
 nothing is not flat: it carries the AQUA's own price move, reported in the header.
 
+SCORE (AQUA_LP.md, "Target and scoring") is what rows are ranked by. PnL against holding
+splits exactly into two parts, and the run checks the identity on every row:
+    PnL = SCORE_raw + direction
+    SCORE_raw = rewards + fees - gas - swaps - interest - LVR
+    direction = sum over price steps of (AQUA the book holds - AQUA holding holds) x dp
+Every term is in USDC at the pool price of the moment it accrues: AQUA rewards are valued
+as if sold when earned (then less `aqua_sell_cost`, giving SCORE), and the sim's fees are
+already USD at trade time. LVR is loss-versus-rebalancing: per step, what the range lost
+against a portfolio holding the range's own AQUA at the step's start, x(p0) x dp - dV.
+On an AMM the price moves only by trades, so trade-by-trade steps are the exact LVR, not a
+sampled one. `direction` is reported and never ranked on. The budget is fixed (the book
+above): time a policy spends idle or starved earns nothing and is not forgiven.
+SCORE is also bucketed by UTC day from the window's start; holding scores 0 every day, so
+the t of those daily SCOREs is the paired test against doing nothing.
+
 Reward accrual is the contract's rule (get_rewards_info, verified 2026-10-29):
     our AQUA/s = tps * L_ours / (working_supply + L_ours), only while in range,
 with tps from each `set_rewards_config` event (12-hourly since the 2026-10-06 upgrade).
@@ -63,6 +78,7 @@ DEFAULTS = dict(mgr.DEFAULT_CONFIG, **{
     "rebalance": False,       # swap when one side runs short (the live bot does not)
     "swap_cost": 0.006,
     "reward_mult": 1.0,       # 1.0 = the contract's formula; the live calibration goes here
+    "aqua_sell_cost": 0.0015, # selling reward AQUA into USDC; recorder's exit estimate 10-30
 })
 
 
@@ -104,14 +120,27 @@ def simulate(cfg, stream, curve=None):
     wallet = {"AQUA": debt_aqua, "USDC": cfg["usdc"]}
     pos = None                      # (tick_lower, tick_upper, liquidity_raw)
     out_since, last_recenter = None, -1e18
-    acc = dict(rewards_aqua=0.0, fees_usd=0.0, gas_usd=0.0, swap_usd=0.0, interest_aqua=0.0)
+    acc = dict(rewards_aqua=0.0, fees_usd=0.0, gas_usd=0.0, swap_usd=0.0, interest_aqua=0.0,
+               rewards_usd_acc=0.0, interest_usd_acc=0.0, lvr_usd=0.0, direction_usd=0.0,
+               peak_exposure_usd=0.0)
     count = dict(opens=0, withdraws=0, swaps=0, starved_s=0.0)
     in_range_s = 0.0
     last_ts = ts0
+    daily = {}                      # UTC-day index from ts0 -> SCORE earned that day
+    daily_dir = {}                  # ... and the direction part of PnL that day
 
-    def gas(xlm):
+    def score(now, usd, into=daily):
+        day = int((now - ts0) // 86400)
+        into[day] = into.get(day, 0.0) + usd
+
+    def gas(xlm, now):
         acc["gas_usd"] += xlm * cfg["xlm_usd"]
         wallet["USDC"] -= xlm * cfg["xlm_usd"]     # XLM is topped up from USDC, in effect
+        score(now, -xlm * cfg["xlm_usd"])
+
+    def pos_value(price):
+        aqua, usdc = lt.amounts_for(pos[2], pos[0], pos[1], price)
+        return aqua / lt.SCALE, aqua / lt.SCALE * price + usdc / lt.SCALE
 
     def open_at(s, now):
         nonlocal pos
@@ -135,8 +164,9 @@ def simulate(cfg, stream, curve=None):
                     wallet["AQUA"] += delta / price
                     wallet["USDC"] += -delta - cost
                 acc["swap_usd"] += cost
+                score(now, -cost)
                 count["swaps"] += 1
-                gas(cfg["gas_other_xlm"])
+                gas(cfg["gas_other_xlm"], now)
                 aqua, usdc, value, binding = mgr.size_range(tl, tu, price, wallet, cfg)
         if value < cfg["min_usd"]:
             return False
@@ -148,17 +178,17 @@ def simulate(cfg, stream, curve=None):
         wallet["USDC"] -= liq * pu
         pos = (tl, tu, liq)          # liquidity in raw units (amounts were raw/SCALE)
         count["opens"] += 1
-        gas(cfg["gas_deposit_xlm"])
+        gas(cfg["gas_deposit_xlm"], now)
         return True
 
-    def withdraw_at(s):
+    def withdraw_at(s, now):
         nonlocal pos
         aqua, usdc = lt.amounts_for(pos[2], pos[0], pos[1], s * s)
         wallet["AQUA"] += aqua / lt.SCALE
         wallet["USDC"] += usdc / lt.SCALE
         pos = None
         count["withdraws"] += 1
-        gas(cfg["gas_other_xlm"])
+        gas(cfg["gas_other_xlm"], now)
 
     def in_range(s):
         return pos is not None and lt.tick_sqrt(pos[0]) <= s < lt.tick_sqrt(pos[1])
@@ -176,7 +206,7 @@ def simulate(cfg, stream, curve=None):
                 due = max(out_since + cfg["recenter_grace_s"],
                           last_recenter + cfg["recenter_min_interval_s"])
                 if due <= ts:
-                    withdraw_at(s_prev)
+                    withdraw_at(s_prev, due)
                     if not open_at(s_prev, due):
                         count["starved_s"] += ts - due
                     last_recenter, out_since, seg_start = due, None, max(due, last_ts)
@@ -186,13 +216,20 @@ def simulate(cfg, stream, curve=None):
                 else:
                     count["starved_s"] += dt
             # Rewards and interest over the gap, at the position that held through it.
+            # Both are valued at the gap's price, s_prev, which is the price they accrued at.
+            p_gap = s_prev * s_prev
             if in_range(s_prev):
                 lr = pos[2]
                 ws = cfg["boost_ratio"] * active_l
-                acc["rewards_aqua"] += (tps * cfg["reward_mult"] * lr / (ws + lr)
-                                        * (ts - seg_start))
+                earned = tps * cfg["reward_mult"] * lr / (ws + lr) * (ts - seg_start)
+                acc["rewards_aqua"] += earned
+                acc["rewards_usd_acc"] += earned * p_gap
+                score(ts, earned * p_gap * (1 - cfg["aqua_sell_cost"]))
                 in_range_s += ts - seg_start
-            acc["interest_aqua"] += debt_aqua * cfg["loan_apr"] * dt / YEAR_S
+            interest = debt_aqua * cfg["loan_apr"] * dt / YEAR_S
+            acc["interest_aqua"] += interest
+            acc["interest_usd_acc"] += interest * p_gap
+            score(ts, -interest * p_gap)
         last_ts = ts
 
         # The trade itself: fees for the part of its path inside our range.
@@ -205,6 +242,22 @@ def simulate(cfg, stream, curve=None):
                 fee = fee_lp * frac * pos[2] / (active_l + pos[2])
                 acc["fees_usd"] += fee
                 wallet["USDC"] += fee
+                score(ts, fee)
+        # The price step s_prev -> s1 (through s0, which only the fee path above needs):
+        # split what it did to the book into direction and the range's LVR.
+        if s1 != s_prev:
+            pa, pb = s_prev * s_prev, s1 * s1
+            held = wallet["AQUA"] + acc["rewards_aqua"] - acc["interest_aqua"] - debt_aqua
+            if pos is not None:
+                x0, v0 = pos_value(pa)
+                _, v1 = pos_value(pb)
+                lvr = x0 * (pb - pa) - (v1 - v0)
+                acc["lvr_usd"] += lvr
+                score(ts, -lvr)
+                held += x0
+            acc["direction_usd"] += held * (pb - pa)
+            score(ts, held * (pb - pa), daily_dir)
+            acc["peak_exposure_usd"] = max(acc["peak_exposure_usd"], abs(held) * pa)
         if pos is not None:
             if in_range(s1):
                 out_since = None
@@ -222,8 +275,13 @@ def simulate(cfg, stream, curve=None):
     # PnL against doing nothing (wallet AQUA == loan, USDC idle), both at the closing price.
     pnl = (aqua_held - owed) * p_end + usdc_held - cfg["usdc"]
     days = (last_ts - ts0) / 86400
-    lp_price = pnl - (acc["rewards_aqua"] * p_end + acc["fees_usd"] - acc["gas_usd"]
-                      - acc["swap_usd"] - acc["interest_aqua"] * p_end)
+    score_raw = (acc["rewards_usd_acc"] + acc["fees_usd"] - acc["gas_usd"] - acc["swap_usd"]
+                 - acc["interest_usd_acc"] - acc["lvr_usd"])
+    sell = acc["rewards_usd_acc"] * cfg["aqua_sell_cost"]
+    days_scored = [daily.get(d, 0.0) for d in range(int((last_ts - ts0) // 86400) + 1)]
+    n = len(days_scored)
+    sd = statistics.stdev(days_scored) if n > 1 else 0.0
+    dir_days = [daily_dir.get(d, 0.0) for d in range(n)]
     return {
         "cfg": {k: cfg[k] for k in ("era", "width_ticks", "deploy_usd", "recenter_grace_s",
                                     "recenter_min_interval_s", "boost_ratio", "loan_apr",
@@ -233,7 +291,20 @@ def simulate(cfg, stream, curve=None):
         "rewards_aqua": acc["rewards_aqua"], "rewards_usd": acc["rewards_aqua"] * p_end,
         "fees_usd": acc["fees_usd"], "gas_usd": acc["gas_usd"], "swap_usd": acc["swap_usd"],
         "interest_usd": acc["interest_aqua"] * p_end,
-        "lp_price_usd": lp_price,      # the residual: being pushed through the range
+        "score_usd": score_raw - sell, "score_per_day": (score_raw - sell) / days,
+        "score_t": (statistics.mean(days_scored) / (sd / n ** 0.5)) if sd > 0 else 0.0,
+        "score_days": n,
+        "rewards_usd_acc": acc["rewards_usd_acc"], "sell_usd": sell,
+        "interest_usd_acc": acc["interest_usd_acc"], "lvr_usd": acc["lvr_usd"],
+        "direction_usd": acc["direction_usd"],
+        # Risk, not edge: E[direction] is 0 for any policy if the price is a martingale,
+        # but how widely it swings depends on how much AQUA the policy ends up holding.
+        "direction_sd_day": statistics.stdev(dir_days) if n > 1 else 0.0,
+        # Daily sd understates it when exposure builds (swapping to stay funded buys the
+        # falling side for days), so also the largest AQUA held beyond holding's, in USD.
+        "peak_exposure_usd": acc["peak_exposure_usd"],
+        # PnL = SCORE_raw + direction exactly; anything left is an accounting bug.
+        "identity_err": pnl - (score_raw + acc["direction_usd"]),
         "in_range": in_range_s / max(1, last_ts - ts0),
         "starved_frac": count["starved_s"] / max(1, last_ts - ts0),
         **{k: v for k, v in count.items() if k != "starved_s"},
@@ -272,13 +343,15 @@ def grid(era):
 def fmt(r):
     c = r["cfg"]
     return ("w=%4d grace=%5d minint=%5d reb=%-5s br=%.1f apr=%.2f rm=%.1f dep=%3.0f | "
-            "PnL %+7.2f (%+6.3f/d)  rew %6.2f (%7.0f AQUA)  fees %5.2f  LP %+7.2f  gas %5.2f"
-            "  swap %4.2f  int %4.2f | inR %5.1f%%  starved %4.1f%%  opens %4d" % (
+            "SCORE %+6.2f (%+6.3f/d t %+5.1f) = rew %5.2f (%6.0f AQUA) + fees %5.2f"
+            " - gas %4.2f - swap %5.2f - int %4.2f - LVR %5.2f - sell %4.2f"
+            " | dir %+7.2f (sd %4.2f/d, peak $%5.1f)  PnL %+7.2f | inR %5.1f%%  starved %4.1f%%  opens %4d" % (
                 c["width_ticks"], c["recenter_grace_s"], c["recenter_min_interval_s"],
                 c["rebalance"], c["boost_ratio"], c["loan_apr"], c["reward_mult"],
-                c["deploy_usd"], r["pnl_usd"], r["pnl_per_day"], r["rewards_usd"],
-                r["rewards_aqua"], r["fees_usd"], r["lp_price_usd"], r["gas_usd"],
-                r["swap_usd"], r["interest_usd"], r["in_range"] * 100,
+                c["deploy_usd"], r["score_usd"], r["score_per_day"], r["score_t"],
+                r["rewards_usd_acc"], r["rewards_aqua"], r["fees_usd"], r["gas_usd"],
+                r["swap_usd"], r["interest_usd_acc"], r["lvr_usd"], r["sell_usd"],
+                r["direction_usd"], r["direction_sd_day"], r["peak_exposure_usd"], r["pnl_usd"], r["in_range"] * 100,
                 r["starved_frac"] * 100, r["opens"]))
 
 
@@ -291,16 +364,26 @@ def sweep(era):
     path = os.path.join(OUT, "recenter_%s.txt" % era)
     with open(path, "w") as fh:
         r0 = rows[0]
+        worst = max(abs(r["identity_err"]) for r in rows)
+        if worst > 1e-6:
+            raise SystemExit("PnL != SCORE_raw + direction by $%.6f: accounting bug" % worst)
         head = ("era %s: %.1f days, AQUA %+.1f%% over the window, %d configs in %.0fs\n"
+                "Ranked by SCORE: rewards (valued when earned, less a %.2f%% sale) + fees - gas"
+                " - swaps - interest - LVR, USDC, on the fixed book ($%.0f AQUA + $%.2f USDC).\n"
+                "t is over %d daily SCOREs (holding scores 0 every day). dir is the price-direction"
+                " part of PnL and is not ranked on; PnL = SCORE + sell + dir (checked, worst"
+                " error $%.1e).\n"
                 "PnL is against doing nothing (the same AQUA held, USDC idle); doing nothing"
                 " itself made %+.2f USD on the $%.0f of AQUA.\n" % (
                     era, r0["days"], r0["price_move"] * 100, len(rows), time.time() - t0,
+                    DEFAULTS["aqua_sell_cost"] * 100, DEFAULTS["aqua_usd"], DEFAULTS["usdc"],
+                    r0["score_days"], worst,
                     DEFAULTS["aqua_usd"] * r0["price_move"], DEFAULTS["aqua_usd"]))
         fh.write(head)
         fh.write("\nGRID (boost_ratio 1.5, no loan, rewards at the contract formula), best first\n")
         grid_rows = [r for c, r in zip(configs, rows) if set(c) <= {
             "era", "width_ticks", "recenter_grace_s", "recenter_min_interval_s", "rebalance"}]
-        for r in sorted(grid_rows, key=lambda r: -r["pnl_usd"]):
+        for r in sorted(grid_rows, key=lambda r: -r["score_usd"]):
             fh.write(fmt(r) + "\n")
         fh.write("\nSENSITIVITIES at the default policy (grace 900 / min interval 1800, no swaps)\n")
         for c, r in zip(configs, rows):

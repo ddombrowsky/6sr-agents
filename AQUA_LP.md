@@ -152,6 +152,88 @@ keep values so that only the amount you're willing to have converted is usable.
 3. After 1–2 weeks, check the calibration against the kill criterion.
 4. Only then build the trainer on the simulator, with the live corrections.
 
+## Target and scoring (agreed 2026-10-30, `aqua_lp/recenter.py`)
+
+The trainer has no label to predict. Its candidates are re-centring policies (width,
+grace, size, keep values, swapping or not), and each is scored by replaying it through the
+simulator. **The target is the most reward + fees a policy earns after everything it costs,
+with AQUA's price direction taken out.**
+
+**SCORE, in USDC, on a fixed budget:**
+
+    SCORE = rewards + fees − gas − swaps − interest − LVR − selling cost
+
+- **Each term is valued when it accrues.** Rewards are paid in AQUA only. Each step's AQUA
+  is valued at that step's pool price, as if sold when earned, less `aqua_sell_cost`
+  (0.15%, the recorder's exit estimate on 2026-10-30). Swap fees come in both tokens; the
+  simulator's fees are already USD at trade time (`prep.py` values the AQUA fees at the
+  trade's price). Valuing at the end of the window instead would let direction back in: the
+  same AQUA earned early in a rally would score more than AQUA earned early in a decline.
+  Keeping AQUA after it's earned is a separate bet, and it belongs in the direction part.
+- **LVR (loss-versus-rebalancing)** is what the range loses, per price step, against a
+  portfolio holding the range's own AQUA at the start of the step: `x(p0)·Δp − ΔV`. It's
+  the cost of being traded against at stale prices, and it grows with volatility and
+  concentration, so it's what stops the narrowest range winning automatically. On an AMM
+  the price moves only by trades, so trade-by-trade steps give the exact LVR, not a
+  sampled one.
+- **Fixed budget.** Every candidate gets the same book ($50 AQUA + $92.60 USDC). Time a
+  policy spends idle or starved earns nothing and is not forgiven. A score per deployed
+  dollar would excuse the live default's 94.5% idle time; this one doesn't.
+
+**What's left is direction, and it's reported but never ranked on.** PnL against holding
+splits exactly:
+
+    PnL = SCORE + selling cost + direction
+    direction = Σ over price steps of (AQUA the book holds − AQUA holding holds) × Δp
+
+`recenter.py sweep` checks this identity on every row and refuses to write a report if it
+is off by more than $1e-6 (worst so far: $6e-13). **Direction cancels in expectation, not
+path by path:** for any policy, its expected value is zero if the price is a martingale.
+But how widely it swings depends on how much AQUA the policy ends up holding, so it's
+reported as risk: `dir` (realised), its daily sd, and `peak` (the most AQUA held beyond
+what holding holds, in USD). The daily sd understates the risk whenever exposure builds
+over days. Swapping to stay funded buys the falling side all the way down, so peak
+exposure is the figure to read.
+
+A one-way move through a range has almost no LVR. In the limit it is zero: a range that
+turns all its USDC into AQUA on the way down loses nothing against a portfolio that
+rebalances along with it. That conversion lands in `direction`. So narrow re-centring
+ranges show small LVR and large direction swings, which is correct, and is why the risk
+columns matter.
+
+**Scoring across candidates.** Score is bucketed by UTC day from the window's start.
+Holding scores 0 every day, so the t of the daily scores is the paired test against doing
+nothing. For the trainer, the same structure as `numerai_engine`: the lower confidence
+bound of the paired per-era difference from a pinned baseline policy, with the most recent
+window sealed as a holdout until promotion. Not built yet: the robustness check that a
+candidate still scores when its range is shifted by one tick spacing (the re-run below
+showed rankings reorder at that scale).
+
+**First results** (`out/recenter_post.txt`, `out/recenter_pool.txt`):
+
+| era | policy | SCORE | /day | t | dir | peak | PnL |
+|---|---|---|---|---|---|---|---|
+| post (22.4 d, AQUA −21%) | 60 ticks, 1 h grace, swaps | **+$11.87** | +0.53 | 5.2 | −$16.87 | $87 | −$4.98 |
+| post | 120 ticks, 15 min grace, swaps | +$6.98 | +0.31 | 4.5 | −$12.36 | $87 | −$5.36 |
+| post | 1920 ticks, no swaps | +$0.83 | +0.04 | 17.9 | −$5.33 | $44 | −$4.50 |
+| post | **live default** (120, 15 min, no swaps) | +$0.46 | +0.02 | 1.2 | −$17.20 | $86 | −$16.73 |
+| pool (182 d, AQUA −16%) | 120 ticks, 1 h grace, swaps | +$26.18 | +0.14 | 5.4 | −$98.13 | $91 | −$71.85 |
+
+1. **Every grid policy scores positive; every one still has negative PnL.** The edge is real
+   but small (best: $0.53/day on $40 deployed), and price direction is several times larger.
+2. **Swapping is what wins**, because policies that don't swap end up starved. The live bot
+   deliberately doesn't swap, so the best policy here isn't one it can run yet.
+3. **The swap cost assumption dominates the narrow rows.** `swap_cost` defaults to 0.6%;
+   the recorder's exit estimate puts selling AQUA at about 0.15%. At 0.15% the top row's
+   swap cost falls from $5.67 to $1.44 and SCORE rises to +$16.03. Measuring it live is
+   worth more than any parameter in the grid.
+4. **Pool-era rewards before 2026-10-06 are hypothetical** (the old rule paid differently),
+   and the eras are short and correlated, so the t values overstate confidence.
+
+**Open:** kill-criterion item 2 says "beats doing nothing after all costs". Under SCORE,
+most policies pass; under PnL, none do. Decide which one the criterion means before the
+1–2 week check.
+
 ## Re-centring backtest under the current rule (2026-10-29, `aqua_lp/recenter.py`)
 
 The live manager's policy (its own `centred_range` / `size_range`) runs on replayed pool
