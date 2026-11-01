@@ -1503,8 +1503,12 @@ def select_parents(performances, state, count=2):
     order if everything looks the same.
 
     "Actually differs" is the domain's call -- DOMAIN.config_signature -- because which
-    parameters define a strategy's behaviour is exactly what a domain is.
+    parameters define a strategy's behaviour is exactly what a domain is. So is "close
+    enough to count as the same": a domain may also supply near_duplicate(entry_a,
+    entry_b), and a candidate it calls a near-copy of an already chosen parent is skipped
+    the same way.
     """
+    near_duplicate = getattr(DOMAIN, 'near_duplicate', None)
     chosen = []
     seen_signatures = []
     for name, score in performances:
@@ -1512,6 +1516,8 @@ def select_parents(performances, state, count=2):
             continue
         signature = DOMAIN.config_signature(state[name])
         if signature is not None and signature in seen_signatures:
+            continue
+        if near_duplicate and any(near_duplicate(state[name], state[c]) for c, _ in chosen):
             continue
         chosen.append((name, score))
         seen_signatures.append(signature)

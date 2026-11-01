@@ -73,9 +73,11 @@ bound, so a noisy genome cannot outrank a steady one on luck.
 Plus a LIVE term for genomes that have been submitted (paired_scores.md): Numerai's own
 live scores, the only results no genome was selected on. update_live_ledger() pairs each
 submitted genome's corr60/mmc60 against the template slot's on the same round, keyed by
-genome hash; live_adjustment() turns that into a shrunk, overlap-discounted mean, added
-to the backtest lcb in the same units. A genome never submitted gets exactly 0.0 and is
-scored as before.
+genome hash; live_adjustment() pools those rounds over the genome's FAMILY (submitted
+genomes whose paired SELECT series correlates >= LIVE_FAMILY_CORR with its own, so a fresh
+clone inherits its near-copies' live record) and turns them into a shrunk,
+overlap-discounted mean, added to the backtest lcb in the same units. A genome with no
+submitted family member gets exactly 0.0 and is scored as before.
 """
 import fcntl
 import hashlib
@@ -249,6 +251,17 @@ LIVE_OVERLAP = 5.0
 LIVE_PRIOR_N = 4.0
 LIVE_WEIGHT = 1.0
 LIVE_LEDGER_EVERY_S = 6 * 3600
+# Live evidence is pooled across a genome's FAMILY, not keyed by its hash alone. Every
+# cycle clones near-copies of the leaders, so keyed by hash each new clone started with no
+# live record while its siblings had weeks of it -- on 2026-10-31 each of the top 25
+# genomes correlated above 0.9 with ~7 submitted genomes, and the population was ranked as
+# if none of their live losses existed. Family = genomes whose per-era paired difference
+# vs the template on the full SELECT split correlates >= LIVE_FAMILY_CORR with this one's
+# (the same series score() ranks on, so "family" means "would have ranked alike"). Each
+# member's rounds weigh by that correlation; a round several members were scored on counts
+# once (see live_adjustment). The genome's own rounds always count, at 1.0.
+LIVE_FAMILY_CORR = 0.9
+LIVE_FAMILY_MIN_ERAS = 50
 
 
 def log(msg):
@@ -1039,8 +1052,8 @@ def score(res, ref=None):
     if live is None:
         return STARTING_SCORE + SCORE_SCALE * p['lcb'], why
     return STARTING_SCORE + SCORE_SCALE * (p['lcb'] + LIVE_WEIGHT * adj), (
-        f'{why}; live {adj:+.4f} over {live["used"]} rounds ({live["final"]} final), '
-        f'n_eff {live["n_eff"]:.1f}')
+        f'{why}; live {adj:+.4f} over {live["used"]} rounds ({live["final"]} final, '
+        f'{live["own"]} own, family of {live["family"]}), n_eff {live["n_eff"]:.2f}')
 
 
 # --------------------------------------------------------------- quick / smoke
@@ -1774,33 +1787,108 @@ def _live_ledger():
     return _ledger_cache[1]
 
 
+_series_cache = {}
+_family_cache = {}
+
+
+def _paired_series(h):
+    """{era: payout-metric difference vs the reference} for genome h's full SELECT result,
+    or None. Results are immutable per hash, so this is cached per (hash, reference,
+    weights)."""
+    rh = reference_hash()
+    w = weights()
+    key = (h, rh, w['corr'], w['mmc'])
+    if key not in _series_cache:
+        out = None
+        res, ref = result(h), (result(rh) if rh else None)
+        if (res and ref and res.get('status') == 'ok' and ref.get('status') == 'ok'
+                and h != rh):
+            r = {e: (c, b) for e, c, b in zip(ref['eras'], ref['corr'], ref['bmc'])
+                 if b is not None}
+            out = {e: w['corr'] * (c - r[e][0]) + w['mmc'] * (b - r[e][1])
+                   for e, c, b in zip(res['eras'], res['corr'], res['bmc'])
+                   if b is not None and e in r}
+        _series_cache[key] = out
+    return _series_cache[key]
+
+
+def live_family(h):
+    """-> {genome: similarity} of ledger genomes whose live rounds count for h: h itself
+    at 1.0 if submitted, plus every submitted genome whose paired SELECT series correlates
+    >= LIVE_FAMILY_CORR with h's (see above). {} when nothing applies."""
+    led = _live_ledger().get('genomes') or {}
+    if not h or not led:
+        return {}
+    w = weights()
+    key = (h, _ledger_cache[0], reference_hash(), w['corr'], w['mmc'])
+    if key in _family_cache:
+        return _family_cache[key]
+    fam = {h: 1.0} if h in led else {}
+    a = _paired_series(h)
+    if a and np.std(list(a.values())) > 0:
+        for g in led:
+            if g == h:
+                continue
+            b = _paired_series(g)
+            if not b:
+                continue
+            common = sorted(set(a) & set(b))
+            if len(common) < LIVE_FAMILY_MIN_ERAS:
+                continue
+            x = np.array([a[e] for e in common])
+            y = np.array([b[e] for e in common])
+            if x.std() == 0 or y.std() == 0:
+                continue
+            r = float(np.corrcoef(x, y)[0, 1])
+            if np.isfinite(r) and r >= LIVE_FAMILY_CORR:
+                fam[g] = r
+    _family_cache[key] = fam
+    return fam
+
+
 def live_adjustment(h):
-    """-> (adj, detail): genome h's live term, in lcb units (see LIVE_* above). (0.0, None)
-    when h has no ledger rounds old enough to count -- the score is then exactly the
-    backtest's."""
+    """-> (adj, detail): genome h's live term, in lcb units (see LIVE_* above), from the
+    live rounds of h's family (live_family). (0.0, None) when no family round is old
+    enough to count -- the score is then exactly the backtest's.
+
+    A round several family members were scored on (one per slot) is ONE observation: their
+    diffs are averaged by similarity and the round weighs day/60 times the best member
+    similarity. `t` (mean over its standard error at n_eff) is what the promotion veto in
+    domain_numerai.live_track_record reads; the score uses the shrunk mean `adj` only."""
     try:
-        g = (_live_ledger().get('genomes') or {}).get(h) if h else None
-        if not g:
+        led = _live_ledger().get('genomes') or {}
+        fam = live_family(h)
+        if not fam:
             return 0.0, None
         w = weights()
-        ws, ds, final = [], [], 0
-        for e in g['rounds'].values():
-            day = LIVE_FULL_DAY if e['resolved'] else min(e['day'] or 0, LIVE_FULL_DAY)
-            if day < LIVE_MIN_DAY:
-                continue
-            ws.append(day / LIVE_FULL_DAY)
-            ds.append(w['corr'] * (e['corr60'] - e['tmpl_corr60'])
-                      + w['mmc'] * (e['mmc60'] - e['tmpl_mmc60']))
-            final += bool(e['resolved'])
-        if not ws:
+        per_round = {}
+        for g, sim in fam.items():
+            for n, e in led[g]['rounds'].items():
+                day = LIVE_FULL_DAY if e['resolved'] else min(e['day'] or 0, LIVE_FULL_DAY)
+                if day < LIVE_MIN_DAY:
+                    continue
+                d = (w['corr'] * (e['corr60'] - e['tmpl_corr60'])
+                     + w['mmc'] * (e['mmc60'] - e['tmpl_mmc60']))
+                per_round.setdefault(n, []).append((sim, day / LIVE_FULL_DAY, d,
+                                                    bool(e['resolved']), g == h))
+        if not per_round:
             return 0.0, None
+        ws, ds, final, own = [], [], 0, 0
+        for obs in per_round.values():
+            sims = np.array([o[0] for o in obs])
+            ds.append(float(np.average([o[2] for o in obs], weights=sims)))
+            ws.append(max(o[0] * o[1] for o in obs))
+            final += any(o[3] for o in obs)
+            own += any(o[4] for o in obs)
         ws, ds = np.array(ws), np.array(ds)
         m = float(np.average(ds, weights=ws))
         sd = max(float(np.sqrt(np.average((ds - m) ** 2, weights=ws))), LIVE_SD_FLOOR)
         n_eff = float(ws.sum()) / LIVE_OVERLAP
         adj = m * n_eff / (n_eff + LIVE_PRIOR_N)
-        return adj, {'rounds': len(g['rounds']), 'used': len(ws), 'final': final,
-                     'mean': m, 'sd': sd, 'n_eff': n_eff, 'adj': adj}
+        t = m / (sd / np.sqrt(n_eff)) if n_eff > 0 else 0.0
+        return adj, {'rounds': sum(len(led[g]['rounds']) for g in fam), 'used': len(ws),
+                     'final': final, 'own': own, 'family': len(fam), 'mean': m,
+                     'sd': sd, 'n_eff': n_eff, 'adj': adj, 't': float(t)}
     except Exception as e:
         log(f'live adjustment for {h} failed ({type(e).__name__}: {e}); using 0')
         return 0.0, None

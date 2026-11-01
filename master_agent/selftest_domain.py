@@ -1370,13 +1370,19 @@ except Exception as e:      # numpy missing outside the container
     skip('numerai live term', f'cannot import numerai_engine: {type(e).__name__}: {e}')
 if NE is not None:
     _ne_saved = (NE.LIVE_LEDGER_FILE, NE.SUBMISSIONS_DIR, NE.live_scores, NE.weights,
-                 NE._ledger_cache)
+                 NE._ledger_cache, NE._paired_series, NE._family_cache)
     _ne_dir = Path(tempfile.mkdtemp(prefix='numerai_selftest_'))
     try:
         NE.LIVE_LEDGER_FILE = _ne_dir / 'live_ledger.json'
         NE.SUBMISSIONS_DIR = _ne_dir / 'submissions'
         NE._ledger_cache = (None, {})
         NE.weights = lambda: {'corr': 3.0, 'mmc': 15.0, 'target': 'target_ender_60'}
+        # Family lookup reads cached full results; stubbed so nothing real is read. With
+        # no series every genome's family is itself alone -- the pre-family behaviour the
+        # checks below pin.
+        _series = {}
+        NE._paired_series = lambda h: _series.get(h)
+        NE._family_cache = {}
         _rng = random.Random(7)
         _eras = list(range(1, 61))
 
@@ -1459,12 +1465,36 @@ if NE is not None:
         _c = _res('cccc', 0.003)
         check('numerai: a genome absent from a non-empty ledger is scored as before',
               NE.score(_c, _ref) == _old_score(_c) and NE.live_adjustment('cccc') == (0.0, None))
+        # Family pooling: 'eeee' was never submitted, but its SELECT series tracks
+        # aaaa's (r ~0.99) and not bbbb's, so it inherits aaaa's live round at weight r.
+        _base = [_rng.gauss(0, 0.05) for _ in range(80)]
+        _series['aaaa'] = {e: v for e, v in enumerate(_base)}
+        _series['eeee'] = {e: v + _rng.gauss(0, 0.005) for e, v in enumerate(_base)}
+        _series['bbbb'] = {e: _rng.gauss(0, 0.05) for e in range(80)}
+        NE._family_cache = {}
+        _fam = NE.live_family('eeee')
+        check('numerai: a never-submitted near-copy finds its submitted sibling as family',
+              set(_fam) == {'aaaa'} and _fam['aaaa'] >= NE.LIVE_FAMILY_CORR, repr(_fam))
+        _ea, _ed = NE.live_adjustment('eeee')
+        _r = _fam.get('aaaa', 0.0)
+        _en = _r / NE.LIVE_OVERLAP
+        check('numerai: family rounds weigh day/60 x similarity',
+              _ed is not None and _ed['own'] == 0 and _ed['family'] == 1
+              and abs(_ea - _d * _en / (_en + NE.LIVE_PRIOR_N)) < 1e-12, repr(_ed))
+        _series['bbbb'] = {e: v + _rng.gauss(0, 0.005) for e, v in enumerate(_base)}
+        NE._family_cache = {}
+        _ea2, _ed2 = NE.live_adjustment('eeee')
+        check('numerai: two family members on different rounds are two observations',
+              _ed2 is not None and _ed2['family'] == 2 and _ed2['used'] == 2, repr(_ed2))
+        check('numerai: the live veto stat is reported',
+              _ed2 is not None and 't' in _ed2)
+        NE._family_cache = {}
         NE.LIVE_LEDGER_FILE.write_text('{not json')
         check('numerai: an unreadable ledger falls back to the backtest-only score',
               NE.score(_a, _ref) == _old_score(_a))
     finally:
         (NE.LIVE_LEDGER_FILE, NE.SUBMISSIONS_DIR, NE.live_scores, NE.weights,
-         NE._ledger_cache) = _ne_saved
+         NE._ledger_cache, NE._paired_series, NE._family_cache) = _ne_saved
         shutil.rmtree(_ne_dir, ignore_errors=True)
 
 # --------------------------------------------------------------------------------- done

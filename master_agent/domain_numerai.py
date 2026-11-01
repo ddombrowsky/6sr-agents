@@ -19,9 +19,11 @@ it, the same relationship domain_forecast.py has to forecast_engine.py.
     pinned template genome, of CORR_MULT * CORR + MMC_MULT * BMC on the SELECT eras --
     the live round's payout multipliers, with BMC (contribution beyond both v5.3
     benchmark models jointly) standing in for MMC -- plus, for a
-    genome that has been submitted, a slowly-accumulating live term from Numerai's own
-    scores, paired against the template slot (numerai_engine.live_adjustment; exactly 0
-    for a genome never submitted). See the engine docstring and paired_scores.md.
+    genome whose FAMILY has been submitted, a slowly-accumulating live term from Numerai's
+    own scores, paired against the template slot (numerai_engine.live_adjustment, pooled
+    over every submitted genome whose SELECT series correlates >= LIVE_FAMILY_CORR with
+    this one's; exactly 0 when no family member has been submitted). See the engine
+    docstring and paired_scores.md.
   * HOLDOUT (the most recent validation eras) is scored at evaluation time but written
     to a separate file, with real MMC against Numerai's meta model (which exists only
     for those eras). Nothing ranks on it; report_experiments() prints it only as an
@@ -323,6 +325,44 @@ def config_signature(state_entry):
         return None
 
 
+# config_signature only separates genomes that predict EXACTLY alike. On 2026-10-23 the
+# top 11 genomes sat within 0.001 of each other on SELECT lcb with per-era payout metrics
+# correlated ~0.98, and 28 of 96 full evaluations correlated above 0.995 with an earlier
+# one: select_parents kept cloning two points of one family. Above this correlation two
+# parents are one family to it (monitor.select_parents, via near_duplicate).
+NEAR_DUPLICATE_CORR = 0.99
+
+
+def _metric_by_era(eng, state_entry):
+    res = eng.result(eng.genome_hash(state_entry['path']))
+    if not res or res.get('status') != 'ok' or not res.get('eras'):
+        return None
+    w = eng.weights()
+    return {e: w['corr'] * c + w['mmc'] * b
+            for e, c, b in zip(res['eras'], res['corr'], res['bmc']) if b is not None}
+
+
+def near_duplicate(entry_a, entry_b):
+    """Do these two strategies' full results move together era by era, above
+    NEAR_DUPLICATE_CORR on the payout metric? False whenever either cannot be measured:
+    this only steers which parents get cloned, so it fails open."""
+    eng = _engine()
+    if eng is None:
+        return False
+    try:
+        a, b = _metric_by_era(eng, entry_a), _metric_by_era(eng, entry_b)
+        if not a or not b:
+            return False
+        common = sorted(set(a) & set(b))
+        if len(common) < 5:
+            return False
+        import numpy as np
+        r = np.corrcoef([a[e] for e in common], [b[e] for e in common])[0, 1]
+        return bool(np.isfinite(r) and r > NEAR_DUPLICATE_CORR)
+    except Exception:
+        return False
+
+
 # --------------------------------------------------------------------- criterion 2
 
 def replay(strategy_dir):
@@ -393,6 +433,20 @@ HOLDOUT_T_MIN = 1.3
 # shorter HOLDOUT as above, that is 0.7. Still requires a positive HOLDOUT advantage,
 # plus the SELECT lcb > 0 every candidate needs.
 RANK_SLOT_T_MIN = 0.7
+
+# The LIVE veto. HOLDOUT is the last span with meta-model data in the v5.3 cache (eras
+# 1133-1226; Numerai no longer publishes v5.3 training/validation data, so it cannot be
+# refreshed), and every promotion decision spends a little of its independence. Live
+# rounds are the only evidence no genome was selected on. On 2026-10-31 every top genome
+# showed HOLDOUT MMC +0.004..+0.006 over the template while all three evolved slots ran
+# BELOW the template slot on live mmc60 -- the two disagree, and live is the one that
+# pays. So a genome whose family's live record (numerai_engine.live_adjustment, pooled
+# across near-copies) is behind the template by LIVE_VETO_T standard errors, on at least
+# LIVE_VETO_MIN_NEFF independent looks (n_eff 0.5 = sum of day/60 weights 2.5, e.g. 2.5
+# final rounds or 15 rounds at day 10), is not promoted and takes no rank slot, whatever
+# HOLDOUT says. One-sided on purpose: a good live record does not bypass HOLDOUT.
+LIVE_VETO_T = 1.0
+LIVE_VETO_MIN_NEFF = 0.5
 
 
 # Which genomes the daemon submits each round, to which Numerai slots (all Classic, all
@@ -525,6 +579,11 @@ def live_track_record(name, t_min=HOLDOUT_T_MIN):
         return False, 'genome not evaluated yet'
     if not sel or sel['lcb'] <= 0:
         return False, 'does not beat the template on SELECT'
+    _adj, live = eng.live_adjustment(h)
+    if live and live['n_eff'] >= LIVE_VETO_MIN_NEFF and live['t'] <= -LIVE_VETO_T:
+        return False, (f'live record vs template {live["mean"]:+.4f} (t={live["t"]:.1f}, '
+                       f'n_eff {live["n_eff"]:.2f}, {live["used"]} rounds, family of '
+                       f'{live["family"]}) is behind by more than {LIVE_VETO_T} SE')
     if not hp:
         return False, 'no HOLDOUT evaluation with MMC for this genome'
     if hp['t'] < t_min:
@@ -865,7 +924,8 @@ def report_live(live_name):
     led = eng._live_ledger()
     genomes = led.get('genomes') or {}
     if genomes:
-        print('  live ledger (per genome, vs template; adj is added to the score):')
+        print('  live ledger (per genome, vs template, pooled over its family; adj is '
+              'added to the score):')
     for h, g in sorted(genomes.items()):
         rounds = g['rounds']
         adj, live = eng.live_adjustment(h)
@@ -873,8 +933,11 @@ def report_live(live_name):
                 f'({sum(e["resolved"] for e in rounds.values())} final), slots '
                 f'{",".join(sorted({e["slot"] for e in rounds.values()}))}')
         if live:
-            line += (f': mean {live["mean"]:+.4f} sd {live["sd"]:.4f} n_eff '
-                     f'{live["n_eff"]:.2f} -> adj {adj:+.4f}')
+            line += (f': family of {live["family"]}, {live["used"]} round(s) used '
+                     f'({live["own"]} own): mean {live["mean"]:+.4f} sd {live["sd"]:.4f} '
+                     f'n_eff {live["n_eff"]:.2f} t {live["t"]:+.1f} -> adj {adj:+.4f}')
+            if live['n_eff'] >= LIVE_VETO_MIN_NEFF and live['t'] <= -LIVE_VETO_T:
+                line += ' VETOED'
         else:
             line += f': none past day {eng.LIVE_MIN_DAY} yet, adj 0'
         print(line)

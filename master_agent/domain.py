@@ -48,6 +48,9 @@ sixth is one the list omits.
    two strategies are the same strategy" is a question only the domain can answer -- for
    sdex it is the threshold band, the size and the basis gate. Ranking on a
    signature the loop invented would silently spend both revision slots on one point.
+   A domain may also supply near_duplicate(entry_a, entry_b) -> bool (OPTIONAL, fails
+   open to False) for strategies whose signatures differ but which behave almost alike;
+   select_parents skips those too. Not in CONTRACT: equal signatures are the bar.
 
    `obs` is whatever the domain wants -- the loop only ever tests `obs is None` and hands
    it back. Do not make the loop read an attribute of it.
