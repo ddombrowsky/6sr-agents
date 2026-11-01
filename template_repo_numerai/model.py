@@ -22,22 +22,26 @@ The engine chooses every row. fit() never sees a held-out era and predict() neve
 target; the held-out targets file is not even readable from that process. The score is
 computed by the engine from what predict() returns.
 
-  X      numpy int8 (n_rows, 780): the `medium` feature set, bins 0..4 (2 = missing)
+  X      numpy int8 (n_rows, 350): Numerai v6.0's `medium` feature set (its one text
+         feature, feature_country, excluded), bins 0..4 (2 = missing)
   y      numpy float32 (n_rows,): the target named by config["target"] (default
-         "target", the payout target), bins 0, .25, .5, .75, 1; rows where it is
-         unresolved are already dropped
-  eras   numpy int16 (n_rows,): era number per row (weekly)
-  data   {"feature_names": [...780], "target_names": [...41],
+         "target" = target_jupiter_60, the 60-day payout target), bins 0, .25, .5,
+         .75, 1; rows where it is unresolved are already dropped
+  eras   numpy int16 (n_rows,): era number per row (one per weekly date)
+  data   {"feature_names": [...350], "target_names": [...24],
           "train_target": fn(name) -> float32 array of that target for these same rows,
-          NaN where unresolved}   -- for target ensembles
+          NaN where unresolved,   -- for target ensembles
+          "bench_names": ["lgbm_jupiter_60"],
+          "train_bench": fn(name) -> that benchmark's predictions for these same rows,
+          NaN where absent (training rows only; predict() never gets them)}
 
 predict() must return one float per row of X. Only the ORDER within each era matters.
 
 ## Budget
 
-Every genome gets the same budget: training on every 7th of eras 1-900 (~670k rows),
+Every genome gets the same budget: training on every 7th of eras 1-905 (~700k rows),
 predicting ~2.0M held-out rows, 8 CPU threads, 1800 seconds wall clock for the
-whole thing, ~10 GB RAM. The default model takes ~6 minutes. Over budget is a failed
+whole thing, ~10 GB RAM. The default model takes ~4.5 minutes. Over budget is a failed
 evaluation. Do not set n_jobs/num_threads: the engine sets the thread count.
 
 ## Structure
@@ -69,7 +73,7 @@ def neutralize(pred, X, eras, proportion):
 
     Per era: rank the predictions, regress them on the (centered) features by least
     squares, subtract `proportion` of the fitted part, rescale. Phase 0 measured 0.5
-    against all 780 features as a real BMC gain at a small CORR cost. Normal equations
+    against all the features as a real BMC gain at a small CORR cost. Normal equations
     with a tiny ridge, not lstsq: ~10x faster for the same answer here.
     """
     from scipy.stats import rankdata

@@ -22,16 +22,22 @@ not stop the revision LLM, which runs as root, from reading them while it writes
 genome -- the plausibility ceiling, the sealed HOLDOUT and, in Phase 2, Numerai's own
 live scores are the defences against that (NUMERAI.md "Design problem 2").
 
+DATA (since 2026-11-01): Numerai Classic v6.0 "Unity", medium feature set, built by
+/opt/numerai_v6_cache.py into cache/v6.0_medium. v6.0 rows are (numerai_ticker, date);
+the cache numbers each weekly date as an era (1 = 2003-01-03), so train holds eras
+1..835 and validation 836..1231. v5.x data was retired by Numerai (training/validation
+downloads on 2026-10-16, live on 2026-11-06), and with it every v5.3 genome.
+
 SPLITS (eras are weekly; the target looks ~13 eras ahead, hence the embargoes)
 =======
-  full   train every 7th era of 1..900, SELECT every era of 914..1120, HOLDOUT every
-         era of 1134..1226 -- the daemon's split. SELECT is what ranks; HOLDOUT is
+  full   train every 7th era of 1..905, SELECT every era of 919..1125, HOLDOUT every
+         era of 1139..1231 -- the daemon's split. SELECT is what ranks; HOLDOUT is
          written to a separate file and only the promotion gate and an aggregate
          overfitting line ever read it.
-  quick  train every 28th era of 1..900, SELECT every 4th era of 914..1120, no HOLDOUT
-         -- for the revision agent's backtest tool. ~1.5 min instead of ~6.
+  quick  train every 28th era of 1..905, SELECT every 4th era of 919..1125, no HOLDOUT
+         -- for the revision agent's backtest tool.
 
-Training eras past 574 live in the validation cache, whose targets file the child cannot
+Training eras past 835 live in the validation cache, whose targets file the child cannot
 open, so the parent hands it exactly the training eras' targets (run_child) -- the same
 mechanism the `live` split uses. Those eras end 13 before SELECT begins, so nothing the
 child is given overlaps a scored era.
@@ -58,12 +64,12 @@ the window moved instead. See NUMERAI.md.
 THE SCORE
 =========
 Per SELECT era, metric = CORR_MULT * CORR + MMC_MULT * BMC, with the multipliers read
-from the live round's payout config. BMC -- the offline stand-in for MMC, since SELECT
-has no meta-model data -- is contribution beyond BOTH v5.3 benchmark models jointly
-(BMC_BENCHMARKS), not beyond one. On HOLDOUT, eras 1134-1226, Numerai's meta model
-exists, so HOLDOUT results also carry real MMC, and the promotion gate
+from the live round's payout config. BMC -- the offline stand-in for MMC -- is
+contribution beyond the BMC_BENCHMARKS columns jointly (v6.0: the single lgbm_jupiter_60
+benchmark). Under v5.3 HOLDOUT carried real MMC against Numerai's meta model; v6.0
+publishes no meta model, so HOLDOUT is scored on BMC as well and the promotion gate
 (domain_numerai.live_track_record, via holdout_paired) uses CORR_MULT * CORR + MMC_MULT *
-MMC: the paid metric. The genome's per-era metric minus the REFERENCE genome's
+BMC there. Real (N)MMC reaches the loop only through the live ledger. The genome's per-era metric minus the REFERENCE genome's
 (the template, pinned on first evaluation) is the paired difference d. Phase 0 measured
 that a paired difference is 2-3x less noisy than an absolute score, and that consecutive
 eras are strongly autocorrelated, so SE(d) uses an autocorrelation-corrected effective
@@ -96,7 +102,11 @@ from pathlib import Path
 import numpy as np
 
 DATA_DIR = Path(os.environ.get('NUMERAI_DATA_DIR', '/opt/numerai_data'))
-CACHE_DIR = DATA_DIR / 'cache' / 'v5.3_medium'
+# The Numerai dataset the cache was built from, and which feature set. Live files are
+# fetched as f'{DATA_VERSION}/live.parquet' (manifest()['version'] must agree).
+DATA_VERSION = 'v6.0'
+FEATURESET = 'medium'
+CACHE_DIR = DATA_DIR / 'cache' / f'{DATA_VERSION}_{FEATURESET}'
 GENOMES_DIR = DATA_DIR / 'genomes'
 QUEUE_DIR = DATA_DIR / 'queue'
 # A score is only comparable with scores from the same SPLITS layout and the same metric,
@@ -104,8 +114,10 @@ QUEUE_DIR = DATA_DIR / 'queue'
 # the per-era metric, or what the child may see changes. Older directories are left in
 # place as the record of what they measured. v3 (2026-10-17): BMC against both benchmark
 # columns jointly, MMC on HOLDOUT, and predict() blind to the benchmark and meta files
-# (NUMERAI.md "Scoring what we submit").
-SPLIT_VERSION = 3
+# (NUMERAI.md "Scoring what we submit"). v4 (2026-11-01): Numerai v6.0 data -- new
+# features, targets, era axis and a single benchmark (lgbm_jupiter_60); no meta model, so
+# HOLDOUT is scored on BMC too (holdout_paired).
+SPLIT_VERSION = 4
 LEGACY_RESULTS_DIR = DATA_DIR / 'results'
 RESULTS_DIR = DATA_DIR / f'results_v{SPLIT_VERSION}'
 HEAVY_LOCK = DATA_DIR / '.heavy.lock'
@@ -154,7 +166,8 @@ SMOKE_PREFIX = 'smoketest_'     # monitor.main_py_is_sane's scratch-run names
 # genomes mixed in ender20 (~0.82 aligned with ender60) and stripped ender60's span from
 # the blend, which credited part of ender20 as "contribution". Against both, either
 # benchmark submitted as is scores exactly 0.
-BMC_BENCHMARKS = ('v53_lgbm_ender20', 'v53_lgbm_ender60')
+# v6.0 ships exactly one benchmark model.
+BMC_BENCHMARKS = ('lgbm_jupiter_60',)
 # Files the child may not read: benchmark and meta-model predictions exist for the eras we
 # score but not for live rows, so a genome that used them at predict time was scored on a
 # model it never submitted. fit() gets the benchmark columns for its own training rows
@@ -163,8 +176,11 @@ CHILD_UNREADABLE = ('targets.npy', 'bench.npy', 'meta.npy')
 
 # (first, last, step) era ranges. `train` may run past 574 into the validation cache.
 SPLITS = {
-    'full': {'train': (1, 900, 7), 'select': (914, 1120, 1), 'holdout': (1134, 1226, 1)},
-    'quick': {'train': (1, 900, 28), 'select': (914, 1120, 4), 'holdout': None},
+    # v6.0: same shape as v5.3's layout, moved to the new era axis (resolved through
+    # 1231): ~130 training eras (~700k rows), 207 SELECT + 93 HOLDOUT eras (~2.0M rows
+    # predicted), 13-era embargoes either side of SELECT.
+    'full': {'train': (1, 905, 7), 'select': (919, 1125, 1), 'holdout': (1139, 1231, 1)},
+    'quick': {'train': (1, 905, 28), 'select': (919, 1125, 4), 'holdout': None},
     'smoke': {'train': (420, 540, 120), 'select': (900, 900, 1), 'holdout': None},
     # Live: every 8th era of ALL resolved eras, train and validation alike -- the model
     # that predicts today must have seen the last decade, not just eras 1-574. ~850k rows,
@@ -216,7 +232,7 @@ def over_budget(quick_res):
 # Payout multipliers for round 1366 (read from the API 2026-10-01: corr60 x3.0,
 # mmc60 x15.0, target_ender_60). Fallback only -- refresh_payout_weights() replaces them
 # from the live round once a day.
-DEFAULT_WEIGHTS = {'corr': 3.0, 'mmc': 15.0, 'target': 'target_ender_60', 'round': 1366}
+DEFAULT_WEIGHTS = {'corr': 3.0, 'mmc': 15.0, 'target': 'target_jupiter_60', 'round': 1366}
 
 STARTING_SCORE = 1000.0
 SCORE_SCALE = 1000.0
@@ -838,8 +854,8 @@ def _contribution(p, refs, t):
 def score_part(pred, wanted):
     """Per-era CORR, BMC and MMC of `pred` over the validation rows of eras `wanted`.
     BMC is contribution beyond every BMC_BENCHMARKS column jointly. MMC is contribution
-    beyond Numerai's meta model, None in eras without one (it exists only for 1133-1226,
-    i.e. HOLDOUT). -> (eras, corr, bmc, mmc, problems)."""
+    beyond Numerai's meta model, None in eras without one (v5.3: only the
+    HOLDOUT eras; v6.0: none). -> (eras, corr, bmc, mmc, problems)."""
     va = CACHE_DIR / 'validation'
     m = manifest()
     VE = np.asarray(np.load(va / 'era.npy', mmap_mode='r'))
@@ -1004,12 +1020,19 @@ def paired(res, ref, w=None, contrib='bmc'):
 
 
 def holdout_paired(hold, ref_hold):
-    """The promotion gate's comparison: paired() on the sealed HOLDOUT with real MMC
-    against Numerai's meta model in place of BMC. None without MMC on both sides -- a
-    result cached before SPLIT_VERSION 3 has none, and the gate fails closed."""
+    """The promotion gate's comparison: paired() on the sealed HOLDOUT, with real MMC
+    against Numerai's meta model where both sides have it, else BMC. v6.0 publishes no
+    meta model, so under SPLIT_VERSION 4 this is always BMC (against lgbm_jupiter_60);
+    live NMMC arrives only through the live ledger. The returned dict names which in
+    'contrib' and carries '<contrib>_diff'. None if either side is unusable -- the gate
+    fails closed."""
     if not hold or not ref_hold:
         return None
-    return paired({**hold, 'status': 'ok'}, {**ref_hold, 'status': 'ok'}, contrib='mmc')
+    contrib = 'mmc' if ('mmc' in hold and 'mmc' in ref_hold) else 'bmc'
+    p = paired({**hold, 'status': 'ok'}, {**ref_hold, 'status': 'ok'}, contrib=contrib)
+    if p is not None:
+        p['contrib'] = contrib
+    return p
 
 
 def prediction_fingerprint(res):
@@ -1275,7 +1298,9 @@ def promoted():
 
 
 def _live_features(round_number):
-    """(ids, int8 X in the cache's feature order) for this round's live file."""
+    """(ids, int8 X in the cache's feature order) for this round's live file. Under v6.0
+    the ids are numerai_ticker values (the live file has a RangeIndex and ticker/date
+    columns); a v5.x file keeps its id index."""
     import pandas as pd
     d = LIVE_DIR / str(round_number)
     d.mkdir(parents=True, exist_ok=True)
@@ -1285,9 +1310,12 @@ def _live_features(round_number):
         NumerAPI(verbosity='warning').download_dataset(
             f'{manifest()["version"]}/live.parquet', dest_path=str(path))
     feats = manifest()['features']
-    df = pd.read_parquet(path, columns=feats)
-    X = df.to_numpy(dtype=np.int8, na_value=2)
-    return df.index.to_numpy(), X
+    import pyarrow.parquet as pq
+    keyed = 'numerai_ticker' in pq.ParquetFile(path).schema_arrow.names
+    df = pd.read_parquet(path, columns=(['numerai_ticker'] if keyed else []) + feats)
+    X = df[feats].to_numpy(dtype=np.int8, na_value=2)
+    ids = df['numerai_ticker'].astype(str).to_numpy() if keyed else df.index.to_numpy()
+    return ids, X
 
 
 def current_round(napi=None):
@@ -1491,15 +1519,27 @@ def _prune_live_models(current, keep):
             p.unlink(missing_ok=True)
 
 
-def _submission_frame(ids, pred):
+# v6.0 submission columns. Numerai's docs (submissions page, 2026-10) write
+# numerai_ticker + prediction; its own live_example_preds file uses numerai_ticker +
+# signal. The first is sent; _submit_one retries once with the second if the upload is
+# refused for its headers. Neither could be tried before the first v6 round (2026-11-06).
+# Rounds that opened before this date take v5.x data; a v6.0 submission to one is wrong
+# data for that round, so submit_slate skips them (Numerai: "V6 submissions and model
+# uploads open with the round opening November 6").
+FIRST_ROUND_OPEN = {'v6.0': '2026-11-06'}
+SUBMISSION_ID_COL = 'numerai_ticker' if DATA_VERSION >= 'v6' else 'id'
+SUBMISSION_PRED_COLS = ('prediction', 'signal')
+
+
+def _submission_frame(ids, pred, pred_col='prediction'):
     """The table Numerai accepts: ids and predictions ranked into (0, 1)."""
     import pandas as pd
     from scipy.stats import rankdata
     ranked = (rankdata(pred, method='ordinal') - 0.5) / len(pred)
-    # `id` as a COLUMN: numerapi serialises with df.to_csv(index=False), so an id
+    # The id as a COLUMN: numerapi serialises with df.to_csv(index=False), so an id
     # index is silently dropped and Numerai rejects the file
     # (invalid_submission_headers) -- how the first real submission failed.
-    return pd.DataFrame({'id': ids, 'prediction': ranked})
+    return pd.DataFrame({SUBMISSION_ID_COL: ids, pred_col: ranked})
 
 
 def _submit_one(napi, rnd, entry, ids, X, dry_run=False, force=False):
@@ -1530,12 +1570,21 @@ def _submit_one(napi, rnd, entry, ids, X, dry_run=False, force=False):
             rec.update(status='dry-run', pred_std=float(np.std(pred)),
                        head=df.head(3).to_dict('records'))
             return rec
-        try:
-            rec['submission_id'] = napi.upload_predictions(df=df, model_id=slot_id(slot))
-            rec['status'] = 'submitted'
-        except Exception as e:
+        errors = []
+        for col in SUBMISSION_PRED_COLS:
+            try:
+                rec['submission_id'] = napi.upload_predictions(
+                    df=_submission_frame(ids, pred, col), model_id=slot_id(slot))
+                rec['status'] = 'submitted'
+                rec['pred_col'] = col
+                break
+            except Exception as e:
+                errors.append(f'{col}: {type(e).__name__}: {e}')
+                if 'header' not in str(e).lower() and 'column' not in str(e).lower():
+                    break
+        if rec.get('status') != 'submitted':
             rec['status'] = 'error'
-            rec['reason'] = f'upload failed: {type(e).__name__}: {e}'
+            rec['reason'] = 'upload failed: ' + ' | '.join(errors)
     if not dry_run:
         _write_json(SUBMISSIONS_DIR / str(round_number) / f'{slot}.json', rec)
     return rec
@@ -1561,6 +1610,11 @@ def submit_slate(dry_run=False, force=False):
     if not rnd['open'] and not dry_run:
         return [{'status': 'skipped', 'reason': f'round {rnd["number"]} is not open '
                                                 f'({rnd["openTime"]} .. {rnd["closeTime"]})'}]
+    if rnd['openTime'][:10] < FIRST_ROUND_OPEN.get(DATA_VERSION, '') and not dry_run:
+        return [{'status': 'skipped', 'reason': f'round {rnd["number"]} opened '
+                                                f'{rnd["openTime"][:10]}, before the first '
+                                                f'{DATA_VERSION} round '
+                                                f'({FIRST_ROUND_OPEN[DATA_VERSION]})'}]
     slate = _slate()
     if not slate:
         return [{'status': 'skipped', 'reason': 'empty slate'}]
@@ -1630,6 +1684,12 @@ def export_csv(spec, out_path=None):
 
 
 LIVE_SCORE_NAMES = ('corr60', 'mmc60', 'bmc')
+# From the 2026-11-06 Unity rounds Numerai pays "NCORR and NMMC" against its meta model.
+# The exact score names were not published in advance; these spellings are read as the
+# payout pair so the ledger keeps pairing. Unmatched names are simply not read -- check
+# live_scores_<slot>.json after the first v6 rounds score and extend this if needed.
+LIVE_SCORE_ALIASES = {'ncorr60': 'corr60', 'nmmc60': 'mmc60', 'ncorr': 'corr60',
+                      'nmmc': 'mmc60', 'ncorr_60': 'corr60', 'nmmc_60': 'mmc60'}
 
 
 def live_scores(slot=MODEL_SLOT, last_n_rounds=120, max_age_s=6 * 3600):
@@ -1655,9 +1715,10 @@ def live_scores(slot=MODEL_SLOT, last_n_rounds=120, max_age_s=6 * 3600):
                                          distinct_on_round=True)
         out = {}
         for r in rows or []:
-            if r.get('displayName') not in LIVE_SCORE_NAMES or r.get('value') is None:
+            name = LIVE_SCORE_ALIASES.get(r.get('displayName'), r.get('displayName'))
+            if name not in LIVE_SCORE_NAMES or r.get('value') is None:
                 continue
-            out.setdefault(int(r['roundNumber']), {})[r['displayName']] = {
+            out.setdefault(int(r['roundNumber']), {})[name] = {
                 'value': float(r['value']), 'day': r.get('day'),
                 'resolved': bool(r.get('resolved')), 'submission': r.get('submissionId')}
         _write_json(cache, {'fetched': time.time(), 'rounds': out})

@@ -9,25 +9,27 @@ judge is /opt/tools/numerai_engine.py; this module is the thin contract wrapper 
 it, the same relationship domain_forecast.py has to forecast_engine.py.
 
   * A single evaluator daemon (`numerai_engine.py --daemon`, kept alive by
-    ensure_background_jobs) trains each genome on every 7th era of 1-900 and predicts
+    ensure_background_jobs) trains each genome on every 7th era of 1-905 and predicts
     held-out validation eras, one genome at a time, as an unprivileged user that cannot
-    read the held-out targets. ~6 minutes per genome.
+    read the held-out targets. Data: Numerai v6.0 "Unity" (since 2026-11-01; v5.x was
+    retired), medium feature set, one era per weekly date.
   * score_path() is a cache lookup by genome hash. Score is a property of the GENOME, not
     of elapsed time: an unrevised clone inherits its parent's score instantly, and age
     buys nothing. Not evaluated yet = STARTING_SCORE.
   * The score is a lower confidence bound on the paired per-era difference, against the
     pinned template genome, of CORR_MULT * CORR + MMC_MULT * BMC on the SELECT eras --
-    the live round's payout multipliers, with BMC (contribution beyond both v5.3
-    benchmark models jointly) standing in for MMC -- plus, for a
+    the live round's payout multipliers, with BMC (contribution beyond v6.0's
+    lgbm_jupiter_60 benchmark) standing in for MMC -- plus, for a
     genome whose FAMILY has been submitted, a slowly-accumulating live term from Numerai's
     own scores, paired against the template slot (numerai_engine.live_adjustment, pooled
     over every submitted genome whose SELECT series correlates >= LIVE_FAMILY_CORR with
     this one's; exactly 0 when no family member has been submitted). See the engine
     docstring and paired_scores.md.
   * HOLDOUT (the most recent validation eras) is scored at evaluation time but written
-    to a separate file, with real MMC against Numerai's meta model (which exists only
-    for those eras). Nothing ranks on it; report_experiments() prints it only as an
-    aggregate overfitting meter, and CORR + MMC there is the promotion bar.
+    to a separate file. Under v5.3 it carried real MMC against Numerai's meta model;
+    v6.0 publishes no meta model, so it is scored on CORR + BMC like SELECT. Nothing
+    ranks on it; report_experiments() prints it only as an aggregate overfitting meter,
+    and the paired CORR + BMC/MMC there is the promotion bar, behind the live veto.
 
 ACTIVITY
 ========
@@ -42,8 +44,8 @@ Promotion (monitor.py's usual path) makes a strategy "live"; the evaluator daemo
 submits live_slate() once per round: the leader to `6sr_evolved`, the next two genomes
 that clear the same bar to `6sr_evolved_2/_3`, and the pinned template to `6sr_template`
 as a live baseline -- each trained on every 8th era of all resolved data. The bar is
-live_track_record(): beating the template on the sealed HOLDOUT, on CORR + MMC, by
-HOLDOUT_T_MIN standard errors. No money moves: the API key is refused if it has any staking scope.
+live_track_record(): beating the template on the sealed HOLDOUT, on CORR + BMC (MMC
+where a meta model exists), by HOLDOUT_T_MIN standard errors, and no live veto. No money moves: the API key is refused if it has any staking scope.
 live_enabled() honours domain.live_switch() like every other domain, and every slot
 stops with the leader's live.flag.
 
@@ -102,14 +104,15 @@ REPLAY_WINDOW = 'held-out Numerai validation eras (SELECT split)'
 
 # The knobs the template's model.py reads, and what seed/tweak may set them to. A
 # revision may add any other key; these are only the ones the loop itself can mutate.
-TARGET_CHOICES = ('target', 'target_victor_60', 'target_xerxes_60', 'target_teager2b_60')
+# v6.0 target names ('target' = target_jupiter_60, the payout target).
+TARGET_CHOICES = ('target', 'target_eleven_60', 'target_camille_60', 'target_sydney_60')
 NEUTRALIZE_RANGE = (0.0, 1.0)
 COLSAMPLE_RANGE = (0.02, 0.5)
 
 
 @dataclass
 class Observation:
-    data_version: str = 'v5.3'
+    data_version: str = 'v6.0'
     queued: int = 0
     reference: str = ''
 
@@ -136,7 +139,7 @@ def observe():
         print(why)
         return None
     st = eng.status()
-    return Observation(data_version=eng.manifest().get('version', 'v5.3'),
+    return Observation(data_version=eng.manifest().get('version', 'v6.0'),
                        queued=st['queued'], reference=st['reference'] or '')
 
 
@@ -424,6 +427,8 @@ MIN_LIVE_AGE_S = 0
 # first v2 population (2026-10-03) no genome reached t=2 (best 1.8); 4 reached 1.3.
 # Still strict where it counts: the leader must also clear SELECT lcb > 0, and only
 # monitor's #1 is ever tested against this bar, so it is one test, not a search.
+# SPLIT_VERSION 4 (v6.0) keeps the same 93-era HOLDOUT length, scored on BMC (no meta
+# model), so the bar is unchanged.
 HOLDOUT_T_MIN = 1.3
 
 # The lower bar for the RANK slots (live_slate). They are unstaked extra entries, so a
@@ -434,9 +439,8 @@ HOLDOUT_T_MIN = 1.3
 # plus the SELECT lcb > 0 every candidate needs.
 RANK_SLOT_T_MIN = 0.7
 
-# The LIVE veto. HOLDOUT is the last span with meta-model data in the v5.3 cache (eras
-# 1133-1226; Numerai no longer publishes v5.3 training/validation data, so it cannot be
-# refreshed), and every promotion decision spends a little of its independence. Live
+# The LIVE veto. HOLDOUT is a fixed span (v6.0: eras 1139-1231, with no meta-model data
+# at all), and every promotion decision spends a little of its independence. Live
 # rounds are the only evidence no genome was selected on. On 2026-10-31 every top genome
 # showed HOLDOUT MMC +0.004..+0.006 over the template while all three evolved slots ran
 # BELOW the template slot on live mmc60 -- the two disagree, and live is the one that
@@ -559,7 +563,7 @@ def _holdout(eng, name):
     sel = eng.paired(eng.result(h), eng.result(rh))
     hold = eng._read_json(eng.holdout_path(h))
     ref_hold = eng._read_json(eng.holdout_path(rh))
-    # On HOLDOUT the comparison uses real MMC against Numerai's meta model, the paid metric.
+    # On HOLDOUT: real MMC against Numerai's meta model where it exists, else BMC (v6.0).
     hp = eng.holdout_paired(hold, ref_hold)
     return h, rh, sel, hp
 
@@ -585,12 +589,15 @@ def live_track_record(name, t_min=HOLDOUT_T_MIN):
                        f'n_eff {live["n_eff"]:.2f}, {live["used"]} rounds, family of '
                        f'{live["family"]}) is behind by more than {LIVE_VETO_T} SE')
     if not hp:
-        return False, 'no HOLDOUT evaluation with MMC for this genome'
+        return False, 'no HOLDOUT evaluation for this genome'
     if hp['t'] < t_min:
-        return False, (f'HOLDOUT advantage {hp["mean_diff"]:+.4f} (CORR+MMC) is only '
+        return False, (f'HOLDOUT advantage {hp["mean_diff"]:+.4f} '
+                       f'(CORR+{hp.get("contrib", "mmc").upper()}) is only '
                        f't={hp["t"]:.1f} (need {t_min})')
-    return True, (f'HOLDOUT {hp["mean_diff"]:+.4f} (CORR+MMC) vs template, t={hp["t"]:.1f} '
-                  f'over {hp["eras"]} eras, dMMC {hp["mmc_diff"]:+.4f}')
+    c = hp.get('contrib', 'mmc')
+    return True, (f'HOLDOUT {hp["mean_diff"]:+.4f} (CORR+{c.upper()}) vs template, '
+                  f't={hp["t"]:.1f} over {hp["eras"]} eras, d{c.upper()} '
+                  f'{hp[f"{c}_diff"]:+.4f}')
 
 
 # leaderboard.py's domain column (domain.py group 9): the HOLDOUT paired advantage over
@@ -984,7 +991,7 @@ def background_jobs_alive():
 
 def prompt_facts():
     eng = _engine()
-    w = eng.weights() if eng else {'corr': 3.0, 'mmc': 15.0, 'target': 'target_ender_60'}
+    w = eng.weights() if eng else {'corr': 3.0, 'mmc': 15.0, 'target': 'target_jupiter_60'}
     ref = None
     if eng:
         rh = eng.reference_hash()
@@ -994,7 +1001,7 @@ def prompt_facts():
         'score_scale': eng.SCORE_SCALE if eng else 1000.0,
         'corr_mult': w['corr'],
         'mmc_mult': w['mmc'],
-        'payout_target': w.get('target', 'target_ender_60'),
+        'payout_target': w.get('target', 'target_jupiter_60'),
         'eval_timeout_s': eng.EVAL_TIMEOUT_S['full'] if eng else 1800,
         'plausible_corr_ceiling': eng.PLAUSIBLE_CORR_CEILING if eng else 0.10,
         'duplicate_score': DUPLICATE_SCORE,

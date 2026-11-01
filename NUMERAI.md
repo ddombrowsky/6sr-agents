@@ -728,3 +728,38 @@ self-reported. It would be a new module (`domain_signals.py` + a `signals_engine
 point-in-time hygiene; whether the 15 GB host fits the cache beside Classic's; and
 whether Signals' per-round submission window and universe file fit the daemon's existing
 round-open logic.
+
+## v6.0 "Unity" migration (2026-11-01)
+
+Numerai released Classic v6.0 on 2026-10-16 and retired v5.0–v5.3 training/validation
+downloads the same day; v5.x live data ends 2026-11-06, and from the round opening that day
+every submission must be on v6.0 (payouts move to NCORR/NMMC against the Numerai Meta
+Model). Sources: docs.numer.ai/numerai-tournament/data, forum "The Unity Data Release".
+
+What v6.0 is: rows keyed by `numerai_ticker` + `date` (no id, no era), 1040 features with
+no name overlap with v5.3 (medium = 350 int8 bins 0..4 + `feature_country`, text), 24
+targets (`target` = `target_jupiter_60`), one benchmark (`lgbm_jupiter_60`), and **no
+meta-model file**. Train: 2003-01-03..2018-12-28 (835 weekly dates, 4.33M rows);
+validation: 2019-01-04..2026-10-23 (2.64M rows; the last 12 dates are `test`, unresolved).
+
+How the system took it:
+- `scripts/numerai_v6_cache.py` (deployed as `/opt/numerai_v6_cache.py`) writes the same
+  cache layout the engine always read, at `cache/v6.0_medium`. Era = 1 + weeks since
+  2003-01-03, so train is eras 1..835 and validation 836..1231; the manifest keeps the
+  era -> date table. `feature_country` is dropped (text). `meta.npy` is all NaN. 36s build.
+- Engine `SPLIT_VERSION` 4 (`results_v4`): train every 7th era of 1..905, SELECT 919..1125,
+  HOLDOUT 1139..1231 — v5.3's shape on the new axis. `BMC_BENCHMARKS = ('lgbm_jupiter_60',)`.
+  HOLDOUT has no MMC, so `holdout_paired` falls back to BMC and the promotion gate reads
+  CORR + BMC there; real NMMC reaches the loop only through the live ledger.
+- Live: ids are `numerai_ticker`; the submission frame is `numerai_ticker, prediction`, with
+  one retry as `numerai_ticker, signal` (Numerai's own example file's shape) if headers are
+  refused. Neither could be tried before the first v6 round. `FIRST_ROUND_OPEN` keeps v6
+  predictions out of rounds that opened before 2026-11-06. Live score names `ncorr*`/`nmmc*`
+  are aliased onto corr60/mmc60 (`LIVE_SCORE_ALIASES`) — check after the first v6 rounds
+  score.
+- Measured on the template (Numerai's example LightGBM, 2000 trees, colsample 0.1): full
+  258s wall (fit 121s on 683k rows), SELECT CORR 0.0300 / BMC +0.0016, HOLDOUT CORR 0.0184
+  / BMC -0.0026; quick 58s (ratio 4.45, FULL_PER_QUICK 4.4 still holds); live fit 153s on
+  876k rows; live predictions Spearman 0.67 with Numerai's live_example_preds.
+- Every v5.3 genome was archived, not migrated: none of their 780 feature indices, targets
+  or benchmark arithmetic exist in v6.0. The population restarts from the template.

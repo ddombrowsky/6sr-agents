@@ -220,11 +220,15 @@ Everything that *is* about a specific way of making money sits behind one module
   `*.py` except `main.py`, plus `config.json`); the judge is `tools/numerai_engine.py`,
   whose `--daemon` (kept alive by `ensure_background_jobs`) evaluates one genome at a time
   in a child process run as `nobody`, which cannot read the chmod-0600 held-out targets.
+  Data is Numerai **v6.0 "Unity"** since 2026-11-01 (v5.x was retired by Numerai; v6
+  submissions start with the round opening 2026-11-06), cached by
+  `scripts/numerai_v6_cache.py` into `cache/v6.0_medium` with one era per weekly date —
+  see NUMERAI.md "v6.0 migration".
   Score is a cache lookup by genome hash: a lower confidence bound on the paired per-era
   difference from the pinned template genome of `3·CORR + 15·BMC` (the live round's
-  payout multipliers, re-read daily) on SELECT eras, BMC being contribution beyond both
-  v5.3 benchmarks jointly; HOLDOUT is sealed and scored on real MMC against the meta
-  model. Since `SPLIT_VERSION` 3 the child cannot read `bench.npy`/`meta.npy` and
+  payout multipliers, re-read daily) on SELECT eras, BMC being contribution beyond v6.0's
+  single benchmark (`lgbm_jupiter_60`); HOLDOUT is sealed and, with no v6 meta-model
+  file, scored on BMC too (real NMMC arrives only via the live ledger). Since `SPLIT_VERSION` 3 the child cannot read `bench.npy`/`meta.npy` and
   `predict()` sees opaque era numbers, so what is scored is what gets submitted (NUMERAI.md
   "Scoring what we submit"). Strategy processes import the engine at start: restart them
   after deploying an engine change, or they keep reading the old results dir. main.py only runs
@@ -234,7 +238,8 @@ Everything that *is* about a specific way of making money sits behind one module
   separate uid): the promoted leader to `6sr_evolved`, the next two genomes that clear
   the same bar to `6sr_evolved_2/_3`, and the pinned template to `6sr_template` as a live
   baseline. Every slot stops with the leader's `live.flag`. Promotion requires beating the
-  template on the sealed HOLDOUT on CORR + MMC (`live_track_record`, t ≥ 1.3); the money cap is the API
+  template on the sealed HOLDOUT on CORR + BMC (`live_track_record`, t ≥ 1.3) and no live veto
+  (family-pooled live record ≥ 1 SE behind the template); the money cap is the API
   key (`NUMERAI_MCP_AUTH` in `v/env.sh`), refused if it has any staking scope. Monitor's
   action-count promotion bars are domain-overridable (`MIN_LIVE_TRADES`,
   `MIN_LIVE_AGE_S`). Read `NUMERAI.md` first.
