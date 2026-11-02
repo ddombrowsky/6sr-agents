@@ -359,13 +359,17 @@ def external_flows(who, start, end, internal_txs):
             if ts > end or rec['transaction_hash'] in internal_txs:
                 continue
             legs = []
-            if rec['type'] in ('payment', 'path_payment_strict_send',
-                               'path_payment_strict_receive'):
+            if rec['type'] == 'payment':
                 legs.append((rec.get('asset_code'), rec.get('asset_issuer'),
                              rec['from'], rec['to'], rec['amount']))
-                if rec['type'] != 'payment':
-                    legs.append((rec.get('source_asset_code'), rec.get('source_asset_issuer'),
-                                 rec['from'], None, rec['source_amount']))
+            elif rec['type'] in ('path_payment_strict_send', 'path_payment_strict_receive'):
+                # The source asset leaves `from` and the destination asset reaches `to`;
+                # the conversion in between is the DEX. Both legs count for a swap to
+                # self (from == to), which a single from->to leg would drop as src == dst.
+                legs.append((rec.get('source_asset_code'), rec.get('source_asset_issuer'),
+                             rec['from'], None, rec['source_amount']))
+                legs.append((rec.get('asset_code'), rec.get('asset_issuer'),
+                             None, rec['to'], rec['amount']))
             for c in rec.get('asset_balance_changes') or []:
                 legs.append((c.get('asset_code'), c.get('asset_issuer'),
                              c.get('from'), c.get('to'), c['amount']))
