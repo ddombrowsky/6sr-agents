@@ -1106,8 +1106,9 @@ def backtest(strategy_dir):
     ref_h = pin_reference()
     res = evaluate(h, 'quick')
     ref = evaluate(ref_h, 'quick') if ref_h else None
-    out = {'genome': h, 'split': 'quick (train every 28th era of 1-900, SELECT every 4th '
-                                 'era of 914-1120)',
+    (t0, t1, ts), (s0, s1, ss) = SPLITS['quick']['train'], SPLITS['quick']['select']
+    out = {'genome': h, 'split': f'quick (train every {ts}th era of {t0}-{t1}, SELECT '
+                                 f'every {ss}th era of {s0}-{s1})',
            'status': res.get('status'), 'reason': res.get('reason'),
            'mean_corr': res.get('mean_corr'), 'mean_bmc': res.get('mean_bmc'),
            'fit_s': res.get('fit_s'), 'wall_s': res.get('wall_s'),
