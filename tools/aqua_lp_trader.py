@@ -19,20 +19,27 @@ narrow range parked above the price earns nothing, which was checked live agains
 owners holding exactly that. Pending AQUA accrues at tps * working_balance / working_supply.
 reward_state() returns every one of those numbers so the recorder can test it.
 
+SWAPS (2026-11-04). swap() sells AQUA for USDC or back, to self, as a classic SDEX path
+payment, under its own caps below. Without it every exit the price takes downwards turns
+the range into AQUA, and the bot sits idle once the wallet's USDC is below its keep (it
+did, 11-02 and 11-03/04). The manager only calls it when `swap` is on in its config.
+
 The signing key is the CLI's `claudio` identity, read at runtime with `stellar keys secret`
 and held only in memory, as in stable_trader.py. PAPER_ONLY=1 in the environment refuses
 every write.
 
-CAUTION: deposit / withdraw / claim_rewards submit real pubnet transactions. Running this
+CAUTION: deposit / withdraw / claim_rewards / swap submit real pubnet transactions. Running this
 file directly only prints a read-only status report.
 """
+import calendar
 import json
 import os
 import subprocess
 import sys
+import time
 
 import requests
-from stellar_sdk import Keypair, scval
+from stellar_sdk import Asset, Keypair, Network, Server, TransactionBuilder, scval
 
 _IDENTITY = 'claudio'
 _HORIZON = 'https://horizon.stellar.org'
@@ -66,6 +73,15 @@ MAX_TICK_DISTANCE = 1000
 # on this pool), and an account that cannot pay a fee cannot withdraw its own position.
 MIN_XLM_BUFFER = 3.0
 SLIPPAGE = 0.02                 # guard on deposit/withdraw quotes; ranges are narrow
+# Swaps (added 2026-11-04). AQUA<->USDC only, to self, as a classic path payment on the
+# SDEX -- the same kind the operator made by hand on 11-03 and 11-04. Sized so one swap
+# can fund the AQUA or USDC leg of a MAX_DEPOSIT_USD range, and a day's swaps cannot
+# turn over more than the whole book once.
+MAX_SWAP_USD = 60.0             # any single swap, at the pool price
+MAX_SWAP_DAILY_USD = 150.0      # every swap in the trailing 24h, read back from Horizon
+MAX_SWAP_COST = 0.01            # refuse a quote more than 1% worse than the pool's price
+SWAP_SLIPPAGE = 0.005           # destination minimum, under the quote
+_SWAP_HOPS = {'native', 'AQUA', 'USDC'}   # the only assets a path may pass through
 
 _keypair = None
 _client = None
@@ -271,6 +287,107 @@ def claim_rewards():
         raise Refused('PAPER_ONLY is set')
     _require_writable(balances())
     return _get_pool(True).claim_rewards()
+
+
+class SwapResult:
+    """What the manager logs: tx_hash, and amounts [AQUA, USDC] in raw units, signed
+    (+ received, - sold) so the row reads like a deposit's."""
+    def __init__(self, tx_hash, amounts):
+        self.tx_hash, self.amounts = tx_hash, amounts
+
+
+def _classic(code):
+    return Asset(code, AQUA_ISSUER if code == 'AQUA' else USDC_ISSUER)
+
+
+def _swap_quote(sell, amount):
+    """(destination amount, path) of Horizon's best strict-send path, hops limited to
+    XLM / AQUA / USDC."""
+    src, dst = _classic(sell), _classic('USDC' if sell == 'AQUA' else 'AQUA')
+    resp = requests.get(f'{_HORIZON}/paths/strict-send', timeout=_TIMEOUT, params={
+        'source_asset_type': 'credit_alphanum4', 'source_asset_code': src.code,
+        'source_asset_issuer': src.issuer, 'source_amount': f'{amount:.7f}',
+        'destination_assets': f'{dst.code}:{dst.issuer}'})
+    resp.raise_for_status()
+    best = None
+    for rec in resp.json()['_embedded']['records']:
+        hops = [h.get('asset_code', 'native') for h in rec['path']]
+        if not set(hops) <= _SWAP_HOPS:
+            continue
+        if best is None or float(rec['destination_amount']) > best[0]:
+            best = (float(rec['destination_amount']), rec['path'])
+    if best is None:
+        raise Refused(f'no {sell} path through {sorted(_SWAP_HOPS)}')
+    return best
+
+
+def swapped_usd_24h(who=None, price=None):
+    """USD (at `price` for AQUA) sold by this account's AQUA<->USDC swaps to self in the
+    last 24h. Read from chain, so a restart or a lost state file cannot reset the cap."""
+    who = who or address()
+    price = price if price is not None else slot0()[1]
+    since = time.time() - 86400
+    total, url = 0.0, f'{_HORIZON}/accounts/{who}/payments?order=desc&limit=200'
+    while url:
+        records = requests.get(url, timeout=_TIMEOUT).json()['_embedded']['records']
+        for rec in records:
+            ts = calendar.timegm(time.strptime(rec['created_at'], '%Y-%m-%dT%H:%M:%SZ'))
+            if ts < since:
+                return total
+            if (rec['type'] == 'path_payment_strict_send' and rec['from'] == who
+                    and rec['to'] == who):
+                code = rec.get('source_asset_code')
+                if code in ('AQUA', 'USDC'):
+                    amt = float(rec['source_amount'])
+                    total += amt * price if code == 'AQUA' else amt
+        url = (len(records) == 200 and f'{_HORIZON}/accounts/{who}/payments?order=desc'
+               f'&limit=200&cursor={records[-1]["paging_token"]}')
+    return total
+
+
+def swap(sell, amount):
+    """Sell `amount` (human units) of `sell` ('AQUA' or 'USDC') for the other token, to
+    self. Refused above MAX_SWAP_USD, above MAX_SWAP_DAILY_USD over 24h, or when the best
+    quote is more than MAX_SWAP_COST worse than the pool's own price."""
+    if sell not in ('AQUA', 'USDC'):
+        raise Refused(f'can only sell AQUA or USDC, not {sell!r}')
+    if amount <= 0:
+        raise Refused('non-positive amount')
+    bal = balances()
+    _require_writable(bal)
+    if amount > bal[sell] + 1e-7:
+        raise Refused(f'swap of {amount} {sell} exceeds wallet balance {bal[sell]}')
+    _, price = slot0()
+    usd = amount * price if sell == 'AQUA' else amount
+    if usd > MAX_SWAP_USD:
+        raise Refused(f'swap ${usd:.2f} > MAX_SWAP_USD ${MAX_SWAP_USD}')
+    done = swapped_usd_24h(price=price)
+    if done + usd > MAX_SWAP_DAILY_USD:
+        raise Refused(f'swaps would reach ${done + usd:.2f} in 24h '
+                      f'(MAX_SWAP_DAILY_USD ${MAX_SWAP_DAILY_USD})')
+    out, path = _swap_quote(sell, amount)
+    fair = amount * price if sell == 'AQUA' else amount / price
+    if out < fair * (1 - MAX_SWAP_COST):
+        raise Refused(f'quote {out:.7f} is {100 * (1 - out / fair):.2f}% under the pool '
+                      f'price (MAX_SWAP_COST {100 * MAX_SWAP_COST:.1f}%)')
+    hops = [Asset.native() if h['asset_type'] == 'native'
+            else Asset(h['asset_code'], h['asset_issuer']) for h in path]
+    kp = _keys()
+    server = Server(_HORIZON)
+    buy = 'USDC' if sell == 'AQUA' else 'AQUA'
+    tx = (TransactionBuilder(server.load_account(kp.public_key),
+                             Network.PUBLIC_NETWORK_PASSPHRASE, base_fee=1000)
+          .append_path_payment_strict_send_op(kp.public_key, _classic(sell), f'{amount:.7f}',
+                                              _classic(buy), f'{out * (1 - SWAP_SLIPPAGE):.7f}',
+                                              hops)
+          .set_timeout(60).build())
+    tx.sign(kp)
+    tx_hash = server.submit_transaction(tx)['hash']
+    ops = requests.get(f'{_HORIZON}/transactions/{tx_hash}/operations',
+                       timeout=_TIMEOUT).json()['_embedded']['records']
+    got = float(ops[0]['amount'])
+    signed = {sell: -amount, buy: got}
+    return SwapResult(tx_hash, [round(signed['AQUA'] * SCALE), round(signed['USDC'] * SCALE)])
 
 
 def main():

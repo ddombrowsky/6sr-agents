@@ -485,6 +485,15 @@ def report(hours):
               f'deployed = {per_dollar_day * 100:.3f}%/day, {per_dollar_day * 36500:.1f}% APR '
               f'(AQUA at {price:.7f}, gross of selling it)')
     print(f're-centres    {opens} open(s), {withdraws} withdrawal(s)')
+    swaps = [e for e in events if e['event'] == 'swap' and e.get('amounts')]
+    if swaps:
+        # Cost against the pool's price when the manager decided: what was sold, less
+        # what came back, both at that price. Net worth already carries it; this is
+        # the number recenter.py's `swap_cost` stands in for.
+        sold = sum(abs(min(e['amounts'][0] * e['price'], e['amounts'][1])) for e in swaps)
+        cost = -sum(e['amounts'][0] * e['price'] + e['amounts'][1] for e in swaps)
+        print(f'swaps         {len(swaps)}, ${sold:.2f} sold, cost ${cost:.4f} = '
+              f'{100 * cost / sold if sold else 0:.3f}% of notional vs the pool price')
     first, last = rows[0], rows[-1]
     print(f'net worth     ${first["net_worth_usd"]:.4f} -> ${last["net_worth_usd"]:.4f} '
           f'(AQUA, USDC, ranges and pending rewards, each at its own time\'s pool price)')

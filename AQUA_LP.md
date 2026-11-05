@@ -56,8 +56,8 @@ permanently inert), running on claudio:
   the price, 3 XLM kept spendable. `PAPER_ONLY=1` refuses every write.
 - `tools/aqua_lp_manager.py` keeps one range (`width_ticks`, default 120) centred on the
   price, sized to `deploy_usd` (default $40). It re-centres after `recenter_grace_s` out of
-  range, using whatever the wallet holds. **It never swaps**: when one token runs short it
-  logs that and waits. It never autostarts (`/opt/aqua_lp.sh start`). Stopping it leaves
+  range, using whatever the wallet holds. **It swaps only if `swap` is on** (default off;
+  see "Swapping" below). Otherwise, when one token runs short, it logs that and waits. It never autostarts (`/opt/aqua_lp.sh start`). Stopping it leaves
   the range in the pool.
 - `tools/aqua_lp_recorder.py` is read-only and autostarts. Every 5 minutes it samples the
   price, claudio's ranges and the contract's reward bookkeeping for claudio. `/opt/aqua_lp.sh
@@ -94,6 +94,37 @@ boosts from 1.0 to 2.5. An LP pass takes about 90 s of contract reads.
 The stream was seeded from `aqua_lp/data/pool_events.jsonl`. On a new container, copy that
 file into `/opt/aqua_lp/` before the recorder's first hourly pass, or it starts from the
 pool's creation and catches up 25 pages (5,000 events) an hour.
+
+### Swapping (drafted 2026-11-04; not deployed)
+
+The bot sat idle twice because every exit downwards turned the range into AQUA: from
+11-02 15:05 for about 17h, and from 11-04 00:30 for about 18h. Both times it was
+restarted by a hand swap (5,000 AQUA, then 35,700 AQUA for 9.974 USDC, tx `0fa50031…`).
+
+- `aqua_lp_trader.swap(sell, amount)`: AQUA↔USDC to self, as a classic SDEX path payment
+  (Horizon's best strict-send path, hops limited to XLM/AQUA/USDC). Module caps:
+  `MAX_SWAP_USD` $60 per swap; `MAX_SWAP_DAILY_USD` $150 over a trailing 24h, read back
+  from Horizon so a restart can't reset it; `MAX_SWAP_COST` 1% (refuse a quote that much
+  worse than the pool's price); a destination minimum 0.5% under the quote.
+- `aqua_lp_manager.swap_plan()`: if `swap` is on and the short token starves a range below
+  `min_usd`, it buys only that token's deficit, for a range of min(`deploy_usd`, everything
+  above the keeps). It never sells the long token below the range's own need, so AQUA
+  beyond the range stays AQUA. The swap is logged as a `swap` row with the pool price it
+  was decided at.
+- The recorder already treats every tx in `events.jsonl` as the manager's own, so swaps
+  are excluded from outside flows and their fees are costed. `--report` adds a `swaps` line
+  with the realised cost against the pool price. That is the live `swap_cost`.
+- `recenter.py`'s `rebalance` now calls `swap_plan()` too. It used to rebalance the whole
+  wallet to the range's ratio, which on the live wallet would have sold about $180 of the
+  operator's AQUA at once. On the post era at the live default (120 ticks, 15 min grace),
+  rebalance=True scores +$8.10 at `swap_cost` 0.6% and +$9.92 at 0.15% (the old rule gave
+  +$6.98 at 0.6%); no-swap is unchanged at +$0.46. At `deploy_usd` 100 and 0.15%, swapping
+  gives SCORE +$19.32 against +$0.37, with 50 swaps over 22.4 days (about $95 a day turned
+  over), and PnL −$4.58 against −$17.74. The daily cap isn't modelled.
+
+**Effect on the data.** Neither the training data (pool-wide) nor calibration items 1–3
+depends on the bot's policy. Swapping changes only the bot's own P&L and time-in-range
+record, so `--report` windows should not straddle the date `swap` is switched on.
 
 ## Direction (agreed 2026-10-29)
 

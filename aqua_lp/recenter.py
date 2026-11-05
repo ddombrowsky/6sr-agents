@@ -148,26 +148,24 @@ def simulate(cfg, stream, curve=None):
         tick = math.floor(math.log(price) / math.log(1.0001))
         tl, tu = mgr.centred_range(tick, cfg["width_ticks"])
         aqua, usdc, value, binding = mgr.size_range(tl, tu, price, wallet, cfg)
-        if value < cfg["min_usd"] and cfg["rebalance"] and binding in ("AQUA", "USDC"):
-            # Swap the long side into the ratio the range needs, then size again.
-            pa, pu = lt.amounts_for(1.0, tl, tu, price)
-            want_aqua_frac = pa * price / (pa * price + pu)
-            total = wallet["AQUA"] * price + wallet["USDC"] - cfg["wallet_keep_usdc"]
-            target_aqua_usd = min(cfg["deploy_usd"], total) * want_aqua_frac
-            delta = target_aqua_usd - wallet["AQUA"] * price       # +: buy AQUA
-            if abs(delta) >= 1.0:
-                cost = abs(delta) * cfg["swap_cost"]
-                if delta > 0:
-                    wallet["USDC"] -= delta
-                    wallet["AQUA"] += (delta - cost) / price
-                else:
-                    wallet["AQUA"] += delta / price
-                    wallet["USDC"] += -delta - cost
-                acc["swap_usd"] += cost
-                score(now, -cost)
-                count["swaps"] += 1
-                gas(cfg["gas_other_xlm"], now)
-                aqua, usdc, value, binding = mgr.size_range(tl, tu, price, wallet, cfg)
+        plan = mgr.swap_plan(tl, tu, price, wallet, cfg) if cfg["rebalance"] else None
+        if value < cfg["min_usd"] and plan:
+            # The live manager's rule (swap_plan): buy only the short leg's deficit for a
+            # range of min(deploy_usd, the wallet), then size again. Not modelled: the
+            # trader's MAX_SWAP_DAILY_USD, which a sweep row can be checked against.
+            sell, amount, usd = plan
+            cost = usd * cfg["swap_cost"]
+            if sell == "AQUA":
+                wallet["AQUA"] -= amount
+                wallet["USDC"] += usd - cost
+            else:
+                wallet["USDC"] -= amount
+                wallet["AQUA"] += (usd - cost) / price
+            acc["swap_usd"] += cost
+            score(now, -cost)
+            count["swaps"] += 1
+            gas(cfg["gas_other_xlm"], now)
+            aqua, usdc, value, binding = mgr.size_range(tl, tu, price, wallet, cfg)
         if value < cfg["min_usd"]:
             return False
         pa, pu = lt.amounts_for(1.0, tl, tu, price)

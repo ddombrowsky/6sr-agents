@@ -16,10 +16,16 @@ Each pass:
   4. every `claim_every_s`, claim pending AQUA (0 = never; claiming is not needed for the
      measurement, since the recorder reads accrual from the contract either way)
 
-It never swaps. A range the price leaves upwards comes back as all USDC, downwards as all
-AQUA, so the wallet's mix drifts with every exit. When one token is too short for a range
-worth `min_usd`, the pass logs what is missing and waits for the operator; buying the
-missing side would turn a measurement into a trading strategy.
+A range the price leaves upwards comes back as all USDC, downwards as all AQUA, so the
+wallet's mix drifts with every exit. When one token is too short for a range worth
+`min_usd`:
+  - `swap` off (the default): the pass logs what is missing and waits for the operator.
+  - `swap` on (added 2026-11-04): it sells just enough of the long token to fund a range
+    of min(deploy_usd, what the wallet can fund) at the range's ratio -- swap_plan() --
+    then sizes again. It never sells the long token below what that range needs, so AQUA
+    the operator holds beyond the range stays AQUA. Each swap is one `swap` row in
+    events.jsonl, with the pool price it was decided at, so the recorder can cost it.
+  The simulator (aqua_lp/recenter.py, `rebalance`) calls swap_plan() too.
 
 Stopping the process leaves the range in place, by design. It stops earning the moment the
 price leaves it and is otherwise harmless; the next start picks it up from chain.
@@ -62,6 +68,8 @@ DEFAULT_CONFIG = {
     'recenter_min_interval_s': 1800,
     'claim_every_s': 0,
     'interval_s': 60,
+    'swap': False,                 # sell the long side when the short one starves a range
+    'swap_min_usd': 1.0,           # a smaller swap is not worth the fee and the spread
 }
 
 
@@ -94,10 +102,12 @@ def validate_config(cfg):
         merged['width_ticks'] = int(merged['width_ticks'])
         for key in ('deploy_usd', 'min_usd', 'wallet_keep_aqua', 'wallet_keep_usdc',
                     'recenter_grace_s', 'recenter_min_interval_s', 'claim_every_s',
-                    'interval_s'):
+                    'interval_s', 'swap_min_usd'):
             merged[key] = float(merged[key])
     except (TypeError, ValueError) as e:
         return None, f'bad config: {e}'
+    if not isinstance(merged['swap'], bool):
+        return None, 'swap must be true or false'
     checks = [
         (merged['width_ticks'] % lt.TICK_SPACING == 0,
          f'width_ticks must be a multiple of {lt.TICK_SPACING}'),
@@ -108,6 +118,8 @@ def validate_config(cfg):
         (merged['recenter_grace_s'] >= 0 and merged['recenter_min_interval_s'] >= 0,
          'recenter timings must be >= 0'),
         (merged['interval_s'] >= 15, 'interval_s must be >= 15'),
+        (0 < merged['swap_min_usd'] <= lt.MAX_SWAP_USD,
+         f'need 0 < swap_min_usd <= {lt.MAX_SWAP_USD}'),
     ]
     for ok, reason in checks:
         if not ok:
@@ -157,6 +169,39 @@ def size_range(tick_lower, tick_upper, price, wallet, cfg):
     return aqua, usdc, liq * per_l_usd, binding
 
 
+SWAP_PAD = 0.01   # oversell by this much so the bought leg still covers after the spread
+
+
+def swap_plan(tick_lower, tick_upper, price, wallet, cfg):
+    """(sell, amount, usd) to make the wallet fund a range of min(deploy_usd, everything
+    above the keeps) at this range's token ratio, or None. Only the short leg's deficit
+    is bought, so the long token is never sold below the range's own need. Clipped to
+    the trader's MAX_SWAP_USD: one swap per pass, the next pass can top it up."""
+    pa, pu = lt.amounts_for(1.0, tick_lower, tick_upper, price)
+    pa_usd, pu_usd = pa / lt.SCALE * price, pu / lt.SCALE
+    if pa_usd + pu_usd <= 0:
+        return None
+    frac = pa_usd / (pa_usd + pu_usd)            # the range's AQUA share, by value
+    have_aqua = max(0.0, wallet['AQUA'] - cfg['wallet_keep_aqua']) * price
+    have_usdc = max(0.0, wallet['USDC'] - cfg['wallet_keep_usdc'])
+    budget = min(cfg['deploy_usd'], have_aqua + have_usdc)
+    short_usdc = budget * (1 - frac) - have_usdc
+    short_aqua = budget * frac - have_aqua
+    if short_usdc > 0:
+        usd = min(short_usdc * (1 + SWAP_PAD), have_aqua - budget * frac * (1 - SWAP_PAD),
+                  lt.MAX_SWAP_USD)
+        sell = 'AQUA'
+    elif short_aqua > 0:
+        usd = min(short_aqua * (1 + SWAP_PAD), have_usdc - budget * (1 - frac) * (1 - SWAP_PAD),
+                  lt.MAX_SWAP_USD)
+        sell = 'USDC'
+    else:
+        return None
+    if usd < cfg['swap_min_usd']:
+        return None
+    return sell, (usd / price if sell == 'AQUA' else usd), usd
+
+
 def one_pass(cfg, state, dry_run=False):
     now = time.time()
     tick, price = lt.slot0()
@@ -202,12 +247,21 @@ def one_pass(cfg, state, dry_run=False):
     if not held:
         tl, tu = centred_range(tick, cfg['width_ticks'])
         aqua, usdc, value, binding = size_range(tl, tu, price, wallet, cfg)
+        plan = swap_plan(tl, tu, price, wallet, cfg) if cfg['swap'] else None
+        if value < cfg['min_usd'] and plan:
+            sell, amount, usd = plan
+            act('swap', lambda: lt.swap(sell, amount), sell=sell, sell_amount=round(amount, 7),
+                usd=round(usd, 4), for_range=[tl, tu])
+            if not dry_run:
+                wallet = lt.balances()
+                aqua, usdc, value, binding = size_range(tl, tu, price, wallet, cfg)
         if value < cfg['min_usd']:
             short = 'AQUA' if binding == 'AQUA' else 'USDC' if binding == 'USDC' else None
             if state.get('last_short') != short or now - state.get('last_short_log', 0) > 3600:
                 log(f'cannot fund a ${cfg["min_usd"]:.0f} range [{tl}, {tu}): wallet has '
                     f'{wallet["AQUA"]:.0f} AQUA / {wallet["USDC"]:.2f} USDC, short on '
-                    f'{short or "nothing?"} -- waiting for the operator (no swaps)')
+                    f'{short or "nothing?"} -- waiting for the operator'
+                    f'{"" if cfg["swap"] else " (swap is off)"}')
                 state['last_short'], state['last_short_log'] = short, now
         else:
             act('open', lambda: lt.deposit(tl, tu, aqua, usdc), tick_lower=tl,

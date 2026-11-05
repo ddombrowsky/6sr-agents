@@ -106,7 +106,7 @@ edit `/opt/tools`.
 `./create.sh aqua_lp` is the second standalone bot, built the same way: the AQUA/USDC
 concentrated-LP measurement (`AQUA_LP.md`, "Live measurement"). `aqua_lp_recorder`
 autostarts and never signs. `aqua_lp_manager` never autostarts (`/opt/aqua_lp.sh start`)
-and keeps one range centred on the price, without swapping. `tools/aqua_lp_trader.py` is
+and keeps one range centred on the price, swapping only if `swap` is on in its config. `tools/aqua_lp_trader.py` is
 its money boundary, with its own caps, and the only file that signs. Runtime files live in
 `/opt/aqua_lp/`. Read AQUA_LP.md's correction section first: since the pool's 2026-10-06
 upgrade only in-range liquidity earns rewards.
