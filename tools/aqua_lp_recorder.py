@@ -27,7 +27,10 @@ data") that exist only as current values and cannot be fetched later:
                       reward split and its vote snapshot, the vote totals
   pool_events.jsonl   hourly: the pool's event stream from stellar.expert, appended past a
                       cursor (same rows as aqua_lp/fetch.py writes; also where the LP
-                      owner list comes from, kept in stream_state.json)
+                      owner list comes from, kept in stream_state.json). When stellar.expert
+                      fails (it has answered 402 Payment Required since 2026-11-06), the
+                      same rows come from Soroban RPC getEvents, which only reaches back
+                      ~7 days: an outage longer than that is a gap, logged as one
   tx_costs.jsonl      hourly: Horizon's fee and ledger close time for each manager tx
 
 Each capture fails on its own: a dead API skips its row and is logged, never the others.
@@ -75,6 +78,11 @@ AMM_API = 'https://amm-api.aqua.network'
 REWARD_API = 'https://reward-api.aqua.network'
 VOTING_API = 'https://voting-tracker.aqua.network'
 EXPERT = 'https://api.stellar.expert'
+# Fallback for the event stream. The public RPC keeps ~120k ledgers (7 days); our own RPC
+# keeps only ~4h, too little to bridge an outage.
+EVENTS_RPC = os.environ.get('AQUA_LP_EVENTS_RPC', 'https://mainnet.sorobanrpc.com')
+RPC_PAGE = 1000
+RPC_MAX_PAGES = 30
 # stellar.expert and the Aquarius APIs reject a default python User-Agent.
 HEADERS = {'User-Agent': 'Mozilla/5.0', 'Accept': 'application/json'}
 
@@ -235,38 +243,134 @@ def _stream_state():
     return state
 
 
-def sync_stream():
-    """Append the pool's new events. Returns the LP owner list."""
+def _id_key(event_id):
+    """stellar.expert's 'TOID-NNNN' as a sortable pair."""
+    toid, idx = event_id.split('-')
+    return int(toid), int(idx)
+
+
+def _write_page(out, state, owners, rows):
+    """Append one page of rows in stellar.expert's shape and advance the cursor. The state
+    is written after the rows, so a crash between the two re-appends a page rather than
+    skipping one; readers de-duplicate on `id`."""
+    for ev in rows:
+        out.write(json.dumps(ev) + '\n')
+        if ev['topic'] == 'position_update':
+            owners.add(ev['args'][0])
+    if rows:
+        state['cursor'] = rows[-1]['id']
+    out.flush()
+    state['owners'] = sorted(owners)
+    STREAM_STATE_PATH.write_text(json.dumps(state))
+    return len(rows)
+
+
+def _expert_pages(out, state, owners):
     from stellar_sdk.xdr import SCVal
+    added = 0
+    for _ in range(STREAM_MAX_PAGES):
+        url = f'{EXPERT}/explorer/public/contract/{lt.POOL}/events?order=asc&limit=200'
+        if state['cursor']:
+            url += '&cursor=' + state['cursor']
+        records = _get_json(url)['_embedded']['records']
+        added += _write_page(out, state, owners, [
+            {'id': rec['id'], 'ts': rec['ts'], 'topic': rec['topics'][0],
+             'args': rec['topics'][1:],
+             'body': _jsonable(scval.to_native(SCVal.from_xdr(rec['bodyXdr'])))}
+            for rec in records])
+        if len(records) < 200:
+            break
+        time.sleep(1.5)
+    return added
+
+
+def _rpc(method, params):
+    resp = requests.post(EVENTS_RPC, timeout=60,
+                         json={'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params})
+    resp.raise_for_status()
+    body = resp.json()
+    if 'error' in body:
+        raise RuntimeError(f'{method}: {body["error"]}')
+    return body['result']
+
+
+def _rpc_topic(xdr):
+    """A topic as stellar.expert renders it: symbols and addresses as plain strings,
+    anything else as compact JSON. Checked equal to stellar.expert on 117 overlapping
+    events (2026-11-08, every topic shape the pool emits in normal trading); the upgrade
+    events (executable_update, 3 ever) render bytes as hex here and may differ."""
+    from stellar_sdk.xdr import SCVal
+    value = scval.to_native(SCVal.from_xdr(xdr))
+    if isinstance(value, str):
+        return value
+    return getattr(value, 'address', None) or json.dumps(_jsonable(value), separators=(',', ':'))
+
+
+def _rpc_row(e):
+    """getEvents' event as a stellar.expert row. stellar.expert's id is the operation's
+    TOID (op order counted from 1) and the event's index in the tx, padded to 4."""
+    from stellar_sdk.xdr import SCVal
+    toid = (e['ledger'] << 32) | (e['transactionIndex'] << 12) | (e['operationIndex'] + 1)
+    topics = [_rpc_topic(t) for t in e['topic']]
+    return {'id': f'{toid}-{int(e["id"].split("-")[1]):04d}',
+            'ts': calendar.timegm(time.strptime(e['ledgerClosedAt'], '%Y-%m-%dT%H:%M:%SZ')),
+            'topic': topics[0], 'args': topics[1:],
+            'body': _jsonable(scval.to_native(SCVal.from_xdr(e['value'])))}
+
+
+def _rpc_pages(out, state, owners):
+    """The same rows from Soroban RPC. It keeps ~7 days, so a cursor older than its oldest
+    ledger means events have been lost for good: that is logged as a gap, and the stream
+    resumes from the oldest ledger it still has."""
+    health = _rpc('getHealth', {})
+    oldest, latest = int(health['oldestLedger']), int(health['latestLedger'])
+    after = _id_key(state['cursor']) if state['cursor'] else (0, 0)
+    start = after[0] >> 32
+    if start < oldest:
+        log(f'event stream GAP: cursor ledger {start} is older than RPC oldest {oldest}; '
+            f'events between them are not recoverable from {EVENTS_RPC}')
+        start = oldest
+    params = {'startLedger': start,
+              'filters': [{'type': 'contract', 'contractIds': [lt.POOL]}],
+              'pagination': {'limit': RPC_PAGE}}
+    added = 0
+    for _ in range(RPC_MAX_PAGES):
+        res = _rpc('getEvents', params)
+        events = res.get('events') or []
+        rows = [_rpc_row(e) for e in events if e.get('inSuccessfulContractCall', True)]
+        added += _write_page(out, state, owners, [r for r in rows if _id_key(r['id']) > after])
+        cursor = res.get('cursor')
+        # Fewer than a page and the scan reached the tip: caught up. Otherwise keep going
+        # from RPC's own cursor, which also moves past stretches with no pool events.
+        scanned_to = int(cursor.split('-')[0]) >> 32 if cursor else latest
+        if not cursor or (len(events) < RPC_PAGE and scanned_to >= latest - 1):
+            break
+        params = {'filters': params['filters'],
+                  'pagination': {'limit': RPC_PAGE, 'cursor': cursor}}
+        time.sleep(0.5)
+    return added
+
+
+def sync_stream(source='auto'):
+    """Append the pool's new events. Returns the LP owner list. `source` is 'auto'
+    (stellar.expert, then RPC for whatever it could not serve), 'expert' or 'rpc'."""
     state = _stream_state()
     owners = set(state['owners'])
-    added = 0
+    added, via = 0, 'stellar.expert'
     with STREAM_PATH.open('a') as out:
-        for _ in range(STREAM_MAX_PAGES):
-            url = f'{EXPERT}/explorer/public/contract/{lt.POOL}/events?order=asc&limit=200'
-            if state['cursor']:
-                url += '&cursor=' + state['cursor']
-            records = _get_json(url)['_embedded']['records']
-            for rec in records:
-                ev = {'id': rec['id'], 'ts': rec['ts'], 'topic': rec['topics'][0],
-                      'args': rec['topics'][1:],
-                      'body': _jsonable(scval.to_native(SCVal.from_xdr(rec['bodyXdr'])))}
-                out.write(json.dumps(ev) + '\n')
-                if ev['topic'] == 'position_update':
-                    owners.add(ev['args'][0])
-            if records:
-                state['cursor'] = records[-1]['id']
-                added += len(records)
-            out.flush()
-            # The state is written after the rows, so a crash between the two re-appends
-            # a page rather than skipping one; readers de-duplicate on `id`.
-            state['owners'] = sorted(owners)
-            STREAM_STATE_PATH.write_text(json.dumps(state))
-            if len(records) < 200:
-                break
-            time.sleep(1.5)
+        if source in ('auto', 'expert'):
+            try:
+                added += _expert_pages(out, state, owners)
+            except Exception as e:
+                if source == 'expert':
+                    raise
+                log(f'event stream: stellar.expert failed ({str(e)[:120]}), using RPC')
+                source = 'rpc'
+        if source == 'rpc':
+            via = EVENTS_RPC
+            added += _rpc_pages(out, state, owners)
     if added:
-        log(f'event stream: +{added} events, {len(owners)} LP owners')
+        log(f'event stream: +{added} events via {via}, {len(owners)} LP owners')
     return owners
 
 
