@@ -12,3 +12,5 @@ numerai_pkl/
 aqua_lp/data/
 aqua_lp/out/*.json
 aqua_lp/out/*.jsonl
+aqua_lp/inout/data/
+aqua_lp/inout/out/

@@ -265,6 +265,71 @@ showed rankings reorder at that scale).
 most policies pass; under PnL, none do. Decide which one the criterion means before the
 1–2 week check.
 
+## Calibration check (2026-11-08)
+
+`/opt/aqua_lp.sh report 93`, the longest window that doesn't cross the 11-04 19:36 switch to
+swapping: **actual/model accrual 0.993** (13,901 vs 14,006 AQUA; 0.994 over 168h). That
+passes item 1 of the kill criterion (±10%). The live swap cost is **0.323%** of notional
+(9 swaps, $409 sold), between the backtest's 0.6% and the recorder's 0.15% estimate. Net
+p&l was −$26.88 over 93h, almost all of it AQUA's price falling on the ~722k AQUA the
+wallet holds.
+
+## In/out model (2026-11-08, `aqua_lp/inout/`)
+
+The operator's direction: **maximise AQUA tokens**, train on **real data only**, and run the
+whole Numerai-style system now, on a tiny dataset, so it improves as data accrues. The
+question is when to be in the pool and when to be out. Range width and re-centring stay
+the live manager's.
+
+    aqua_lp/inout/snapshot.py    freeze v/aqua_lp (= /opt/aqua_lp) into data/<stamp>/, + manifest
+    aqua_lp/inout/dataset.py     hourly table, replay, perfect schedule -> out/table.jsonl
+    aqua_lp/inout/train.py       SELECT walk-forward, HOLDOUT once -> out/model.json, train_report.txt
+    aqua_lp/inout/recommend.py   last 12h of /opt/aqua_lp -> {"recommend": "in"|"out", ...}
+
+Run with `~/.venvs/aqua-ml/bin/python` (numpy 2.5.4 and scikit-learn 1.9.1, pinned to the
+container's versions). `recommend.py`, `features.py` and `model.py` are pure Python, and
+the model is JSON, so the same file answers on the host and in the container. Both are
+checked: the JSON reproduces sklearn's probabilities, and the live features match the
+training table.
+
+- **AQUA numeraire.** "Out" holds everything as AQUA and earns 0 AQUA. "In" runs the live
+  config (120 ticks, 15 min grace, swaps, $100) and is scored in AQUA, with USDC valued at
+  each moment's price. Being in therefore carries AQUA's direction: the range holds USDC,
+  so it gains AQUA when AQUA falls. That is part of the objective.
+- **Real data** means the recorder era, 2026-10-29 onward. Everyone else's
+  `working_supply`, from the contract every 5 min, replaces `boost_ratio`
+  (`recenter.simulate` now takes it as an optional 7th step element; results without it
+  are unchanged). `reward_mult` is the live 0.993. Recorder outages (3.5h on 10-30, 15.6h
+  on 11-03) are excluded hours.
+- **The perfect schedule** is a 2-state dynamic programme over each hour's always-in AQUA
+  gain, with an entry/exit cost of the USDC leg's swap (0.323% of $50) plus gas: about
+  1,280 AQUA per round trip.
+- **Models** predict that schedule from 15 features, the 12h window of trades plus the
+  contract's reward weight. They are ranked by the AQUA their decisions make, never by
+  accuracy. Candidates: logistic regression, shallow trees (optionally weighted by
+  |hourly gain|, optionally with hysteresis), and four untrained momentum rules.
+  Walk-forward over SELECT chooses one, and HOLDOUT (last 72h, 12h embargo) scores it
+  once. It passes only if it beats both always-in and always-out there.
+
+**First run (snapshot 20261108T2231Z: 9.0 days, 216 valid hours, AQUA −7.6%):**
+
+| schedule, whole window | AQUA | switches |
+|---|---|---|
+| always out | 0 | 0 |
+| always in | +781 | 1 |
+| perfect | +65,928 | 19 |
+
+Always-in earned 44,451 AQUA of rewards. LVR, swaps and price exposure took back all but
+781 of them. Hindsight is worth a lot, so the decision is worth modelling. **But no
+candidate beat always-out in the SELECT walk-forward.** The best, "in if the 3h return <
+0", made −2,750 against always-in's −9,433. On HOLDOUT it lost 3,274 AQUA, while
+always-in made +19,303, within 2% of perfect: **FAIL.** With 132 SELECT hours that's
+expected, and it's the honest answer: the system runs, and there is no evidence yet.
+
+Re-run as data accrues: `snapshot.py && dataset.py && train.py`. `out/model.json`
+records whether it passed, and `recommend.py` repeats that in every answer. Nothing
+calls it from the live manager.
+
 ## Re-centring backtest under the current rule (2026-10-29, `aqua_lp/recenter.py`)
 
 The live manager's policy (its own `centred_range` / `size_range`) runs on replayed pool

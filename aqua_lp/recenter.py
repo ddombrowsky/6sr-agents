@@ -112,7 +112,12 @@ def build_stream(era):
     return steps
 
 
-def simulate(cfg, stream, curve=None):
+def simulate(cfg, stream, curve=None, book=None):
+    """Replay the policy over `stream`. A stream step may carry a 7th element, the
+    recorded working_supply of everyone else (samples.jsonl since 2026-10-29); it then
+    replaces the `boost_ratio` estimate for that step. If `book` is a list, each step
+    appends (ts, price, book value in AQUA, in range): every token the book holds,
+    positions and accrued rewards included, with USDC at that step's price."""
     cfg = dict(DEFAULTS, **cfg)
     ts0, s_start = stream[0][0], stream[0][1]
     p0 = s_start * s_start
@@ -193,7 +198,7 @@ def simulate(cfg, stream, curve=None):
 
     open_at(s_start, ts0)
     s_prev = s_start
-    for ts, s0, s1, active_l, fee_lp, tps in stream:
+    for ts, s0, s1, active_l, fee_lp, tps, *recorded_ws in stream:
         dt = ts - last_ts
         # Between trades the price is s_prev. If the re-centre condition came due in the
         # gap, act at that moment (the live manager polls every 60s), not at the next trade.
@@ -218,7 +223,7 @@ def simulate(cfg, stream, curve=None):
             p_gap = s_prev * s_prev
             if in_range(s_prev):
                 lr = pos[2]
-                ws = cfg["boost_ratio"] * active_l
+                ws = recorded_ws[0] if recorded_ws else cfg["boost_ratio"] * active_l
                 earned = tps * cfg["reward_mult"] * lr / (ws + lr) * (ts - seg_start)
                 acc["rewards_aqua"] += earned
                 acc["rewards_usd_acc"] += earned * p_gap
@@ -264,6 +269,12 @@ def simulate(cfg, stream, curve=None):
         s_prev = s1
         if curve is not None:
             curve.append((ts, s1 * s1, in_range(s1), acc["rewards_aqua"]))
+        if book is not None:
+            p1 = s1 * s1
+            pa_, pu_ = (lt.amounts_for(pos[2], pos[0], pos[1], p1) if pos else (0, 0))
+            book.append((ts, p1, wallet["AQUA"] + pa_ / lt.SCALE + acc["rewards_aqua"]
+                         - acc["interest_aqua"] + (wallet["USDC"] + pu_ / lt.SCALE) / p1,
+                         in_range(s1)))
 
     p_end = s_prev * s_prev
     pos_aqua, pos_usdc = (lt.amounts_for(pos[2], pos[0], pos[1], p_end) if pos else (0, 0))
