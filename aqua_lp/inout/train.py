@@ -46,33 +46,67 @@ import model as M               # noqa: E402
 OUT = dataset.OUT
 
 
+FEATURE_SETS = {"market": F.NAMES, "all": F.NAMES + F.STATE_NAMES}
+
+
 def candidates():
-    for band in (0.0, 0.15):
-        for weighted in (False, True):
-            for c in (0.03, 0.3, 3.0):
-                yield {"kind": "logit", "C": c, "weighted": weighted, "band": band}
-            for depth in (1, 2, 3):
-                yield {"kind": "tree", "depth": depth, "weighted": weighted, "band": band}
-    # Untrained references: momentum both ways on the last 1h and 3h.
+    for feats in ("all", "market"):
+        for band in (0.0, 0.15):
+            for weighted in (False, True):
+                for c in (0.03, 0.3, 3.0):
+                    yield {"kind": "logit", "C": c, "weighted": weighted, "band": band,
+                           "feats": feats}
+                for depth in (1, 2, 3):
+                    yield {"kind": "tree", "depth": depth, "weighted": weighted,
+                           "band": band, "feats": feats}
+    # Untrained references. Momentum both ways on the last 1h and 3h; and re-centring:
+    # always enter, and step out once the price has been outside the range k hours.
     for feat in ("ret_1h", "ret_3h"):
         for op in ("<", ">"):
             yield {"kind": "rule", "rule": {"feature": feat, "op": op, "value": 0.0}}
+    for k in (1, 2, 4):
+        yield {"kind": "recentre", "after": k}
 
 
 def fit(spec, rows):
-    """A model.json dict fitted to rows (spec's hyperparameters)."""
+    """A model.json dict fitted to every decision state in the contiguous slice `rows`,
+    each labelled with the best action from it (dataset.policy_samples). Two heads with
+    the same hyperparameters: `enter`, on the out-states (market features only, since
+    an out-state has no range), and `stay`, on the in-states. Every hour weighs the same
+    in `stay`: its in-state samples share a weight of 1. `weighted` multiplies by
+    |advantage| + 1, so costly mistakes count more."""
     if spec["kind"] == "rule":
         return {"kind": "rule", "features": [], "rule": spec["rule"], "band": 0.0}
-    X = np.array([[r["f"][n] for n in F.NAMES] for r in rows])
-    y = np.array([r["oracle"] for r in rows])
-    # Weight: how much a fresh one-hour trip from this hour made or lost.
-    w = (np.array([abs(G[r["i"]][r["i"] + 1] or 0.0) + 1.0 for r in rows])
-         if spec["weighted"] else None)
+    if spec["kind"] == "recentre":
+        return {"kind": "recentre", "features": [], "after": spec["after"], "band": 0.0}
+    key = (rows[0]["i"], rows[-1]["i"])
+    if key not in _SAMPLES:
+        _SAMPLES[key] = dataset.policy_samples(rows, G, RANGES)
+    samples = _SAMPLES[key]
+    per_hour = {}
+    for f, _, _, t in samples:
+        if f["in"]:
+            per_hour[t] = per_hour.get(t, 0) + 1
+    weight = lambda f, adv, t: ((1.0 / per_hour[t] if f["in"] else 1.0)
+                                * ((abs(adv) + 1.0) if spec["weighted"] else 1.0))
+    heads = {}
+    for head, names, part in (("enter", F.NAMES, [s for s in samples if not s[0]["in"]]),
+                              ("stay", FEATURE_SETS[spec["feats"]],
+                               [s for s in samples if s[0]["in"]])):
+        heads[head] = _fit_head(spec, names, part, [weight(f, a, t) for f, _, a, t in part])
+    return {"kind": "split", "features": [], "band": spec["band"], **heads}
+
+
+def _fit_head(spec, names, samples, w):
+    if not samples:
+        return {"kind": "const", "features": [], "p": 0.0}
+    X = np.array([[f[n] for n in names] for f, _, _, _ in samples])
+    y = np.array([lab for _, lab, _, _ in samples])
+    w = np.array(w)
     mean, std = X.mean(0), X.std(0)
     std[std == 0] = 1.0
     Z = (X - mean) / std
-    base = {"features": F.NAMES, "mean": mean.tolist(), "std": std.tolist(),
-            "band": spec["band"]}
+    base = {"features": names, "mean": mean.tolist(), "std": std.tolist()}
     if len(set(y.tolist())) < 2:
         return dict(base, kind="const", p=float(y[0]))
     if spec["kind"] == "logit":
@@ -90,22 +124,35 @@ def fit(spec, rows):
                  threshold=t.threshold.tolist(), p_in=probs[:, cls.index(1)].tolist())
     # The JSON must answer exactly as sklearn does.
     ref = clf.predict_proba(Z)[:, list(clf.classes_).index(1)]
-    mine = [M.p_in(m, r["f"]) for r in rows]
+    mine = [M.p_in(m, f) for f, _, _, _ in samples]
     assert max(abs(a - b) for a, b in zip(ref, mine)) < 1e-9, "model.json != sklearn"
     return m
 
 
 def run(m, rows):
-    """Decisions over rows, starting out, holding through invalid hours."""
-    out, prev = [], 0
+    """The model's own TRUE/FALSE sequence over rows: it starts out, sees its own range
+    state each hour, and is forced out at an invalid hour (as dataset.trips_of scores)."""
+    index = dataset.rows_by_index(rows)
+    out, entry = [], None
     for r in rows:
-        d = M.decide(m, r["f"] if r["valid"] else None, prev)
+        t = r["i"]
+        if not r["valid"]:
+            out.append(0)
+            entry = None
+            continue
+        feats = dict(r["f"], **dataset.state_at(index, RANGES, entry, t))
+        d = M.decide(m, feats, 0 if entry is None else 1)
+        if d == 1 and entry is None:
+            entry = t
+        elif d == 0:
+            entry = None
         out.append(d)
-        prev = d
     return out
 
 
 G = None                        # trip values, out/trips.json (dataset.py)
+RANGES = None                   # the range each entry hour opens
+_SAMPLES = {}                   # labelled states per (first, last) row of a slice
 
 
 def evaluate(m, rows):
@@ -125,11 +172,14 @@ def perfect_in(rows):
 
 
 def label(spec):
+    if spec["kind"] == "recentre":
+        return f"re-centre after {spec['after']}h outside"
     if spec["kind"] == "rule":
         r = spec["rule"]
         return f"rule {r['feature']} {r['op']} 0"
     hp = f"C={spec['C']}" if spec["kind"] == "logit" else f"depth={spec['depth']}"
-    return f"{spec['kind']} {hp}{' w' if spec['weighted'] else ''} band={spec['band']}"
+    return (f"{spec['kind']} {hp}{' w' if spec['weighted'] else ''} band={spec['band']}"
+            f" {spec['feats']}")
 
 
 def blocks(rows, n):
@@ -144,14 +194,14 @@ def main():
     ap.add_argument("--folds", type=int, default=3)
     args = ap.parse_args()
 
-    global G
+    global G, RANGES
     with open(os.path.join(OUT, "table.jsonl")) as fh:
         rows = [json.loads(line) for line in fh]
     with open(os.path.join(OUT, "trips.json")) as fh:
         trips = json.load(fh)
     snapshot = rows[0]["snapshot"]
     assert trips["snapshot"] == snapshot, "table.jsonl and trips.json are from different runs"
-    G = trips["G"]
+    G, RANGES = trips["G"], trips["ranges"]
     hold = rows[-args.holdout_h:]
     select = rows[:-args.holdout_h - args.embargo_h]
     sel_valid = [r for r in select if r["valid"]]
@@ -171,7 +221,7 @@ def main():
         folds = []
         for k in range(1, args.folds + 1):
             train = [r for b in bl[:k] for r in b][:-args.embargo_h or None]
-            folds.append(([r for r in train if r["valid"]], bl[k]))
+            folds.append((train, bl[k]))
         print("walk-forward on SELECT (AQUA per fold; always-in / perfect for reference)")
         ref_in = [baselines(test)["always in"]["aqua"] for _, test in folds]
         ref_pf = [baselines(test)["perfect"]["aqua"] for _, test in folds]
@@ -194,7 +244,7 @@ def main():
               f"always-in {sum(ref_in):,.0f} / always-out 0"
               f"{'' if beats_sel else '  (does NOT beat the baselines on SELECT)'}")
 
-        final = fit(best_spec, sel_valid)
+        final = fit(best_spec, select)
         h = evaluate(final, hold)
         b = baselines(hold)
         print("\nHOLDOUT (scored once)")

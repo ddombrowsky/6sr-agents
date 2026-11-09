@@ -76,13 +76,15 @@ def trips(stream, hours, valid, cfg):
     the trip would contain an invalid hour."""
     sts = [s[0] for s in stream]
     n = len(hours) - 1
-    G, path = [None] * n, [None] * n
+    G, path, ranges = [None] * n, [None] * n, [None] * n
     for e in range(n):
         if not valid[e]:
             continue
         sub = stream[bisect.bisect_left(sts, hours[e]):]
         if not sub:
             continue
+        # The range simulate opens: the live manager's placement at the entry price.
+        ranges[e] = recenter.mgr.centred_range(F.tick_of(sub[0][1] ** 2), cfg["width_ticks"])
         book = []
         recenter.simulate(cfg, sub, book=book)
         v0 = cfg["aqua_usd"] / sub[0][1] ** 2
@@ -98,7 +100,89 @@ def trips(stream, hours, valid, cfg):
             g[x] = value - v0 - exit_cost
             p[x] = (value - v0, exit_cost, in_range)
         G[e], path[e] = g, p
-    return G, path
+    return G, path, ranges
+
+
+def value_to_go(G, a, b):
+    """W[t], t in a..b+1: the most AQUA obtainable from boundary t to b, starting out at
+    t, with a FALSE hour between trips. W[a] equals oracle(G, b, start=a)'s best."""
+    W = {b: 0.0, b + 1: 0.0}
+    for t in range(b - 1, a - 1, -1):
+        best = W[t + 1]
+        for x in range(t + 1, b + 1):
+            g = G[t][x] if G[t] else None
+            if g is None:
+                break
+            best = max(best, g + W[x + 1])
+        W[t] = best
+    return W
+
+
+def state_at(rows, ranges, e, t):
+    """Range-state features at boundary t for a range opened at hour e (None: out)."""
+    if e is None:
+        return F.range_state()
+    rng = ranges[e]
+    outside = 0
+    for k in range(t, e, -1):
+        if rng[0] <= rows[k]["tick"] < rng[1]:
+            break
+        outside += 1
+    return F.range_state(rng, rows[t]["tick"], t - e, outside)
+
+
+def policy_samples(rows, G, ranges):
+    """Every decision state in the contiguous slice `rows`, labelled with the best
+    action from it (within the slice): (features, label, advantage, hour index).
+      out at hour t:          1 = enter now
+      in since e, at hour t:  1 = stay in
+    The advantage is how much AQUA the better action is worth over the other."""
+    a, b = rows[0]["i"], rows[-1]["i"] + 1
+    W = value_to_go(G, a, b)
+    by_i = {r["i"]: r for r in rows}
+    index = rows_by_index(rows)
+    out = []
+    for e in range(a, b):
+        if not (by_i[e]["valid"] and G[e]):
+            continue
+        # Best continuation from each t: max over x >= t of G[e][x] + W[x+1].
+        cont = {}
+        run = None
+        for x in range(b, e, -1):
+            g = G[e][x]
+            if g is not None:
+                v = g + W[x + 1]
+                run = v if run is None else max(run, v)
+            cont[x] = run
+        r = by_i[e]
+        enter = cont.get(e + 1)
+        if enter is not None:
+            out.append((dict(r["f"], **F.range_state()), int(enter > W[e + 1]),
+                        enter - W[e + 1], e))
+        for t in range(e + 1, b):
+            rt = by_i[t]
+            if not rt["valid"] or G[e][t] is None:
+                break
+            stay = cont.get(t + 1)
+            if stay is None:
+                break
+            leave = G[e][t] + W[t + 1]
+            out.append((dict(rt["f"], **state_at(index, ranges, e, t)),
+                        int(stay > leave), stay - leave, t))
+    return out
+
+
+def rows_by_index(rows):
+    return _RowIndex(rows)
+
+
+class _RowIndex:
+    """rows[k] by table index k for a slice that does not start at 0."""
+    def __init__(self, rows):
+        self.a, self.rows = rows[0]["i"], rows
+
+    def __getitem__(self, k):
+        return self.rows[k - self.a]
 
 
 def oracle(G, n, start=0):
@@ -185,18 +269,18 @@ def build(snapshot):
                   and all(b - a <= MAX_SAMPLE_GAP_S for a, b in zip(inside, inside[1:])))
         j = bisect.bisect_right(trade_ts, h) - 1
         price = stream[max(j, 0)][2] ** 2
-        rows.append({"i": i, "ts": h, "price": price, "valid": bool(feats) and gap_ok,
-                     "f": feats})
+        rows.append({"i": i, "ts": h, "price": price, "tick": F.tick_of(price),
+                     "valid": bool(feats) and gap_ok, "f": feats})
     hours = [r["ts"] for r in rows] + [rows[-1]["ts"] + 3600]
     cfg = replay_cfg()
-    G, path = trips(stream, hours, [r["valid"] for r in rows], cfg)
+    G, path, ranges = trips(stream, hours, [r["valid"] for r in rows], cfg)
     best, chosen = oracle(G, len(rows))
     for r in rows:
         r["oracle"] = 0
     for e, x in chosen:
         for i in range(e, x):
             rows[i]["oracle"] = 1
-    return rows, G, path, chosen, best
+    return rows, G, path, chosen, best, ranges
 
 
 def summarize(rows, G, chosen, best):
@@ -221,14 +305,14 @@ def main():
     ap.add_argument("--snapshot", default=os.path.join(HERE, "data", "latest"))
     args = ap.parse_args()
     snapshot = os.path.realpath(args.snapshot)
-    rows, G, path, chosen, best = build(snapshot)
+    rows, G, path, chosen, best, ranges = build(snapshot)
     os.makedirs(OUT, exist_ok=True)
     with open(os.path.join(OUT, "table.jsonl"), "w") as fh:
         for r in rows:
             fh.write(json.dumps(dict(r, snapshot=os.path.basename(snapshot))) + "\n")
     with open(os.path.join(OUT, "trips.json"), "w") as fh:
         json.dump({"snapshot": os.path.basename(snapshot), "G": G, "path": path,
-                   "chosen": chosen, "best": best}, fh)
+                   "chosen": chosen, "best": best, "ranges": ranges}, fh)
     summarize(rows, G, chosen, best)
 
 

@@ -12,7 +12,9 @@ the tails of pool_events.jsonl and samples.jsonl, and prints one JSON object:
 
 `recommend` is null when the inputs are missing or stale (no sample in the last 15 min),
 and `prev` is then the answer to keep. `prev` defaults to whether the last sample shows a
-range open; it matters only inside the model's hysteresis band.
+range open; it matters only inside the model's hysteresis band. The range-state features
+(features.STATE_NAMES) come from that range, the manager's `open` event for it in
+events.jsonl, and the samples since.
 
 Nothing here acts on the answer. The live manager does not call it (AQUA_LP.md: the bot
 and trained models stay unlinked), and a model that failed its HOLDOUT says so in
@@ -55,6 +57,28 @@ def tail_rows(path, since):
         chunk *= 4
 
 
+def live_state(samples, events, at):
+    """Range-state features for the live position: the range in the latest sample, its
+    entry time from the manager's last matching `open` event, and the hour boundaries the
+    price has spent outside it, as dataset.state_at counts them in training."""
+    last = samples[-1] if samples else None
+    if not last or not last.get("ranges"):
+        return F.range_state(), 0
+    r = last["ranges"][0]
+    rng = (r["tick_lower"], r["tick_upper"])
+    opens = [e["ts"] for e in events
+             if e.get("event") == "open" and (e.get("tick_lower"), e.get("tick_upper")) == rng]
+    entry = opens[-1] if opens else samples[0]["ts"]
+    hours_in = max(0.0, (at - entry) / 3600)
+    if rng[0] <= last["tick"] < rng[1]:
+        outside = 0
+    else:
+        seen = [s["ts"] for s in samples if s["ts"] >= entry and rng[0] <= s["tick"] < rng[1]]
+        since = seen[-1] if seen else entry
+        outside = min(1 + int((at - since) // 3600), int(hours_in) or 1)
+    return F.range_state(rng, last["tick"], hours_in, outside), 1
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dir", default=os.environ.get("AQUA_LP_DIR", "/opt/aqua_lp"))
@@ -71,10 +95,15 @@ def main():
     samples = [s for s in tail_rows(os.path.join(args.dir, "samples.jsonl"), at - TAIL_S)
                if s["ts"] <= at]
     feats = F.Window(F.trades_from_events(events), F.ws_rows(samples)).compute(at)
-    if args.prev:
-        prev = 1 if args.prev == "in" else 0
-    else:
-        prev = 1 if samples and samples[-1].get("ranges") else 0
+    mgr_events = []
+    path = os.path.join(args.dir, "events.jsonl")
+    if os.path.exists(path):
+        with open(path) as fh:
+            mgr_events = [json.loads(line) for line in fh if line.strip()]
+    state, held = live_state(samples, [e for e in mgr_events if e["ts"] <= at], at)
+    if feats is not None:
+        feats.update(state)
+    prev = (1 if args.prev == "in" else 0) if args.prev else held
     d = M.decide(m, feats, None) if feats else None
     if feats and d is None:                 # inside the band: keep what we have
         d = prev

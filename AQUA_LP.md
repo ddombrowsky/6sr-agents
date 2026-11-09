@@ -348,6 +348,23 @@ hours, in range for 163 of them. Training on these labels, a logistic regression
 walk-forward (+745 against −516 and 0). On HOLDOUT it made +6,677 against always-in's
 +7,970 and perfect's +17,759: **FAIL**, narrowly.
 
+**Range-state features (2026-11-09).** Under fixed ranges, what a model should do depends
+on its own position, so it now also sees `in`, `hrs_in`, `dist` (the price's distance
+from the range centre, in half-widths), `inside` and `hrs_out` (hours outside the range).
+Labels are no longer the perfect schedule's TRUE/FALSE. Every reachable state (out at
+hour t, or in since e at hour t) is labelled with the best action from it, using the
+exact value-to-go over trips (`dataset.value_to_go`, `policy_samples`). Following those
+labels reproduces the optimum exactly. That gives 11,388 states on this snapshot. Each
+model has two heads: `enter` on out-states, using market features, and `stay` on
+in-states. One head on both had out-states (dist 0) share leaves with "centred in range"
+and never entered. Pure re-centring rules (step out after 1, 2 or 4h outside) are
+untrained references. Result on 20261108T2231Z: the chosen model (logit C=0.3, weighted,
+hysteresis 0.15, market features in both heads) made +2,836 in the SELECT walk-forward
+against always-in's −516. The state features tied or lost there. On HOLDOUT it made
++210 against always-in's +7,970: **FAIL**. Every re-centring rule lost on SELECT.
+`recommend.py` computes the same state from the live range, the manager's `open` event
+and the samples.
+
 Re-run as data accrues: `snapshot.py && dataset.py && train.py`. `out/model.json`
 records whether it passed, and `recommend.py` repeats that in every answer. Nothing
 calls it from the live manager.

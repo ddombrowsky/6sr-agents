@@ -4,10 +4,12 @@ No sklearn or numpy at prediction time, so the file trained on the host (Python 
 answers identically in the container (3.14). train.py checks the JSON's predictions
 against sklearn's on every row before writing it.
 
-    {"kind": "logit"|"tree"|"rule", "features": [...], "mean": [...], "std": [...],
+    {"kind": "split"|"logit"|"tree"|"rule"|"recentre"|"const", "features": [...], "mean": [...], "std": [...],
      "coef": [...], "intercept": x                          # logit
      "left": [...], "right": [...], "feature": [...], "threshold": [...], "p_in": [...]  # tree
      "rule": {"feature": name, "op": "<"|">", "value": x}  # rule
+     "after": k                       # recentre: out after k hours outside the range
+     "enter": {...}, "stay": {...}    # split: one head for out-states, one for in-states
      "band": b}       # hysteresis: in above 0.5 + b, out below 0.5 - b, else unchanged
 """
 import math
@@ -15,6 +17,8 @@ import math
 
 def p_in(m, feats):
     """Probability the hour should be spent in the pool."""
+    if m["kind"] == "split":
+        return p_in(m["stay"] if feats["in"] else m["enter"], feats)
     x = [feats[n] for n in m["features"]]
     if m["kind"] == "rule":
         r = m["rule"]
@@ -22,6 +26,11 @@ def p_in(m, feats):
         return 1.0 if (v < r["value"] if r["op"] == "<" else v > r["value"]) else 0.0
     if m["kind"] == "const":
         return m["p"]
+    if m["kind"] == "recentre":
+        # Always enter; once in, stay while the price has been outside < `after` hours.
+        if not feats["in"]:
+            return 1.0
+        return 1.0 if feats["hrs_out"] < math.log1p(m["after"]) - 1e-12 else 0.0
     z = [(v - mu) / sd for v, mu, sd in zip(x, m["mean"], m["std"])]
     if m["kind"] == "logit":
         s = m["intercept"] + sum(c * v for c, v in zip(m["coef"], z))

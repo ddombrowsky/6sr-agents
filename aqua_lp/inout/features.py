@@ -22,6 +22,32 @@ NAMES = ["ret_1h", "ret_3h", "ret_6h", "ret_12h", "vol_1h", "vol_12h", "hl_12h",
          "ntr_1h", "ntr_12h", "usd_1h", "usd_12h", "dliq_12h", "rew", "dws_12h"]
 
 
+# The strategy's own position, under the fixed-range mechanics (dataset.py): whether a
+# range is open, how long ago it was opened, where the price sits against it, and how
+# long the price has been outside it.
+STATE_NAMES = ["in", "hrs_in", "dist", "inside", "hrs_out"]
+DIST_CLIP = 4.0
+
+
+def tick_of(price):
+    return math.floor(math.log(price) / math.log(1.0001))
+
+
+def range_state(rng=None, tick=None, hours_in=0.0, hours_outside=0.0):
+    """State features. rng = (tick_lower, tick_upper) of the open range, or None if out.
+    dist is the price's distance from the range's centre in half-widths (+-1 = an edge),
+    clipped to +-DIST_CLIP. hours_outside counts hour boundaries in a row, ending now,
+    with the price outside the range (0 while inside)."""
+    if rng is None:
+        return {"in": 0.0, "hrs_in": 0.0, "dist": 0.0, "inside": 0.0, "hrs_out": 0.0}
+    tl, tu = rng
+    d = (tick - (tl + tu) / 2) / ((tu - tl) / 2)
+    return {"in": 1.0, "hrs_in": math.log1p(hours_in),
+            "dist": max(-DIST_CLIP, min(DIST_CLIP, d)),
+            "inside": 1.0 if tl <= tick < tu else 0.0,
+            "hrs_out": math.log1p(hours_outside)}
+
+
 def trades_from_events(events):
     """[(ts, s0, s1, active_l, fee_usd)], one per trade, as prep.build makes them: a
     `trade` is priced by the `pool_state` that follows it. Events must be in stream order
