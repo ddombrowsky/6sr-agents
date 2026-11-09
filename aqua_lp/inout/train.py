@@ -3,7 +3,8 @@
 
     train.py [--holdout-h 72] [--embargo-h 12] [--folds 3]
 
-Reads out/table.jsonl (dataset.py). Rows are UTC hours. The split is by time:
+Reads out/table.jsonl and out/trips.npz (dataset.py). Rows are decision steps (15 min by
+default); --holdout-h and --embargo-h are in hours. The split is by time:
 
     SELECT ........ | embargo | HOLDOUT (the last --holdout-h hours)
 
@@ -131,26 +132,24 @@ def _fit_head(spec, names, samples, w):
 
 def run(m, rows):
     """The model's own TRUE/FALSE sequence over rows: it starts out, sees its own range
-    state each hour, and is forced out at an invalid hour (as dataset.trips_of scores)."""
-    index = dataset.rows_by_index(rows)
-    out, entry = [], None
+    state each step, and is forced out at an invalid step (as dataset.trips_of scores)."""
+    out, pos = [], None
     for r in rows:
-        t = r["i"]
         if not r["valid"]:
             out.append(0)
-            entry = None
+            pos = None
             continue
-        feats = dict(r["f"], **dataset.state_at(index, RANGES, entry, t))
-        d = M.decide(m, feats, 0 if entry is None else 1)
-        if d == 1 and entry is None:
-            entry = t
+        state = pos.at(r["ts"], r["tick"]) if pos else F.range_state()
+        d = M.decide(m, dict(r["f"], **state), 0 if pos is None else 1)
+        if d == 1 and pos is None:
+            pos = dataset.Position(RANGES[r["i"]], r["ts"])
         elif d == 0:
-            entry = None
+            pos = None
         out.append(d)
     return out
 
 
-G = None                        # trip values, out/trips.json (dataset.py)
+G = None                        # trip values, out/trips.npz (dataset.py)
 RANGES = None                   # the range each entry hour opens
 _SAMPLES = {}                   # labelled states per (first, last) row of a slice
 
@@ -168,7 +167,9 @@ def baselines(rows):
 def perfect_in(rows):
     """The best schedule over these rows alone, so it is a true ceiling for them."""
     best, chosen = dataset.oracle(G, rows[-1]["i"] + 1, start=rows[0]["i"])
-    return {"aqua": best, "trips": len(chosen), "hours_in": sum(x - e for e, x in chosen)}
+    step = rows[1]["ts"] - rows[0]["ts"]
+    return {"aqua": best, "trips": len(chosen),
+            "hours_in": sum(x - e for e, x in chosen) * step / 3600}
 
 
 def label(spec):
@@ -197,30 +198,31 @@ def main():
     global G, RANGES
     with open(os.path.join(OUT, "table.jsonl")) as fh:
         rows = [json.loads(line) for line in fh]
-    with open(os.path.join(OUT, "trips.json")) as fh:
-        trips = json.load(fh)
-    snapshot = rows[0]["snapshot"]
-    assert trips["snapshot"] == snapshot, "table.jsonl and trips.json are from different runs"
-    G, RANGES = trips["G"], trips["ranges"]
-    hold = rows[-args.holdout_h:]
-    select = rows[:-args.holdout_h - args.embargo_h]
+    meta, G, _, _, _, RANGES = dataset.load_trips()
+    snapshot, step = rows[0]["snapshot"], meta["step_s"]
+    assert meta["snapshot"] == snapshot, "table.jsonl and trips.npz are from different runs"
+    assert rows[1]["ts"] - rows[0]["ts"] == step
+    per_h = 3600 // step
+    hold = rows[-args.holdout_h * per_h:]
+    select = rows[:-(args.holdout_h + args.embargo_h) * per_h]
     sel_valid = [r for r in select if r["valid"]]
 
     buf = io.StringIO()
     with redirect_stdout(buf):
         fmt = lambda t: time.strftime("%m-%d %H:%M", time.gmtime(t))
         print(f"snapshot {snapshot}")
-        print(f"SELECT  {fmt(select[0]['ts'])} -> {fmt(select[-1]['ts'] + 3600)} UTC, "
-              f"{len(sel_valid)} valid hours, oracle in {sum(r['oracle'] for r in sel_valid)}")
+        print(f"snapshot steps: {step // 60} min")
+        print(f"SELECT  {fmt(select[0]['ts'])} -> {fmt(select[-1]['ts'] + step)} UTC, "
+              f"{len(sel_valid)} valid steps, oracle in {sum(r['oracle'] for r in sel_valid)}")
         print(f"embargo {args.embargo_h}h")
-        print(f"HOLDOUT {fmt(hold[0]['ts'])} -> {fmt(hold[-1]['ts'] + 3600)} UTC, "
-              f"{sum(r['valid'] for r in hold)} valid hours\n")
+        print(f"HOLDOUT {fmt(hold[0]['ts'])} -> {fmt(hold[-1]['ts'] + step)} UTC, "
+              f"{sum(r['valid'] for r in hold)} valid steps\n")
 
         # Walk-forward on SELECT.
         bl = blocks(select, args.folds + 1)
         folds = []
         for k in range(1, args.folds + 1):
-            train = [r for b in bl[:k] for r in b][:-args.embargo_h or None]
+            train = [r for b in bl[:k] for r in b][:-args.embargo_h * per_h or None]
             folds.append((train, bl[k]))
         print("walk-forward on SELECT (AQUA per fold; always-in / perfect for reference)")
         ref_in = [baselines(test)["always in"]["aqua"] for _, test in folds]
@@ -250,19 +252,20 @@ def main():
         print("\nHOLDOUT (scored once)")
         print(f"  {'schedule':12s} {'AQUA':>10s} {'trips':>6s} {'hours in':>9s}")
         for name, s in (("model", h), *b.items()):
-            print(f"  {name:12s} {s['aqua']:>10,.0f} {s['trips']:>6d} {s['hours_in']:>9d}")
+            print(f"  {name:12s} {s['aqua']:>10,.0f} {s['trips']:>6d} {s['hours_in']:>9.1f}")
         passed = h["aqua"] > max(b["always in"]["aqua"], b["always out"]["aqua"])
         print(f"\n{'PASS' if passed else 'FAIL'}: model {h['aqua']:,.0f} AQUA vs best baseline "
               f"{max(b['always in']['aqua'], 0.0):,.0f} on HOLDOUT")
         pairs = dataset.trips_of(hold, run(final, hold))
         print("  model trips: " + (", ".join(
-            f"{fmt(rows[e]['ts'])}+{x - e}h {G[e][x]:+,.0f}" for e, x in pairs) or "none"))
+            f"{fmt(rows[e]['ts'])}+{(x - e) * step / 3600:g}h {G[e][x]:+,.0f}" for e, x in pairs)
+            or "none"))
 
     report = buf.getvalue()
     print(report, end="")
     final.update({"spec": best_spec, "snapshot": snapshot,
-                  "select": [select[0]["ts"], select[-1]["ts"] + 3600],
-                  "holdout": [hold[0]["ts"], hold[-1]["ts"] + 3600],
+                  "select": [select[0]["ts"], select[-1]["ts"] + step],
+                  "holdout": [hold[0]["ts"], hold[-1]["ts"] + step], "step_s": step,
                   "walk_forward_aqua": best_total, "holdout_aqua": h["aqua"],
                   "holdout_baselines": {k: v["aqua"] for k, v in b.items()},
                   "passed": passed, "trained": int(time.time())})

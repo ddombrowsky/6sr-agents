@@ -59,8 +59,8 @@ def tail_rows(path, since):
 
 def live_state(samples, events, at):
     """Range-state features for the live position: the range in the latest sample, its
-    entry time from the manager's last matching `open` event, and the hour boundaries the
-    price has spent outside it, as dataset.state_at counts them in training."""
+    entry time from the manager's last matching `open` event, and the time since a sample
+    last saw the price inside it, as dataset.Position tracks them in training."""
     last = samples[-1] if samples else None
     if not last or not last.get("ranges"):
         return F.range_state(), 0
@@ -75,7 +75,7 @@ def live_state(samples, events, at):
     else:
         seen = [s["ts"] for s in samples if s["ts"] >= entry and rng[0] <= s["tick"] < rng[1]]
         since = seen[-1] if seen else entry
-        outside = min(1 + int((at - since) // 3600), int(hours_in) or 1)
+        outside = min((at - since) / 3600, hours_in)
     return F.range_state(rng, last["tick"], hours_in, outside), 1
 
 

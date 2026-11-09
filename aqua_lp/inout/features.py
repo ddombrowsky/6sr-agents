@@ -36,8 +36,8 @@ def tick_of(price):
 def range_state(rng=None, tick=None, hours_in=0.0, hours_outside=0.0):
     """State features. rng = (tick_lower, tick_upper) of the open range, or None if out.
     dist is the price's distance from the range's centre in half-widths (+-1 = an edge),
-    clipped to +-DIST_CLIP. hours_outside counts hour boundaries in a row, ending now,
-    with the price outside the range (0 while inside)."""
+    clipped to +-DIST_CLIP. hours_outside is the time since the price was last seen
+    inside the range (0 while inside)."""
     if rng is None:
         return {"in": 0.0, "hrs_in": 0.0, "dist": 0.0, "inside": 0.0, "hrs_out": 0.0}
     tl, tu = rng

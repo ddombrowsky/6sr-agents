@@ -3,7 +3,7 @@
 
     chart_data.py [--out out/schedules.csv] [--holdout-h 72] [--embargo-h 12]
 
-Reads out/table.jsonl, out/trips.json (dataset.py) and out/model.json (train.py). Per hour:
+Reads out/table.jsonl, out/trips.npz (dataset.py) and out/model.json (train.py). Per step:
 the in/out state, in-range flag and AQUA balance of the perfect fixed-range schedule and
 of the model run over the whole window (its own range state each hour, as train.run
 scores it), the always-in balance (one range, re-entered only after an outage), the pool
@@ -24,7 +24,7 @@ import dataset as D             # noqa: E402
 import train as Tr              # noqa: E402
 
 
-def series(rows, G, P, pairs, start):
+def series(rows, G, V, IR, pairs, start):
     pairs = sorted(tuple(p) for p in pairs)
     n, base, B = len(rows), {}, start
     for p in pairs:
@@ -36,8 +36,8 @@ def series(rows, G, P, pairs, start):
         if trip:
             e, x = trip
             state[i] = "in"
-            bal[i + 1] = base[trip] + (G[e][x] if i + 1 == x else P[e][i + 1][0])
-            inr[i] = "yes" if P[e][i + 1][2] else "no"
+            bal[i + 1] = base[trip] + (G[e][x] if i + 1 == x else float(V[e, i + 1]))
+            inr[i] = "yes" if IR[e, i + 1] else "no"
         else:
             bal[i + 1] = bal[i]
     return bal, state, inr
@@ -51,18 +51,17 @@ def main():
     args = ap.parse_args()
     with open(os.path.join(D.OUT, "table.jsonl")) as fh:
         rows = [json.loads(line) for line in fh]
-    with open(os.path.join(D.OUT, "trips.json")) as fh:
-        trips = json.load(fh)
     with open(os.path.join(D.OUT, "model.json")) as fh:
         model = json.load(fh)
-    assert trips["snapshot"] == rows[0]["snapshot"] == model["snapshot"], "files from different runs"
-    G, P = trips["G"], trips["path"]
-    Tr.G, Tr.RANGES = G, trips["ranges"]
+    meta, G, V, IR, chosen, ranges = D.load_trips()
+    assert meta["snapshot"] == rows[0]["snapshot"] == model["snapshot"], "files from different runs"
+    Tr.G, Tr.RANGES = G, ranges
+    per_h = 3600 // meta["step_s"]
     n, start = len(rows), D.BOOK_AQUA_USD / rows[0]["price"]
-    perfect = series(rows, G, P, trips["chosen"], start)
-    best = series(rows, G, P, D.trips_of(rows, Tr.run(model, rows)), start)
-    always = series(rows, G, P, D.trips_of(rows, [1] * n), start)
-    h, e = args.holdout_h, args.embargo_h
+    perfect = series(rows, G, V, IR, chosen, start)
+    best = series(rows, G, V, IR, D.trips_of(rows, Tr.run(model, rows)), start)
+    always = series(rows, G, V, IR, D.trips_of(rows, [1] * n), start)
+    h, e = args.holdout_h * per_h, args.embargo_h * per_h
     split = ["select"] * (n - h - e) + ["embargo"] * e + ["holdout"] * h
     with open(args.out, "w", newline="") as fh:
         w = csv.writer(fh)

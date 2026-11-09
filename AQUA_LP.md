@@ -365,6 +365,23 @@ against always-in's −516. The state features tied or lost there. On HOLDOUT it
 `recommend.py` computes the same state from the live range, the manager's `open` event
 and the samples.
 
+**Finer steps (2026-11-09).** The live manager polls every 60 s and re-centres after
+15 min out of range, so an hourly signal was too coarse. The step is now
+`dataset.py --step` (seconds), **5 min by default**, the recorder's own cadence. Trip
+values are stored as numpy arrays in `out/trips.npz`. To keep the labelled states
+manageable, in-states are kept for entry lags 1–12 steps and then a ladder growing by
+about a third. The hourly run reproduces exactly (+43,621).
+
+| step | perfect AQUA | on the AQUA in the pool | trips | chosen model, HOLDOUT | always in, HOLDOUT |
+|---|---|---|---|---|---|
+| 60 min | +43,621 | 11.9% | 18 | +210 | +7,970 |
+| 15 min | +48,971 | 13.3% | 22 | −3,404 (rule ret_3h < 0) | +7,970 |
+| 5 min | +52,938 | 14.4% | 23 | 0 (never enters) | +7,954 |
+
+A finer step raises the ceiling, but no model passes at any step. On SELECT, always-in
+loses (−6,928 in the walk-forward, mostly the 11-03 → 11-05 fold), so the models that
+stay out score best there. On HOLDOUT AQUA fell and staying in won.
+
 Re-run as data accrues: `snapshot.py && dataset.py && train.py`. `out/model.json`
 records whether it passed, and `recommend.py` repeats that in every answer. Nothing
 calls it from the live manager.
