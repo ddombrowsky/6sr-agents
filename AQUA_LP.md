@@ -326,6 +326,28 @@ candidate beat always-out in the SELECT walk-forward.** The best, "in if the 3h 
 always-in made +19,303, within 2% of perfect: **FAIL.** With 132 SELECT hours that's
 expected, and it's the honest answer: the system runs, and there is no evidence yet.
 
+**Fixed ranges (2026-11-09, the operator's mechanics, now the only ones in the code).**
+The signal is TRUE/FALSE, once an hour. FALSE→TRUE swaps half to USDC and opens one
+120-tick range centred on the price. That range is **never re-centred** while TRUE.
+TRUE→FALSE withdraws and swaps any USDC back to AQUA. Re-centring therefore takes one
+FALSE hour. Each trip (entry e, exit x) is valued exactly by its own replay (`G[e][x]`
+in `out/trips.json`, `recenter.simulate` with grace set to forever). The perfect schedule
+is a DP over trip pairs with at least one FALSE hour between trips, and models are scored
+by the trips their signal makes. No trip may span a recorder outage.
+
+| schedule, 10-30 → 11-08 | AQUA | on the AQUA in the pool | trips |
+|---|---|---|---|
+| always out | 0 | 0% | 0 |
+| always in (one range, forced out by the outage) | +7,295 | +2.0% | 3 |
+| perfect | **+43,621** | **+11.9%** (5.9% of the book) | 18 |
+
+Every perfect trip falls in a stretch when AQUA's price drops (−0.2% to −1.2%), and 12 of
+the 17 gaps between trips are one-hour re-centres. The perfect schedule is in for 184
+hours, in range for 163 of them. Training on these labels, a logistic regression
+(C=0.3, hysteresis 0.15) was the first candidate to beat both baselines in the SELECT
+walk-forward (+745 against −516 and 0). On HOLDOUT it made +6,677 against always-in's
++7,970 and perfect's +17,759: **FAIL**, narrowly.
+
 Re-run as data accrues: `snapshot.py && dataset.py && train.py`. `out/model.json`
 records whether it passed, and `recommend.py` repeats that in every answer. Nothing
 calls it from the live manager.

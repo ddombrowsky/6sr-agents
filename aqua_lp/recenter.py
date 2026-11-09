@@ -116,8 +116,9 @@ def simulate(cfg, stream, curve=None, book=None):
     """Replay the policy over `stream`. A stream step may carry a 7th element, the
     recorded working_supply of everyone else (samples.jsonl since 2026-10-29); it then
     replaces the `boost_ratio` estimate for that step. If `book` is a list, each step
-    appends (ts, price, book value in AQUA, in range): every token the book holds,
-    positions and accrued rewards included, with USDC at that step's price."""
+    appends (ts, price, book value in AQUA, in range, USDC held): every token the book
+    holds, positions and accrued rewards included, with USDC at that step's price; USDC
+    held is the wallet's plus the position's."""
     cfg = dict(DEFAULTS, **cfg)
     ts0, s_start = stream[0][0], stream[0][1]
     p0 = s_start * s_start
@@ -274,7 +275,7 @@ def simulate(cfg, stream, curve=None, book=None):
             pa_, pu_ = (lt.amounts_for(pos[2], pos[0], pos[1], p1) if pos else (0, 0))
             book.append((ts, p1, wallet["AQUA"] + pa_ / lt.SCALE + acc["rewards_aqua"]
                          - acc["interest_aqua"] + (wallet["USDC"] + pu_ / lt.SCALE) / p1,
-                         in_range(s1)))
+                         in_range(s1), wallet["USDC"] + pu_ / lt.SCALE))
 
     p_end = s_prev * s_prev
     pos_aqua, pos_usdc = (lt.amounts_for(pos[2], pos[0], pos[1], p_end) if pos else (0, 0))

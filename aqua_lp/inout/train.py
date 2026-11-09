@@ -10,8 +10,9 @@ Reads out/table.jsonl (dataset.py). Rows are UTC hours. The split is by time:
 The embargo is the feature window, so no SELECT row's 12h of inputs overlaps HOLDOUT.
 
 **Labels are the perfect schedule; scores are AQUA.** A model learns to predict the
-oracle's in/out from the 12h features, but it is ranked by the AQUA its decisions would
-have made on the table (r_in while in, less every switch), never by accuracy.
+oracle's TRUE/FALSE from the 12h features, but it is ranked by the AQUA its decisions
+would have made: the value of each fixed-range trip they make (dataset.py, G), never by
+accuracy.
 
 **Choosing on SELECT.** Walk-forward: SELECT is cut into folds+1 blocks; each fold trains
 on every block before it (less an embargo) and is scored on the next. The candidate with
@@ -64,7 +65,9 @@ def fit(spec, rows):
         return {"kind": "rule", "features": [], "rule": spec["rule"], "band": 0.0}
     X = np.array([[r["f"][n] for n in F.NAMES] for r in rows])
     y = np.array([r["oracle"] for r in rows])
-    w = np.array([abs(r["r_in"]) + 1.0 for r in rows]) if spec["weighted"] else None
+    # Weight: how much a fresh one-hour trip from this hour made or lost.
+    w = (np.array([abs(G[r["i"]][r["i"] + 1] or 0.0) + 1.0 for r in rows])
+         if spec["weighted"] else None)
     mean, std = X.mean(0), X.std(0)
     std[std == 0] = 1.0
     Z = (X - mean) / std
@@ -102,14 +105,23 @@ def run(m, rows):
     return out
 
 
+G = None                        # trip values, out/trips.json (dataset.py)
+
+
 def evaluate(m, rows):
-    return dataset.score(rows, run(m, rows))
+    return dataset.score(rows, run(m, rows), G)
 
 
 def baselines(rows):
-    return {"always out": dataset.score(rows, [0] * len(rows)),
-            "always in": dataset.score(rows, [1] + [None] * (len(rows) - 1)),
-            "perfect": dataset.score(rows, [r["oracle"] for r in rows])}
+    return {"always out": dataset.score(rows, [0] * len(rows), G),
+            "always in": dataset.score(rows, [1] * len(rows), G),
+            "perfect": perfect_in(rows)}
+
+
+def perfect_in(rows):
+    """The best schedule over these rows alone, so it is a true ceiling for them."""
+    best, chosen = dataset.oracle(G, rows[-1]["i"] + 1, start=rows[0]["i"])
+    return {"aqua": best, "trips": len(chosen), "hours_in": sum(x - e for e, x in chosen)}
 
 
 def label(spec):
@@ -132,9 +144,14 @@ def main():
     ap.add_argument("--folds", type=int, default=3)
     args = ap.parse_args()
 
+    global G
     with open(os.path.join(OUT, "table.jsonl")) as fh:
         rows = [json.loads(line) for line in fh]
+    with open(os.path.join(OUT, "trips.json")) as fh:
+        trips = json.load(fh)
     snapshot = rows[0]["snapshot"]
+    assert trips["snapshot"] == snapshot, "table.jsonl and trips.json are from different runs"
+    G = trips["G"]
     hold = rows[-args.holdout_h:]
     select = rows[:-args.holdout_h - args.embargo_h]
     sel_valid = [r for r in select if r["valid"]]
@@ -181,22 +198,15 @@ def main():
         h = evaluate(final, hold)
         b = baselines(hold)
         print("\nHOLDOUT (scored once)")
-        print(f"  {'schedule':12s} {'AQUA':>10s} {'switches':>9s} {'hours in':>9s}")
+        print(f"  {'schedule':12s} {'AQUA':>10s} {'trips':>6s} {'hours in':>9s}")
         for name, s in (("model", h), *b.items()):
-            print(f"  {name:12s} {s['aqua']:>10,.0f} {s['switches']:>9d} {s['hours_in']:>9d}")
+            print(f"  {name:12s} {s['aqua']:>10,.0f} {s['trips']:>6d} {s['hours_in']:>9d}")
         passed = h["aqua"] > max(b["always in"]["aqua"], b["always out"]["aqua"])
         print(f"\n{'PASS' if passed else 'FAIL'}: model {h['aqua']:,.0f} AQUA vs best baseline "
               f"{max(b['always in']['aqua'], 0.0):,.0f} on HOLDOUT")
-        days = {}
-        dec = run(final, hold)
-        for r, d in zip(hold, dec):
-            if r["valid"]:
-                day = time.strftime("%m-%d", time.gmtime(r["ts"]))
-                days.setdefault(day, [0.0, 0.0])
-                days[day][0] += d * r["r_in"]
-                days[day][1] += r["r_in"]
-        print("  per day (before switch costs): " + ", ".join(
-            f"{k} model {v[0]:+,.0f} / in {v[1]:+,.0f}" for k, v in days.items()))
+        pairs = dataset.trips_of(hold, run(final, hold))
+        print("  model trips: " + (", ".join(
+            f"{fmt(rows[e]['ts'])}+{x - e}h {G[e][x]:+,.0f}" for e, x in pairs) or "none"))
 
     report = buf.getvalue()
     print(report, end="")
