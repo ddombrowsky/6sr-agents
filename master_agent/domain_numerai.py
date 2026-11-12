@@ -12,7 +12,7 @@ it, the same relationship domain_forecast.py has to forecast_engine.py.
     ensure_background_jobs) trains each genome on every 7th era of 1-905 and predicts
     held-out validation eras, one genome at a time, as an unprivileged user that cannot
     read the held-out targets. Data: Numerai v6.0 "Unity" (since 2026-11-01; v5.x was
-    retired), medium feature set, one era per weekly date.
+    retired), `all` feature set (1017 features), one era per weekly date.
   * score_path() is a cache lookup by genome hash. Score is a property of the GENOME, not
     of elapsed time: an unrevised clone inherits its parent's score instantly, and age
     buys nothing. Not evaluated yet = STARTING_SCORE.
@@ -412,7 +412,7 @@ def importability(source_or_path):
 # nothing in this container can move NMR however its code is edited -- the venue enforces
 # it, not this file.
 
-# One completed evaluation already spans 207 SELECT eras and 93 HOLDOUT eras; the
+# One completed evaluation already spans 239 SELECT eras and 48 HOLDOUT eras; the
 # evidence bar is live_track_record below, not an action count. See monitor.py.
 MIN_LIVE_TRADES = 1
 MIN_LIVE_AGE_S = 0
@@ -428,18 +428,20 @@ MIN_LIVE_AGE_S = 0
 # Still strict where it counts: the leader must also clear SELECT lcb > 0, and only
 # monitor's #1 is ever tested against this bar, so it is one test, not a search.
 # SPLIT_VERSION 4 (v6.0) keeps the same 93-era HOLDOUT length, scored on BMC (no meta
-# model), so the bar is unchanged.
-HOLDOUT_T_MIN = 1.3
+# model), so the bar is unchanged. SPLIT_VERSION 5 (2026-11-06) moves SELECT forward and
+# leaves a 48-era HOLDOUT (1184-1231), so SE widens by sqrt(93/48) and the bars are
+# scaled by sqrt(48/93) = 0.72 to keep the same required lead: 1.3 -> 0.9, 0.7 -> 0.5.
+HOLDOUT_T_MIN = 0.9
 
 # The lower bar for the RANK slots (live_slate). They are unstaked extra entries, so a
 # weaker genome there costs a leaderboard line, not money, and its live scores are better
 # out-of-sample evidence than the HOLDOUT can give. Under SPLIT_VERSION 1 a t=2 bar
 # (a lead of ~+0.066) left both slots empty, so they took t >= 1.0; scaled to v2's
-# shorter HOLDOUT as above, that is 0.7. Still requires a positive HOLDOUT advantage,
-# plus the SELECT lcb > 0 every candidate needs.
-RANK_SLOT_T_MIN = 0.7
+# shorter HOLDOUT as above, that is 0.7 (0.5 under v5's 48-era HOLDOUT). Still requires
+# a positive HOLDOUT advantage, plus the SELECT lcb > 0 every candidate needs.
+RANK_SLOT_T_MIN = 0.5
 
-# The LIVE veto. HOLDOUT is a fixed span (v6.0: eras 1139-1231, with no meta-model data
+# The LIVE veto. HOLDOUT is a fixed span (v6.0/v5 split: eras 1184-1231, with no meta-model data
 # at all), and every promotion decision spends a little of its independence. Live
 # rounds are the only evidence no genome was selected on. On 2026-10-31 every top genome
 # showed HOLDOUT MMC +0.004..+0.006 over the template while all three evolved slots ran

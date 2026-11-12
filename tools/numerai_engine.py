@@ -22,20 +22,22 @@ not stop the revision LLM, which runs as root, from reading them while it writes
 genome -- the plausibility ceiling, the sealed HOLDOUT and, in Phase 2, Numerai's own
 live scores are the defences against that (NUMERAI.md "Design problem 2").
 
-DATA (since 2026-11-01): Numerai Classic v6.0 "Unity", medium feature set, built by
-/opt/numerai_v6_cache.py into cache/v6.0_medium. v6.0 rows are (numerai_ticker, date);
+DATA (since 2026-11-01): Numerai Classic v6.0 "Unity", built by /opt/numerai_v6_cache.py.
+Since SPLIT_VERSION 6 (2026-11-12) the `all` feature set, cache/v6.0_all: 1017 int8
+features (v6.0's 1040 minus the 22 float `signals` factors and feature_country, which the
+int8 cache cannot hold); before that `medium` (350). v6.0 rows are (numerai_ticker, date);
 the cache numbers each weekly date as an era (1 = 2003-01-03), so train holds eras
 1..835 and validation 836..1231. v5.x data was retired by Numerai (training/validation
 downloads on 2026-10-16, live on 2026-11-06), and with it every v5.3 genome.
 
 SPLITS (eras are weekly; the target looks ~13 eras ahead, hence the embargoes)
 =======
-  full   train every 7th era of 1..905, SELECT every era of 919..1125, HOLDOUT every
-         era of 1139..1231 -- the daemon's split. SELECT is what ranks; HOLDOUT is
-         written to a separate file and only the promotion gate and an aggregate
-         overfitting line ever read it.
-  quick  train every 28th era of 1..905, SELECT every 4th era of 919..1125, no HOLDOUT
-         -- for the revision agent's backtest tool.
+  full   train every 7th era of 1..905, SELECT every era of 919..1125 and 1139..1170,
+         HOLDOUT every era of 1184..1231 -- the daemon's split. SELECT is what ranks;
+         HOLDOUT is written to a separate file and only the promotion gate and an
+         aggregate overfitting line ever read it. (SPLIT_VERSION 5; see SPLITS.)
+  quick  train every 28th era of 1..905, SELECT every 4th era of 919..1125 and of
+         1139..1170, no HOLDOUT -- for the revision agent's backtest tool.
 
 Training eras past 835 live in the validation cache, whose targets file the child cannot
 open, so the parent hands it exactly the training eras' targets (run_child) -- the same
@@ -105,7 +107,7 @@ DATA_DIR = Path(os.environ.get('NUMERAI_DATA_DIR', '/opt/numerai_data'))
 # The Numerai dataset the cache was built from, and which feature set. Live files are
 # fetched as f'{DATA_VERSION}/live.parquet' (manifest()['version'] must agree).
 DATA_VERSION = 'v6.0'
-FEATURESET = 'medium'
+FEATURESET = 'all'
 CACHE_DIR = DATA_DIR / 'cache' / f'{DATA_VERSION}_{FEATURESET}'
 GENOMES_DIR = DATA_DIR / 'genomes'
 QUEUE_DIR = DATA_DIR / 'queue'
@@ -116,8 +118,17 @@ QUEUE_DIR = DATA_DIR / 'queue'
 # columns jointly, MMC on HOLDOUT, and predict() blind to the benchmark and meta files
 # (NUMERAI.md "Scoring what we submit"). v4 (2026-11-01): Numerai v6.0 data -- new
 # features, targets, era axis and a single benchmark (lgbm_jupiter_60); no meta model, so
-# HOLDOUT is scored on BMC too (holdout_paired).
-SPLIT_VERSION = 4
+# HOLDOUT is scored on BMC too (holdout_paired). v5 (2026-11-06): SELECT moved forward
+# into the recent regime -- it gains eras 1139-1170 (the first third of v4's HOLDOUT) and
+# HOLDOUT shrinks to the last 48 eras, 1184-1231, behind a 13-era embargo. Under v4 the
+# SELECT leaders' HOLDOUT t sat at 0.2-0.5 while SELECT kept climbing: SELECT (2020-24)
+# and HOLDOUT (late 2024-26) disagreed on what works, and selection was aimed at the
+# older one. Training eras are unchanged, so v4 results were re-partitioned per era into
+# v5 (/opt/numerai_resplit_v5.py), not re-run; quick results were not carried (quick
+# gained eras) and re-run on demand. v6 (2026-11-12): same eras and metric, but the
+# `all` feature set (1017 features) instead of `medium` (350) -- what the child sees
+# changed, so every genome is re-run; nothing is carried from v5.
+SPLIT_VERSION = 6
 LEGACY_RESULTS_DIR = DATA_DIR / 'results'
 RESULTS_DIR = DATA_DIR / f'results_v{SPLIT_VERSION}'
 HEAVY_LOCK = DATA_DIR / '.heavy.lock'
@@ -176,11 +187,15 @@ CHILD_UNREADABLE = ('targets.npy', 'bench.npy', 'meta.npy')
 
 # (first, last, step) era ranges. `train` may run past 574 into the validation cache.
 SPLITS = {
-    # v6.0: same shape as v5.3's layout, moved to the new era axis (resolved through
-    # 1231): ~130 training eras (~700k rows), 207 SELECT + 93 HOLDOUT eras (~2.0M rows
-    # predicted), 13-era embargoes either side of SELECT.
-    'full': {'train': (1, 905, 7), 'select': (919, 1125, 1), 'holdout': (1139, 1231, 1)},
-    'quick': {'train': (1, 905, 28), 'select': (919, 1125, 4), 'holdout': None},
+    # v6.0 (resolved through 1231): ~130 training eras (~700k rows). SPLIT_VERSION 5:
+    # 239 SELECT eras in two blocks + 48 HOLDOUT eras (~1.9M rows predicted), 13-era
+    # embargoes after training and before HOLDOUT. 1126-1138 stays unscored: it was v4's
+    # embargo, so no stored result has it, and filling it would mean re-running every
+    # genome. A range spec is (first, last, step) or a list of them.
+    'full': {'train': (1, 905, 7), 'select': [(919, 1125, 1), (1139, 1170, 1)],
+             'holdout': (1184, 1231, 1)},
+    'quick': {'train': (1, 905, 28), 'select': [(919, 1125, 4), (1139, 1170, 4)],
+              'holdout': None},
     'smoke': {'train': (420, 540, 120), 'select': (900, 900, 1), 'holdout': None},
     # Live: every 8th era of ALL resolved eras, train and validation alike -- the model
     # that predicts today must have seen the last decade, not just eras 1-574. ~850k rows,
@@ -190,13 +205,16 @@ SPLITS = {
 
 # Hard limits on one child run. Every genome gets the same budget, so the loop cannot
 # select for "uses more CPU". Phase 0: the example model takes ~6 min on the full split.
-EVAL_TIMEOUT_S = {'full': int(os.environ.get('NUMERAI_EVAL_TIMEOUT_S', 1800)),
-                  'quick': 600, 'smoke': 100, 'live': 2400}
+# SPLIT_VERSION 6 doubled every limit for the `all` feature set (2.9x the columns): the
+# template's full run went 260-300s -> 447s, and the SELECT leader's quick run took 380s,
+# which projects ~1670s full -- over the old 1800s budget's 1440s fail-fast gate.
+EVAL_TIMEOUT_S = {'full': int(os.environ.get('NUMERAI_EVAL_TIMEOUT_S', 3600)),
+                  'quick': 1200, 'smoke': 200, 'live': 4800}
 EVAL_THREADS = {'full': 8, 'quick': 8, 'smoke': 2, 'live': 8}
 
 # Fail-fast budget gate (_evaluate_locked). A genome's full wall clock is a steady multiple
 # of its quick one, so the quick result predicts an over-budget genome before it holds
-# the heavy lock for the whole 1800s finding out. The gate fires at PROJECT_LIMIT of the
+# the heavy lock for the whole full budget finding out. The gate fires at PROJECT_LIMIT of the
 # budget, not at the budget, because the ratio's spread and any contention eat the
 # margin. The ratio belongs to the SPLITS layout: 4.6-5.5x under SPLIT_VERSION 1 (whose
 # full split predicted ~2.6M rows); under v2 (~2.0M) it measured 3.5-5.1x across 36
@@ -505,8 +523,19 @@ def refresh_payout_weights(max_age_s=24 * 3600):
 # ------------------------------------------------------------------------ child
 
 def _era_range(spec):
+    """(first, last, step), or a list of those (SPLIT_VERSION 5's two SELECT blocks)."""
+    if isinstance(spec, list):
+        return np.concatenate([_era_range(s) for s in spec])
     lo, hi, step = spec
     return np.arange(lo, hi + 1, step)
+
+
+def _range_label(spec, prefix=''):
+    """'every 4th era of 919-1125 and of 1139-1170' for a range spec."""
+    specs = spec if isinstance(spec, list) else [spec]
+    step = specs[0][2]
+    head = 'every era' if step == 1 else f'every {step}th era'
+    return f'{prefix}{head} of ' + ' and of '.join(f'{a}-{b}' for a, b, _ in specs)
 
 
 def _rows_for(eras_arr, wanted):
@@ -904,7 +933,7 @@ def evaluate(h, split='full'):
     # A cached result needs no lock: results are only ever written whole, by os.replace
     # (_write_json). Checking only under the lock made every lookup -- the revision
     # agent's backtest re-reading a cached genome, the template's quick result in every
-    # backtest -- wait out whatever evaluation held it, up to the full 1800s.
+    # backtest -- wait out whatever evaluation held it, up to the whole full budget.
     # _evaluate_locked checks again, for a result that lands while we wait.
     cached = result(h, split)
     if cached is not None:
@@ -1106,9 +1135,9 @@ def backtest(strategy_dir):
     ref_h = pin_reference()
     res = evaluate(h, 'quick')
     ref = evaluate(ref_h, 'quick') if ref_h else None
-    (t0, t1, ts), (s0, s1, ss) = SPLITS['quick']['train'], SPLITS['quick']['select']
-    out = {'genome': h, 'split': f'quick (train every {ts}th era of {t0}-{t1}, SELECT '
-                                 f'every {ss}th era of {s0}-{s1})',
+    q = SPLITS['quick']
+    out = {'genome': h, 'split': f'quick (train {_range_label(q["train"])}, '
+                                 f'SELECT {_range_label(q["select"])})',
            'status': res.get('status'), 'reason': res.get('reason'),
            'mean_corr': res.get('mean_corr'), 'mean_bmc': res.get('mean_bmc'),
            'fit_s': res.get('fit_s'), 'wall_s': res.get('wall_s'),

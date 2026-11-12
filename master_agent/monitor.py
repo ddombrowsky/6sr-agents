@@ -285,16 +285,20 @@ MIN_LIVE_SCORE = 1000.0     # must actually be up on its starting balance
 # price, then writes state.json, then sleeps 30s) plus a slow price-feed failover.
 SMOKE_TEST_SECONDS = int(os.environ.get('SMOKE_TEST_SECONDS', 120))
 
-# What one cycle adds to the population: two clones of the best distinct performers, plus
-# one strategy pulled fresh from the domain's template. The template spawn exists because
+# What one cycle adds to the population: CLONES_PER_CYCLE clones of the best distinct
+# performers, plus TEMPLATE_SPAWNS_PER_CYCLE strategies pulled fresh from the domain's template. The template spawn exists because
 # every other newcomer descends from an existing strategy -- without it the population can
 # only ever narrow around whatever the current leaders already do, and
 # bootstrap_initial_strategies (the only other template path) fires just on first boot or a
 # below-KEEP_TOP_N backfill.
 # The cull is rank-based (see the performances[KEEP_TOP_N:] loop in run()), so adding three
 # per cycle is what makes it stop three per cycle; there is no separate "how many to stop".
-CLONES_PER_CYCLE = 2
-TEMPLATE_SPAWNS_PER_CYCLE = 1
+# 2026-11-02 (numerai, operator's call): flipped to one clone + two template spawns. The
+# population's top genomes had converged on one idea (LightGBM + 0.75 neutralization)
+# whose SELECT edge did not hold on HOLDOUT, and refines of it lost to their parents at
+# full; explores are the only channel for structurally new logic.
+CLONES_PER_CYCLE = 1
+TEMPLATE_SPAWNS_PER_CYCLE = 2
 
 # Cap on revise-strategy subprocess calls per cycle, and the odds a cycle spends them at
 # all. Every newcomer this cycle gets a revision. At 1 -- with the target drawn by a

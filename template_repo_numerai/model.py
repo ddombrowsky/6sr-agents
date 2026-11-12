@@ -22,13 +22,13 @@ The engine chooses every row. fit() never sees a held-out era and predict() neve
 target; the held-out targets file is not even readable from that process. The score is
 computed by the engine from what predict() returns.
 
-  X      numpy int8 (n_rows, 350): Numerai v6.0's `medium` feature set (its one text
-         feature, feature_country, excluded), bins 0..4 (2 = missing)
+  X      numpy int8 (n_rows, 1017): Numerai v6.0's `all` feature set (its 22 float
+         `signals` factors and text feature_country excluded), bins 0..4 (2 = missing)
   y      numpy float32 (n_rows,): the target named by config["target"] (default
          "target" = target_jupiter_60, the 60-day payout target), bins 0, .25, .5,
          .75, 1; rows where it is unresolved are already dropped
   eras   numpy int16 (n_rows,): era number per row (one per weekly date)
-  data   {"feature_names": [...350], "target_names": [...24],
+  data   {"feature_names": [...1017], "target_names": [...24],
           "train_target": fn(name) -> float32 array of that target for these same rows,
           NaN where unresolved,   -- for target ensembles
           "bench_names": ["lgbm_jupiter_60"],
@@ -40,8 +40,8 @@ predict() must return one float per row of X. Only the ORDER within each era mat
 ## Budget
 
 Every genome gets the same budget: training on every 7th of eras 1-905 (~700k rows),
-predicting ~2.0M held-out rows, 8 CPU threads, 1800 seconds wall clock for the
-whole thing, ~10 GB RAM. The default model takes ~4.5 minutes. Over budget is a failed
+predicting ~2.0M held-out rows, 8 CPU threads, 3600 seconds wall clock for the
+whole thing, ~10 GB RAM. The default model takes ~7.5 minutes. Over budget is a failed
 evaluation. Do not set n_jobs/num_threads: the engine sets the thread count.
 
 ## Structure
