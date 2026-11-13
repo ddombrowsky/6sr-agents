@@ -763,3 +763,40 @@ How the system took it:
   876k rows; live predictions Spearman 0.67 with Numerai's live_example_preds.
 - Every v5.3 genome was archived, not migrated: none of their 780 feature indices, targets
   or benchmark arithmetic exist in v6.0. The population restarts from the template.
+
+## Next engine revision: float features (planned 2026-11-12)
+
+`SPLIT_VERSION` 6 (2026-11-12) switched the cache to v6.0's `all` feature set,
+`cache/v6.0_all`. It holds 1017 int8 features and the budget doubled to 3600s. That run
+is the test. If, once its queue drains, no genome (the template seeds especially) shows
+an edge over the template on SELECT and HOLDOUT, the next revision extends the cache to
+carry float columns too.
+
+The int8 cache drops 23 v6.0 columns today (manifest `dropped_features`). Genomes cannot
+see any of them:
+- `feature_country` (text): give it to genomes as an integer code, or as a separate
+  array for grouping and neutralising by country.
+- 15 float risk factors (`feature_*_factor`): adv_20d, beta, book_to_price,
+  dividend_yield, earnings_yield, growth, impact_cost, market_cap, momentum_12w / 26w /
+  52w / 52w_less_4w, price, value, volatility.
+- 7 country-ranknorm technicals (`feature_*_country_ranknorm`): ppo_60d_130d,
+  ppo_60d_90d, rsi_60d / 90d / 130d, trix_60d / 130d.
+
+Many of these are null in early eras (the first row of train, 000270 KR on 2003-01-03,
+lacks beta, volatility, impact_cost, every momentum factor and every technical), so the
+cache must keep them as NaN, not as a bin.
+
+Why: by 2026-11-02 the population had converged on LightGBM + neutralization, and its
+SELECT edge did not hold on HOLDOUT. More int8 features is the cheap experiment. Risk
+factors and country are information no genome can reach at all today.
+
+The change:
+- `numerai_v6_cache.py` writes a float32 array (and the country code) beside `X.npy`.
+- `numerai_engine.py` hands it to `fit`/`predict`, e.g. as `data["factors"]`, with the
+  same row alignment and the same child-process isolation as `X`.
+- The template `model.py` docstring and the revision prompt in `master-agent.py`
+  document it.
+- This is a `SPLIT_VERSION` bump.
+
+Edit the `v/` copies, commit inside the container as root, then run `./copy.sh` to
+mirror the change back.
