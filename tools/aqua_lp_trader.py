@@ -291,23 +291,37 @@ def claim_rewards():
 
 class SwapResult:
     """What the manager logs: tx_hash, and amounts [AQUA, USDC] in raw units, signed
-    (+ received, - sold) so the row reads like a deposit's."""
-    def __init__(self, tx_hash, amounts):
+    (+ received, - sold) so the row reads like a deposit's. An AQUA->XLM swap also sets
+    xlm_received (human units), since XLM has no slot in `amounts`."""
+    def __init__(self, tx_hash, amounts, xlm_received=None):
         self.tx_hash, self.amounts = tx_hash, amounts
+        if xlm_received is not None:
+            self.xlm_received = xlm_received
+
+
+def xlm_usd():
+    """Mid of the SDEX XLM/USDC book."""
+    book = requests.get(f'{_HORIZON}/order_book', timeout=_TIMEOUT, params={
+        'selling_asset_type': 'native', 'buying_asset_type': 'credit_alphanum4',
+        'buying_asset_code': 'USDC', 'buying_asset_issuer': USDC_ISSUER,
+        'limit': 1}).json()
+    return (float(book['bids'][0]['price']) + float(book['asks'][0]['price'])) / 2
 
 
 def _classic(code):
     return Asset(code, AQUA_ISSUER if code == 'AQUA' else USDC_ISSUER)
 
 
-def _swap_quote(sell, amount):
+def _swap_quote(sell, amount, buy=None):
     """(destination amount, path) of Horizon's best strict-send path, hops limited to
-    XLM / AQUA / USDC."""
-    src, dst = _classic(sell), _classic('USDC' if sell == 'AQUA' else 'AQUA')
+    XLM / AQUA / USDC. `buy` defaults to the other pool token; 'XLM' means native."""
+    buy = buy or ('USDC' if sell == 'AQUA' else 'AQUA')
+    src = _classic(sell)
+    dest = 'native' if buy == 'XLM' else f'{_classic(buy).code}:{_classic(buy).issuer}'
     resp = requests.get(f'{_HORIZON}/paths/strict-send', timeout=_TIMEOUT, params={
         'source_asset_type': 'credit_alphanum4', 'source_asset_code': src.code,
         'source_asset_issuer': src.issuer, 'source_amount': f'{amount:.7f}',
-        'destination_assets': f'{dst.code}:{dst.issuer}'})
+        'destination_assets': dest})
     resp.raise_for_status()
     best = None
     for rec in resp.json()['_embedded']['records']:
@@ -345,12 +359,18 @@ def swapped_usd_24h(who=None, price=None):
     return total
 
 
-def swap(sell, amount):
+def swap(sell, amount, buy=None):
     """Sell `amount` (human units) of `sell` ('AQUA' or 'USDC') for the other token, to
-    self. Refused above MAX_SWAP_USD, above MAX_SWAP_DAILY_USD over 24h, or when the best
-    quote is more than MAX_SWAP_COST worse than the pool's own price."""
+    self. buy='XLM' is allowed for sell='AQUA' only (the domain fund, AQUA_LP.md), and is
+    priced against the pool price over the SDEX XLM/USDC mid. Refused above MAX_SWAP_USD,
+    above MAX_SWAP_DAILY_USD over 24h, or when the best quote is more than MAX_SWAP_COST
+    worse than the fair price."""
     if sell not in ('AQUA', 'USDC'):
         raise Refused(f'can only sell AQUA or USDC, not {sell!r}')
+    default_buy = 'USDC' if sell == 'AQUA' else 'AQUA'
+    buy = buy or default_buy
+    if buy != default_buy and not (sell == 'AQUA' and buy == 'XLM'):
+        raise Refused(f'cannot swap {sell} for {buy!r}')
     if amount <= 0:
         raise Refused('non-positive amount')
     bal = balances()
@@ -365,8 +385,11 @@ def swap(sell, amount):
     if done + usd > MAX_SWAP_DAILY_USD:
         raise Refused(f'swaps would reach ${done + usd:.2f} in 24h '
                       f'(MAX_SWAP_DAILY_USD ${MAX_SWAP_DAILY_USD})')
-    out, path = _swap_quote(sell, amount)
-    fair = amount * price if sell == 'AQUA' else amount / price
+    out, path = _swap_quote(sell, amount, buy)
+    if buy == 'XLM':
+        fair = amount * price / xlm_usd()
+    else:
+        fair = amount * price if sell == 'AQUA' else amount / price
     if out < fair * (1 - MAX_SWAP_COST):
         raise Refused(f'quote {out:.7f} is {100 * (1 - out / fair):.2f}% under the pool '
                       f'price (MAX_SWAP_COST {100 * MAX_SWAP_COST:.1f}%)')
@@ -374,11 +397,11 @@ def swap(sell, amount):
             else Asset(h['asset_code'], h['asset_issuer']) for h in path]
     kp = _keys()
     server = Server(_HORIZON)
-    buy = 'USDC' if sell == 'AQUA' else 'AQUA'
+    dst = Asset.native() if buy == 'XLM' else _classic(buy)
     tx = (TransactionBuilder(server.load_account(kp.public_key),
                              Network.PUBLIC_NETWORK_PASSPHRASE, base_fee=1000)
           .append_path_payment_strict_send_op(kp.public_key, _classic(sell), f'{amount:.7f}',
-                                              _classic(buy), f'{out * (1 - SWAP_SLIPPAGE):.7f}',
+                                              dst, f'{out * (1 - SWAP_SLIPPAGE):.7f}',
                                               hops)
           .set_timeout(60).build())
     tx.sign(kp)
@@ -386,7 +409,10 @@ def swap(sell, amount):
     ops = requests.get(f'{_HORIZON}/transactions/{tx_hash}/operations',
                        timeout=_TIMEOUT).json()['_embedded']['records']
     got = float(ops[0]['amount'])
-    signed = {sell: -amount, buy: got}
+    signed = {'AQUA': 0.0, 'USDC': 0.0, sell: -amount}
+    if buy == 'XLM':
+        return SwapResult(tx_hash, [round(signed['AQUA'] * SCALE), 0], xlm_received=got)
+    signed[buy] = got
     return SwapResult(tx_hash, [round(signed['AQUA'] * SCALE), round(signed['USDC'] * SCALE)])
 
 

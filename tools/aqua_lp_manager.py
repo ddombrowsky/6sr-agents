@@ -33,7 +33,9 @@ price leaves it and is otherwise harmless; the next start picks it up from chain
 Files, all in AQUA_LP_DIR (default /opt/aqua_lp, outside every watched git repo):
   config.json   the parameters; re-read every pass, so edits apply without a restart
   state.json    when the range went out of range, the last re-centre and claim
-  events.jsonl  one row per transaction: open / withdraw / claim, with amounts and hashes
+  events.jsonl  one row per transaction: open / withdraw / claim / swap / xlm_fund, with
+                amounts and hashes. xlm_fund rows are the domain fund: `xlm_fund_share` of
+                each claim sold for XLM, recorded as xlm_received
 
     aqua_lp_manager.py              run forever
     aqua_lp_manager.py --once       one pass
@@ -70,7 +72,11 @@ DEFAULT_CONFIG = {
     'interval_s': 60,
     'swap': False,                 # sell the long side when the short one starves a range
     'swap_min_usd': 1.0,           # a smaller swap is not worth the fee and the spread
+    'xlm_fund_share': 0.0,         # share of each claim swapped to XLM (the domain fund)
 }
+
+# Below this an owed fund swap waits for the next claim to add to it.
+XLM_FUND_MIN_USD = 0.05
 
 
 def log(msg):
@@ -102,7 +108,7 @@ def validate_config(cfg):
         merged['width_ticks'] = int(merged['width_ticks'])
         for key in ('deploy_usd', 'min_usd', 'wallet_keep_aqua', 'wallet_keep_usdc',
                     'recenter_grace_s', 'recenter_min_interval_s', 'claim_every_s',
-                    'interval_s', 'swap_min_usd'):
+                    'interval_s', 'swap_min_usd', 'xlm_fund_share'):
             merged[key] = float(merged[key])
     except (TypeError, ValueError) as e:
         return None, f'bad config: {e}'
@@ -120,6 +126,7 @@ def validate_config(cfg):
         (merged['interval_s'] >= 15, 'interval_s must be >= 15'),
         (0 < merged['swap_min_usd'] <= lt.MAX_SWAP_USD,
          f'need 0 < swap_min_usd <= {lt.MAX_SWAP_USD}'),
+        (0 <= merged['xlm_fund_share'] <= 1, 'need 0 <= xlm_fund_share <= 1'),
     ]
     for ok, reason in checks:
         if not ok:
@@ -215,7 +222,7 @@ def one_pass(cfg, state, dry_run=False):
         result = fn()
         row = {'ts': int(now), 'event': kind, 'tick': tick, 'price': price,
                'tx': getattr(result, 'tx_hash', None), **detail}
-        for attr in ('amounts', 'liquidity', 'amount'):
+        for attr in ('amounts', 'liquidity', 'amount', 'xlm_received'):
             if hasattr(result, attr):
                 value = getattr(result, attr)
                 row[attr] = ([a / lt.SCALE for a in value] if isinstance(value, list)
@@ -271,9 +278,33 @@ def one_pass(cfg, state, dry_run=False):
 
     # 4. claim, if configured.
     if cfg['claim_every_s'] > 0 and now - state.get('last_claim', 0) >= cfg['claim_every_s']:
-        act('claim', lt.claim_rewards)
-        if not dry_run:
+        result = act('claim', lt.claim_rewards)
+        if dry_run:
+            claimed = lt.reward_state().get('to_claim') or 0.0
+        else:
             state['last_claim'] = now
+            claimed = getattr(result, 'amount', 0) / lt.SCALE
+        if cfg['xlm_fund_share'] > 0 and claimed > 0:
+            owed = state.get('xlm_fund_owed_aqua', 0.0) + cfg['xlm_fund_share'] * claimed
+            if dry_run:
+                log(f'DRY RUN would owe the XLM fund {owed:.7f} AQUA '
+                    f'({cfg["xlm_fund_share"]:.0%} of an estimated {claimed:.1f} claimed)')
+            else:
+                state['xlm_fund_owed_aqua'] = owed
+
+    # 5. the XLM fund: swap what is owed to it, once it is worth the fee.
+    owed = state.get('xlm_fund_owed_aqua', 0.0)
+    if owed > 0 and not dry_run and now >= state.get('xlm_fund_retry_at', 0):
+        amount = min(owed, lt.balances()['AQUA'])
+        if amount * price >= XLM_FUND_MIN_USD:
+            try:
+                act('xlm_fund', lambda: lt.swap('AQUA', amount, buy='XLM'),
+                    sell='AQUA', sell_amount=round(amount, 7),
+                    usd=round(amount * price, 4))
+                state['xlm_fund_owed_aqua'] = owed - amount
+            except lt.Refused as e:
+                state['xlm_fund_retry_at'] = now + 3600
+                log(f'xlm_fund swap of {amount:.1f} AQUA refused, retrying in 1h: {e}')
     return state
 
 

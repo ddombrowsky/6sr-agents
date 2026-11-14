@@ -122,6 +122,21 @@ restarted by a hand swap (5,000 AQUA, then 35,700 AQUA for 9.974 USDC, tx `0fa50
   gives SCORE +$19.32 against +$0.37, with 50 swaps over 22.4 days (about $95 a day turned
   over), and PnL −$4.58 against −$17.74. The daily cap isn't modelled.
 
+### XLM domain fund (2026-11-12)
+
+The operator wants the rewards to pay for an xlm.domains name (about $10, paid in XLM).
+`xlm_fund_share` (config, default 0; live 0.5) makes each daily claim owe that share of the
+claimed AQUA to the fund. Once the debt is worth $0.05, the manager sells it with
+`aqua_lp_trader.swap('AQUA', amount, buy='XLM')`, which is AQUA->XLM only, priced against the
+pool price over the SDEX XLM/USDC mid, and under the same per-swap and daily caps. It's
+logged as an `xlm_fund` row with `xlm_received`. A refused swap stays owed in `state.json`
+(`xlm_fund_owed_aqua`) and is retried hourly. It keeps going past $10 (the operator's
+choice). The XLM sits in the same wallet as the gas float, so the fund is the ledger of
+`xlm_fund` rows, not a balance. `--report` prints an `xlm fund` line (lifetime XLM, value,
+% of `XLM_FUND_TARGET_USD`), and because net worth holds no XLM, it adds fund swaps back
+into p&l as a flow out. On 11-12 a 2,075 AQUA quote was a direct AQUA/XLM book, 0.29% under
+fair.
+
 **Effect on the data.** Neither the training data (pool-wide) nor calibration items 1–3
 depends on the bot's policy. Swapping changes only the bot's own P&L and time-in-range
 record, so `--report` windows should not straddle the date `swap` is switched on.

@@ -506,6 +506,10 @@ def tx_fees_xlm(events):
     return total
 
 
+# What the XLM fund (manager's `xlm_fund_share`) is for: an xlm.domains name.
+XLM_FUND_TARGET_USD = 10.0
+
+
 def xlm_price():
     book = _get_json(f'{lt._HORIZON}/order_book?selling_asset_type=native'
                      f'&buying_asset_type=credit_alphanum4&buying_asset_code=USDC'
@@ -615,9 +619,13 @@ def report(hours):
         print(f'flows in/out  {net["AQUA"]:+,.1f} AQUA, {net["USDC"]:+,.4f} USDC = '
               f'${flow_usd:+.4f} over {len(flows)} transfer(s) the manager did not make '
               f'(deposits, airdrops, the operator\'s own swaps)')
-        pnl = change - flow_usd
-        print(f'p&l at mid    ${change:+.4f} net worth change - ${flow_usd:+.4f} flows = '
-              f'${pnl:+.4f}')
+        # AQUA sold into the XLM fund leaves net worth (which holds no XLM) by design:
+        # it is set aside, not lost, so it counts as a flow out at its decision price.
+        fund_usd = -sum(e['amounts'][0] * e['price'] for e in events
+                        if e['event'] == 'xlm_fund' and e.get('amounts'))
+        pnl = change - flow_usd + fund_usd
+        print(f'p&l at mid    ${change:+.4f} net worth change - ${flow_usd:+.4f} flows '
+              f'+ ${fund_usd:.4f} to the XLM fund = ${pnl:+.4f}')
     except Exception as e:
         print(f'flows         unavailable ({e!r:.200}); p&l not computed')
     try:
@@ -647,6 +655,31 @@ def report(hours):
         if exit_usd is not None:
             line += f', ${pnl - fees_usd - exit_usd:+.4f} if the AQUA were sold now'
         print(line)
+    fund = [e for e in _rows(EVENTS_PATH, 0) if e['event'] == 'xlm_fund' and e.get('tx')]
+    if fund:
+        xlm_total = sum(e.get('xlm_received') or 0 for e in fund)
+        in_window = sum(e.get('xlm_received') or 0 for e in fund if e['ts'] >= since)
+        try:
+            value = xlm_total * xlm_price()
+            usd = f'${value:.4f}'
+            pct = (f', {100 * value / XLM_FUND_TARGET_USD:.0f}% of the '
+                   f'${XLM_FUND_TARGET_USD:.0f} domain target')
+        except Exception:
+            usd, pct = '$?', ''
+        print(f'xlm fund      {xlm_total:.4f} XLM = {usd} over {len(fund)} swap(s) since '
+              f'{time.strftime("%Y-%m-%d", time.gmtime(fund[0]["ts"]))}{pct}; '
+              f'+{in_window:.4f} XLM in this window')
+    else:
+        try:
+            share = json.loads((AQUA_LP_DIR / 'config.json').read_text()).get('xlm_fund_share', 0)
+            mstate = json.loads((AQUA_LP_DIR / 'state.json').read_text())
+        except Exception:
+            share, mstate = 0, {}
+        if share:
+            nxt = time.strftime('%Y-%m-%d %H:%M UTC',
+                                time.gmtime(mstate.get('last_claim', 0) + 86400))
+            print(f'xlm fund      0 XLM yet; {share:.0%} of each claim goes to it, next claim '
+                  f'due {nxt}, {mstate.get("xlm_fund_owed_aqua", 0):.1f} AQUA owed')
     print(f'pool          tps {last["r_tps"]:.4f} AQUA/s, working_supply '
           f'{last["r_working_supply"]:.3e}, boost {last["r_boost"]:.2f}')
 
