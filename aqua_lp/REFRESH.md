@@ -119,6 +119,14 @@ change to the live config (swapping went live on 2026-11-04 19:36 EST).
 | 15 min | +48,971 | 13.3% | −3,404 | +7,970 |
 | 5 min | +52,938 | 14.4% | 0 | +7,954 |
 
+Snapshot 20261111T2111Z (12.8 days, 5-min steps; 13h sample hole 11-10 15:32 -> 11-11
+04:27 from a container restart): perfect +66,850 (18.2%), always-in +3,193 over the whole
+span. SELECT always-in +8,968, best walk-forward +2,555. HOLDOUT (11-08 19:45 -> 11-11
+19:45): model 0 (never enters), always-in −1,280, perfect +14,359. FAIL, a tie with
+always-out. The 11-08 model scored on the days after its snapshot (11-08 22:35 -> 11-11
+19:40, unseen) also never entered: 0 vs always-in −7,495. Old outputs are in
+`inout/out/snap20261108_step300/`.
+
 No model has passed. The perfect schedule is mostly a call on AQUA's direction over the
 next few hours, and SELECT (always-in −6,928) and HOLDOUT (always-in +7,970) were
 opposite regimes. More recorder-era data is the main need. After that come two ideas from
