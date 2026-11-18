@@ -50,9 +50,9 @@ import prep                     # noqa: E402  (its trade parser, cross-checked b
 import recenter                 # noqa: E402
 
 OUT = os.path.join(HERE, "out")
-LIVE_SWAP_COST = 0.00323        # report 93h, 2026-11-08: 9 swaps, $409 sold
-REWARD_MULT = 0.993             # report 93h, 2026-11-08: actual / model accrual
-XLM_USD = 0.1459                # report 93h, 2026-11-08
+LIVE_SWAP_COST = 0.00357        # report 168h, 2026-11-18: 11 swaps, $457 sold
+REWARD_MULT = 0.984             # report 168h, 2026-11-18: actual / model accrual
+XLM_USD = 0.1370                # report 168h, 2026-11-18
 BOOK_AQUA_USD = 200.0           # all-AQUA book at each entry; the range takes $100 of it
 MAX_SAMPLE_GAP_S = 900
 NEVER = 10 ** 12                # recenter_grace_s: the range is never re-centred
@@ -89,7 +89,7 @@ def trips(stream, bounds, valid, cfg):
         if not valid[e]:
             continue
         sub = stream[bisect.bisect_left(sts, bounds[e]):]
-        if not sub:
+        if len(sub) < 2:  # nothing after the entry to replay (end of the snapshot)
             continue
         # The range simulate opens: the live manager's placement at the entry price.
         ranges[e] = recenter.mgr.centred_range(F.tick_of(sub[0][1] ** 2), cfg["width_ticks"])

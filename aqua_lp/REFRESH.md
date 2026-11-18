@@ -127,6 +127,17 @@ always-out. The 11-08 model scored on the days after its snapshot (11-08 22:35 -
 19:40, unseen) also never entered: 0 vs always-in −7,495. Old outputs are in
 `inout/out/snap20261108_step300/`.
 
+Snapshot 20261118T2314Z (19.9 valid days, 5-min steps, `--holdout-h 168`; host reboot
+lost ~9h of samples on 11-17). Constants re-measured from the 168h report of 11-18:
+`REWARD_MULT` 0.984, `LIVE_SWAP_COST` 0.00357, `XLM_USD` 0.1370. Whole span: perfect
++114,388 (31.1%), always-in +21,699; price −16.3%. SELECT (10-30 -> 11-11): always-in
+−8,316, perfect +46,681, and every model scores 0 or worse walk-forward, so the chosen
+one (logit C=0.03, all features) never enters. HOLDOUT (11-11 22:40 -> 11-18 22:40):
+model 0, always-in +6,155, perfect +49,024. FAIL, now behind always-in rather than tied.
+`dataset.py` also now skips an entry step with no samples after it (the last step of a
+snapshot), which crashed `recenter.simulate` with a zero-day replay. Old outputs are in
+`inout/out/snap20261111_step300/`.
+
 No model has passed. The perfect schedule is mostly a call on AQUA's direction over the
 next few hours, and SELECT (always-in −6,928) and HOLDOUT (always-in +7,970) were
 opposite regimes. More recorder-era data is the main need. After that come two ideas from
