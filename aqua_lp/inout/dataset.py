@@ -1,7 +1,7 @@
 #!/home/davek/.venvs/aqua-ml/bin/python
 """Hourly in/out table and the hindsight-perfect schedule (AQUA_LP.md, "In/out model").
 
-    dataset.py [--snapshot aqua_lp/inout/data/latest] [--step 300]
+    dataset.py [--snapshot aqua_lp/inout/data/latest] [--step 300] [--backfill]
         writes out/table.jsonl (one row per step) and out/trips.npz (every trip's value)
 
 **The signal is TRUE (in the pool) or FALSE (out), once a step** (`--step` seconds, 5 min
@@ -30,6 +30,13 @@ from the contract every 5 minutes. `reward_mult` is the live check (actual/model
 over 93h, 2026-11-08). A step is `valid` if the 12h features exist and the recorder had
 no gap over 15 min in it. No trip may contain an invalid step (the recorder's 15.6h
 outage on 11-03): a schedule is forced out at the first one.
+
+**`--backfill` (2026-11-18) relaxes that** by prepending `<snapshot>/samples_backfill.jsonl`
+(backfill.py), which starts the table at 2026-10-06 16:05 instead. Its one estimated input
+is the ICE boost inside working_supply (about +-10%, see backfill.py), so the reward side
+of trips in that stretch is estimated; prices, trades and tps stay exact. A row is marked
+`est` if its own 12h feature window or its step touches a backfilled sample. train.py
+refuses any `est` row in HOLDOUT.
 
 Per step:  ts, price, tick, valid, f (features), oracle (1 if the perfect schedule is in).
 The perfect schedule maximises the sum of G over non-overlapping trips, by dynamic
@@ -256,9 +263,13 @@ def score(rows, decisions, G):
             "hours_in": sum(x - e for e, x in pairs) * step / 3600}
 
 
-def build(snapshot, step=300):
+def build(snapshot, step=300, backfill=False):
     events = F.dedupe(load(snapshot, "pool_events.jsonl"))
     samples = load(snapshot, "samples.jsonl")
+    real_t0 = samples[0]["ts"]
+    if backfill:
+        samples = [b for b in load(snapshot, "samples_backfill.jsonl")
+                   if b["ts"] < real_t0] + samples
     trades = F.trades_from_events(events)
     # The live parser must agree with the simulator's, trade for trade.
     ref = prep.build(events)[0]
@@ -295,7 +306,8 @@ def build(snapshot, step=300):
         j = bisect.bisect_right(trade_ts, h) - 1
         price = stream[max(j, 0)][2] ** 2
         rows.append({"i": i, "ts": h, "price": price, "tick": F.tick_of(price),
-                     "valid": bool(feats) and gap_ok, "f": feats})
+                     "valid": bool(feats) and gap_ok, "f": feats,
+                     "est": h - F.WINDOW_H * 3600 < real_t0})
     bounds = [r["ts"] for r in rows] + [rows[-1]["ts"] + step]
     cfg = replay_cfg()
     G, V, IR, ranges = trips(stream, bounds, [r["valid"] for r in rows], cfg)
@@ -357,9 +369,11 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--snapshot", default=os.path.join(HERE, "data", "latest"))
     ap.add_argument("--step", type=int, default=300, help="decision step, seconds")
+    ap.add_argument("--backfill", action="store_true",
+                    help="prepend samples_backfill.jsonl (estimated boosts), from 10-06")
     args = ap.parse_args()
     snapshot = os.path.realpath(args.snapshot)
-    rows, G, V, IR, chosen, best, ranges = build(snapshot, args.step)
+    rows, G, V, IR, chosen, best, ranges = build(snapshot, args.step, args.backfill)
     os.makedirs(OUT, exist_ok=True)
     name = os.path.basename(snapshot)
     with open(os.path.join(OUT, "table.jsonl"), "w") as fh:

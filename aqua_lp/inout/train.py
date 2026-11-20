@@ -206,6 +206,9 @@ def main():
     hold = rows[-args.holdout_h * per_h:]
     select = rows[:-(args.holdout_h + args.embargo_h) * per_h]
     sel_valid = [r for r in select if r["valid"]]
+    # Backfilled rows (dataset.py --backfill) carry an estimated input; HOLDOUT is real only.
+    assert not any(r.get("est") for r in hold), "HOLDOUT contains backfilled rows"
+    n_est = sum(1 for r in sel_valid if r.get("est"))
 
     buf = io.StringIO()
     with redirect_stdout(buf):
@@ -213,7 +216,8 @@ def main():
         print(f"snapshot {snapshot}")
         print(f"snapshot steps: {step // 60} min")
         print(f"SELECT  {fmt(select[0]['ts'])} -> {fmt(select[-1]['ts'] + step)} UTC, "
-              f"{len(sel_valid)} valid steps, oracle in {sum(r['oracle'] for r in sel_valid)}")
+              f"{len(sel_valid)} valid steps, oracle in {sum(r['oracle'] for r in sel_valid)}"
+              + (f", {n_est} of them backfilled (estimated boosts)" if n_est else ""))
         print(f"embargo {args.embargo_h}h")
         print(f"HOLDOUT {fmt(hold[0]['ts'])} -> {fmt(hold[-1]['ts'] + step)} UTC, "
               f"{sum(r['valid'] for r in hold)} valid steps\n")
