@@ -164,6 +164,17 @@ all-real fold too. HOLDOUT (the same 11-11 22:40 -> 11-18 22:40 as above): model
 by 1,588, but it no longer collapses to never entering. Outputs without the backfill are in
 `inout/out/snap20261118_step300/`.
 
+**Sensitivity, backfilled working_supply x1.07** (`backfill.py --ws-scale 1.07`, the
+validation's median bias; `dataset.py --backfill samples_backfill_x1.07.jsonl`). The same
+spec is chosen and its SELECT walk-forward rises to +45,049 against always-in +29,983,
+with the all-real fold unchanged at +11,871. **HOLDOUT collapses to −38,663** (27 trips):
+from 11-14 22:00 to 11-15 10:00, during the 8% drop, it entered and left at nearly every
+5-min step, about 1,700 AQUA of swaps and price each time. So a 7% change to an estimated
+input in the first 23 days flips the HOLDOUT result from −1.6k to −45k against
+always-in. **The SELECT win is not robust.** The depth-3 tree with no band
+(`band=0.0`) has no hysteresis and chatters near its threshold. Outputs are in
+`inout/out/snap20261118_bf_x1.07/`. `inout/out/` was restored to the x1.0 backfill run.
+
 No model has passed. The perfect schedule is mostly a call on AQUA's direction over the
 next few hours, and SELECT (always-in −6,928) and HOLDOUT (always-in +7,970) were
 opposite regimes. More recorder-era data is the main need. After that come two ideas from

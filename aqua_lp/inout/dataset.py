@@ -263,12 +263,12 @@ def score(rows, decisions, G):
             "hours_in": sum(x - e for e, x in pairs) * step / 3600}
 
 
-def build(snapshot, step=300, backfill=False):
+def build(snapshot, step=300, backfill=None):
     events = F.dedupe(load(snapshot, "pool_events.jsonl"))
     samples = load(snapshot, "samples.jsonl")
     real_t0 = samples[0]["ts"]
     if backfill:
-        samples = [b for b in load(snapshot, "samples_backfill.jsonl")
+        samples = [b for b in load(snapshot, backfill)
                    if b["ts"] < real_t0] + samples
     trades = F.trades_from_events(events)
     # The live parser must agree with the simulator's, trade for trade.
@@ -369,8 +369,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--snapshot", default=os.path.join(HERE, "data", "latest"))
     ap.add_argument("--step", type=int, default=300, help="decision step, seconds")
-    ap.add_argument("--backfill", action="store_true",
-                    help="prepend samples_backfill.jsonl (estimated boosts), from 10-06")
+    ap.add_argument("--backfill", nargs="?", const="samples_backfill.jsonl", default=None,
+                    help="prepend this file in the snapshot (default samples_backfill.jsonl,"
+                         " estimated boosts, from 10-06)")
     args = ap.parse_args()
     snapshot = os.path.realpath(args.snapshot)
     rows, G, V, IR, chosen, best, ranges = build(snapshot, args.step, args.backfill)

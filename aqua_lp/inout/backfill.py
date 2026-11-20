@@ -1,8 +1,10 @@
 #!/home/davek/.venvs/aqua-ml/bin/python
 """Estimated reward samples for 2026-10-06 -> 2026-10-29, before the recorder started.
 
-    backfill.py [--snapshot aqua_lp/inout/data/latest] [--validate]
+    backfill.py [--snapshot aqua_lp/inout/data/latest] [--validate] [--ws-scale K]
         writes <snapshot>/samples_backfill.jsonl; dataset.py --backfill reads it
+        --ws-scale K multiplies the backfilled working_supply by K (a sensitivity check
+        on the boost level) and writes samples_backfill_x<K>.jsonl instead
 
 The recorder's samples.jsonl starts 2026-10-29 12:00. The current reward rule started at
 the 2026-10-06 upgrade (AQUA_LP.md, "CORRECTION"), and the first `set_rewards_config` came
@@ -198,6 +200,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--snapshot", default=os.path.join(HERE, "data", "latest"))
     ap.add_argument("--validate", action="store_true")
+    ap.add_argument("--ws-scale", type=float, default=1.0)
     args = ap.parse_args()
     snapshot = os.path.realpath(args.snapshot)
     events, lps, samples = load_inputs(snapshot)
@@ -215,14 +218,17 @@ def main():
     moved = sorted(((o, b0.get(o, BOOST_MIN), b[o]) for o in claims if o in b),
                    key=lambda x: -abs(x[2] - x[1]))
     ws_cal, ws_frozen = working_supply(tl, b), working_supply(tl, b0)
-    path = os.path.join(snapshot, "samples_backfill.jsonl")
+    name = ("samples_backfill.jsonl" if args.ws_scale == 1.0
+            else f"samples_backfill_x{args.ws_scale:g}.jsonl")
+    path = os.path.join(snapshot, name)
     n = 0
     with open(path, "w") as fh:
         for (ts, tick, _), w in zip(tl, ws_cal):
             if w <= 0 or tps(ts) is None:
                 continue
             fh.write(json.dumps({"ts": ts, "tick": tick, "r_tps": tps(ts),
-                                 "r_working_supply": int(w), "r_working_balance": 0,
+                                 "r_working_supply": int(w * args.ws_scale),
+                                 "r_working_balance": 0,
                                  "backfill": True}) + "\n")
             n += 1
     r = [a / c for a, c in zip(ws_frozen, ws_cal) if c]
