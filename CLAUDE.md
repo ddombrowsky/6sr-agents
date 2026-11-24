@@ -215,6 +215,21 @@ Everything that *is* about a specific way of making money sits behind one module
   is Daily Fantasy, with no odds in it; ESPN publishes DraftKings' line as a named provider
   and that is what is read. See `DRAFTKINGS.md`, and read `KALSHI.md`'s OUTCOME section
   before expecting money out of it.
+- `master_agent/domain_dknfl.py` — DraftKings NFL **Classic** (salary-cap fantasy)
+  lineups. Selected with `DOMAIN=dknfl`, seeds from `template_repo_dknfl`. Every strategy
+  builds one lineup per Classic slate (draft group) inside a shared build window (4h
+  before lock to 10min before, `dknfl_book.in_build_window`). The operator reads them with
+  `docker exec $(cat .containername) /opt/picks.sh` (`master_agent/dknfl_picks.py`) and
+  enters them by hand. There is no entry path, no money and no login. Score is
+  recency-weighted mean **percentile in the field**: against the real field when the
+  operator drops that contest's standings CSV into `/opt/dknfl/standings/`, otherwise
+  against a modeled field (points / hindsight-optimal through a normal refit from those
+  files). Tools: `dknfl_data` (lobby, salary CSV, ESPN box scores → computed DK points,
+  RotoGuru history), `dknfl_book` (slate-snapshot daemon + ledger; salaries vanish at
+  lock, so the snapshot is the only copy), `dknfl_settle` (results/optimal/standings
+  daemon), `dknfl_lineup` (validate + `scipy.optimize.milp` optimizer),
+  `dknfl_backtest` (30 real RotoGuru weeks, null = chalk). Grace periods are in days
+  (`RANK_GRACE_S` 8d, `IDLE_GRACE_S` 5d). Read `DKNFL.md` first.
 - `master_agent/domain_numerai.py` — the Numerai Classic tournament (`DOMAIN=numerai`,
   seeds from `template_repo_numerai`). The genome is `model.py`'s `fit`/`predict` (every
   `*.py` except `main.py`, plus `config.json`); the judge is `tools/numerai_engine.py`,
@@ -245,8 +260,8 @@ strategy that HAS acted from being stopped on a score it has not had time to ear
 became a domain member after `RANK_GRACE_S` did and for a sharper reason — `idle` is the
 first key in monitor's rank sort AND the rank-cull's `RANK_GRACE_S` exemption skips idle
 strategies, so setting it too short silently voids the other grace for exactly the
-strategies it protects. Every domain but `draftkings` and `numerai` keeps monitor's
-historical flat 3h.
+strategies it protects. Every domain but `draftkings`, `dknfl` and `numerai` keeps
+monitor's historical flat 3h.
 
 - `master_agent/selftest_domain.py` — run this after touching any of the above. It loads
   the pre-refactor `monitor.py` out of git and requires the new domain members to give the

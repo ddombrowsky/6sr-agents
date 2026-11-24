@@ -829,6 +829,8 @@ _DOMAIN_TOOL_NAMES = {
     # there is no XLM price to fetch, no asset to verify and no order book to read,
     # and backtest_strategy replays a decide(price, ...) this domain does not have.
     'draftkings': frozenset({'backtest_draftkings_strategy'}),
+    # Same shape: its own replay and nothing else -- no price, no asset, no order book.
+    'dknfl': frozenset({'backtest_dknfl_strategy'}),
     # Its quick-split evaluation and nothing else: no price, no assets, no order book.
     'numerai': frozenset({'backtest_numerai_strategy'}),
     'sdex_maker': frozenset({
@@ -1531,6 +1533,70 @@ def _build_draftkings_revision_system_prompt():
     f'from settled results, rather than carrying a hand-written team_bias that '
     f'seed_config and inject_experiments already produce mechanically for free. Finish '
     f'by committing your changes to a new git branch inside the strategy\'s directory.')
+# The dknfl domain (DKNFL.md). Deferred into a function for the same reason as every
+# builder above: it reads dknfl-only _FACTS keys.
+def _build_dknfl_revision_system_prompt():
+    knobs = ', '.join(f'`{k}` ({lo} to {hi})' for k, (lo, hi) in _FACTS['knobs'].items())
+    return (
+    'You are the strategy-revision agent for an evolutionary system that builds '
+    'DraftKings NFL Classic fantasy lineups (no money moves and nothing is entered '
+    'automatically -- the operator reads the best strategies\' lineups and enters them '
+    'by hand; see domain_dknfl.py). Each cycle monitor.py creates a small batch of new '
+    'strategies -- clones of the best current performers, plus one pulled fresh from the '
+    'template -- and hands each to you before it builds anything. The user message tells '
+    'you which job you have: `refine` (improve on a parent with a real track record) or '
+    '`explore` (a fresh template strategy with no meaningful parent, where the job is to '
+    'try something the population is not already doing).\n\n'
+    'THE GAME: every NFL Classic slate (a DraftKings draft group: one player pool, one '
+    'salary per player, one lock time) gets ONE lineup from each strategy. main.py\'s '
+    'decide(slate, record, state, config) returns a list of nine DraftKings player ids, '
+    f'or None to skip: QB, 2-3 RB, 3-4 WR, 1-2 TE (seven RB/WR/TE in all -- the FLEX), '
+    f'one DST, total salary at most ${_FACTS["salary_cap"]:,}, players from at least two '
+    'games. dknfl_lineup.validate() is the rule the ledger enforces and an illegal lineup '
+    'is refused; dknfl_lineup.optimize(players, proj, ...) returns the best legal lineup '
+    'for any projection dict you hand it, with qb_stack / bringback / max_per_team / '
+    'min_salary / avoid_dst_vs_offense / exclude / lock options. `slate[\'players\']` '
+    'carries id, name, pos, salary, team, opp, home, game_ts, avg_ppg (DraftKings\' '
+    'season average), status (\'\' / Q / D / O / IR) and `recent` (his DraftKings '
+    'points in each earlier game this season, oldest first); `slate[\'games\']` carries '
+    'DraftKings\' own total, spread and each side\'s implied team total. `record` is '
+    'this strategy\'s own scored history (points, pct, optimal, ids per slate).\n\n'
+    f'THE CLOCK IS NOT YOURS. A lineup can be submitted only inside the build window, '
+    f'from {_FACTS["build_lead_hours"]:.0f} hours before lock until '
+    f'{_FACTS["cutoff_minutes"]:.0f} minutes before, and main.py builds on its first '
+    f'tick inside it. That lives in dknfl_book.in_build_window(), so every strategy sees '
+    f'the same injury news and lines and rank measures lineups, not lateness. Nothing in '
+    f'main.py scores a lineup either -- dknfl_settle.py computes what every player '
+    f'scored, and a strategy that could score itself would be scored on its own '
+    f'claims.\n\n'
+    f'SCORING IS PERCENTILE IN THE FIELD, AND IT IS SLOW. Your score starts at '
+    f'{_FACTS["starting_score"]:.0f} and moves by {_FACTS["score_scale"]:.0f} times '
+    f'(your mean percentile - 0.5), shrunk toward 0.5 below about '
+    f'{_FACTS["confidence_prior_n"]:.0f} scored slates, each slate\'s weight halving '
+    f'every {_FACTS["half_life_days"]:.0f} days. A slate is scored only when its last '
+    f'game ends -- there are two or three a week. The null is '
+    f'{_FACTS["null_baseline"]}\n\n'
+    f'WHAT WINS: {_FACTS["what_wins"]}.\n\n'
+    f'THE KNOBS in config.json, which monitor validates and repairs back into range: '
+    f'{knobs}, and `avoid_dst_vs_offense` (true/false). max_per_team must be at least '
+    f'qb_stack + 1. config.json is yours to extend with new keys; read any new key with '
+    f'`config.get("your_key", <default>)`, never `config["your_key"]` -- a KeyError on '
+    f'the first tick fails the smoke test and is reverted.\n\n'
+    'STRUCTURE: main.py\'s module top level may contain only imports, assignments, defs, '
+    'the docstring and an `if __name__` guard -- `sys.path = sys.path + '
+    '[\'/opt/tools\']` is written as an assignment for this reason and must not be '
+    '"tidied" into .append(). decide() must be importable at the top level, or '
+    'dknfl_backtest.py silently replays the chalk lineup instead of your code, and every '
+    'number backtest_dknfl_strategy reports describes chalk. Always check its '
+    'decide_source field first.\n\n'
+    f'Use backtest_dknfl_strategy as your fitness check before committing -- it replays '
+    f'over {_DOMAIN.REPLAY_WINDOW} and reports mean_frac (your lineups as a fraction of '
+    f'each week\'s hindsight-optimal) against null_frac (chalk). The replay has no Vegas '
+    f'lines, injury statuses or kickoff times, so keep a sensible fallback for when those '
+    f'are None or empty. Finish by committing your changes to a new git branch inside '
+    f'the strategy\'s directory.')
+
+
 # The numerai domain (NUMERAI.md). Built inside a function for the same reason as every
 # other non-sdex prompt: it reads numerai-only _FACTS keys, which do not exist on any
 # other domain, and evaluating them at import would raise KeyError there.
@@ -1730,6 +1796,8 @@ elif _DOMAIN.NAME == 'yield':
     REVISION_SYSTEM_PROMPT = _build_yield_revision_system_prompt()
 elif _DOMAIN.NAME == 'draftkings':
     REVISION_SYSTEM_PROMPT = _build_draftkings_revision_system_prompt()
+elif _DOMAIN.NAME == 'dknfl':
+    REVISION_SYSTEM_PROMPT = _build_dknfl_revision_system_prompt()
 else:
     REVISION_SYSTEM_PROMPT = _build_sdex_revision_system_prompt()
 
@@ -2114,6 +2182,29 @@ def _config_only_correction(strategy_path: Path) -> str:
             f'"main.py:{_entry_point()}" and that `trades` is above zero (a strategy that '
             f'never bets cannot be scored at all), and write the file with `write_file` '
             f'before you reply.\n\n'
+            f'If you have looked again and are genuinely convinced the config-only change '
+            f'is the better strategy here, say so explicitly and stop -- but do not just '
+            f'repeat the summary you already gave.'
+        )
+    if _DOMAIN.NAME == 'dknfl':
+        return (
+            f'You changed config.json and nothing else -- main.py at `{strategy_path}` is '
+            f'still the unmodified template.\n\n'
+            f'This is an EXPLORE slot, and a knob edit is the one thing it is not for: '
+            f'monitor.py\'s seed_config and inject_experiments already draw fresh stacking, '
+            f'upside and Vegas settings for every unrevised spawn, so this revision has '
+            f'produced nothing the population would not have had anyway.\n\n'
+            f'So: rewrite main.py. The template\'s projection is a blend of season '
+            f'average and recent form scaled by the Vegas implied total, plus an upside '
+            f'term -- try a structurally different one: a usage- or salary-trend model, '
+            f'game-stack construction around the highest-total game, pricing players by '
+            f'how far their salary lags their recent form, a ceiling built from each '
+            f'player\'s best games rather than his variance, or learning from `record` '
+            f'which of this strategy\'s own choices paid. Put whatever numbers that needs '
+            f'in config.json under names that say what they mean, read with '
+            f'`config.get("key", <default>)`. Then re-run `{_backtest_tool_name()}`, '
+            f'confirm `{_source_field()}` is "main.py:{_entry_point()}" and that '
+            f'`invalid` is 0, and write the file with `write_file` before you reply.\n\n'
             f'If you have looked again and are genuinely convinced the config-only change '
             f'is the better strategy here, say so explicitly and stop -- but do not just '
             f'repeat the summary you already gave.'
@@ -2942,6 +3033,77 @@ def _explore_prompt_draftkings(strategy_name, strategy_path, leaderboard, board_
     )
 
 
+def _refine_prompt_dknfl(strategy_name, parent_name, strategy_path, parent_score,
+                         leaderboard, board_line) -> str:
+    """The dknfl domain's clone case. Shows the parent's scored record (what it was ranked
+    on) rather than its state.json."""
+    parent_path = STRATEGIES_DIR / parent_name
+    parent_config = _read_json(parent_path / 'config.json', {})
+    record = []
+    try:
+        import dknfl_book
+        record = [{k: r[k] for k in ('label', 'points', 'pct', 'source', 'optimal')}
+                  for r in dknfl_book.scored(parent_name)][-8:]
+    except Exception:
+        pass
+    clone_main_py = _read_text(strategy_path / 'main.py')
+    return (
+        f'A new clone `{strategy_name}` of `{parent_name}` was just created at '
+        f'`{strategy_path}` (a git checkout of the strategy code). It has not built a '
+        f'lineup yet.\n\n'
+        f'{board_line}'
+        f"Parent `{parent_name}`'s config.json: {json.dumps(parent_config)}\n"
+        f"Parent `{parent_name}`'s score this cycle: {parent_score}\n"
+        f"Parent `{parent_name}`'s most recent scored slates (points, percentile in the "
+        f"field, whether that field was real or modeled, and the slate's hindsight-"
+        f"optimal score) -- this IS what the parent was ranked on: {json.dumps(record)}\n\n"
+        f"The clone's main.py (identical to the parent's right now -- this is what you'd "
+        f"edit to change how lineups are built, not just config.json):\n"
+        f"```python\n{clone_main_py}\n```\n\n"
+        f'Current leaderboard (strategy name -> score, all strategies currently '
+        f'running): {json.dumps(leaderboard)}\n\n'
+        f'Scores near {_FACTS["starting_score"]:.0f} mean too few slates have been scored '
+        f'to separate from the null -- expect that for a week or more after any change. '
+        f'Revise the clone at `{strategy_path}` however you think will improve on its '
+        f'parent, run backtest_dknfl_strategy to check the change before committing, and '
+        f'commit to a new git branch inside that directory.'
+    )
+
+
+def _explore_prompt_dknfl(strategy_name, strategy_path, leaderboard, board_line) -> str:
+    """The dknfl domain's template-spawn case."""
+    own_config = _read_json(strategy_path / 'config.json', {})
+    own_main_py = _read_text(strategy_path / 'main.py')
+    return (
+        f'`{strategy_name}` was just created at `{strategy_path}`. It is a fresh, '
+        f'unmodified checkout of /opt/template_repo_dknfl -- NOT a clone of any existing '
+        f'strategy. It has no parent and no track record. Your job this time is '
+        f'EXPLORATION: give the population a strategy that builds lineups on a genuinely '
+        f'different basis from what it already runs.\n\n'
+        f'{board_line}'
+        f'Its config.json right now: {json.dumps(own_config)}\n'
+        f'monitor.py checks the config you leave behind: `name` must still be exactly '
+        f'"{strategy_name}", and every knob listed in the system prompt must be present '
+        f'and in range. Even if your logic ignores some of them, leave them in range -- '
+        f'otherwise monitor repairs them back to defaults.\n\n'
+        f'A knob-only change is the weakest thing this slot can produce: seed_config and '
+        f'inject_experiments already draw fresh knob settings for every unrevised spawn. '
+        f'The open direction is main.py -- a different projection, a different lineup '
+        f'construction (game stacks, salary-lag value, ceiling from best games, '
+        f'contrarian fades of the most obvious plays), or a decide() that learns from '
+        f'`record` which of its own choices paid.\n\n'
+        f'Its main.py (the unmodified template -- a starting point, so you are free to '
+        f'restructure it, but keep main(), its `__main__` guard and the build-window call '
+        f'into dknfl_book):\n'
+        f'```python\n{own_main_py}\n```\n\n'
+        f'Current leaderboard (strategy name -> score, all strategies currently '
+        f'running): {json.dumps(leaderboard)}\n\n'
+        f'Whatever you write, a top-level `decide()` must remain importable: run '
+        f'backtest_dknfl_strategy and check decide_source is "main.py:decide" and '
+        f'`invalid` is 0 before trusting any of its other numbers. Commit your changes to '
+        f'a new git branch inside `{strategy_path}` when done.'
+    )
+
 def _compose_revision_messages(strategy_name: str, parent_name: str, parent_score: str,
                                 leaderboard_json: str, observation: str, role: str):
     """Build the exact messages a revision turn would open with, no model call.
@@ -3032,6 +3194,13 @@ def _compose_revision_messages(strategy_name: str, parent_name: str, parent_scor
         else:
             prompt = _refine_prompt_draftkings(strategy_name, parent_name, strategy_path,
                                                parent_score, leaderboard, price_line)
+    elif _DOMAIN.NAME == 'dknfl':
+        if role == ROLE_EXPLORE:
+            prompt = _explore_prompt_dknfl(strategy_name, strategy_path, leaderboard,
+                                           price_line)
+        else:
+            prompt = _refine_prompt_dknfl(strategy_name, parent_name, strategy_path,
+                                          parent_score, leaderboard, price_line)
     elif role == ROLE_EXPLORE:
         prompt = _explore_prompt(strategy_name, strategy_path, leaderboard, price_line)
     else:

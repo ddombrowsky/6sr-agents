@@ -1,0 +1,15 @@
+{
+  "name": "template_agent",
+  "schema_version": 1,
+  "w_avg": 0.6,
+  "recent_n": 3,
+  "vegas_weight": 1.0,
+  "upside": 0.5,
+  "noise": 0.05,
+  "q_penalty": 0.85,
+  "qb_stack": 1,
+  "bringback": 0,
+  "max_per_team": 4,
+  "min_salary": 48000,
+  "avoid_dst_vs_offense": true
+}
