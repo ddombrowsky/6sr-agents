@@ -55,6 +55,15 @@ the `domain-baseline` branch `selftest.sh` needs, and `/opt/agents/venv` built b
 *container's* interpreter. The container is left **stopped**; the emperor is held inert
 during setup by `v/emperor.sh.UNMANAGED`, which is removed only after the stop.
 
+`UNMANAGED` blocks the emperor's cycles, not the domain's processes. At every startup,
+before it checks `UNMANAGED`, `emperor.sh` runs `monitor.py --ensure-recorder` (the
+domain's background daemons) and then `strat_manager.py revive`. `revive` restarts every
+strategy recorded as `running` whose process died with the container; strategies marked
+`stopped` stay stopped. So `touch v/emperor.sh.UNMANAGED && docker start ...` brings up a
+live population with no evolution. `v/emperor.sh.NOJOBS` skips the hook too: `create.sh`
+holds it for the whole bootstrap, and an operator can use it to keep a container's jobs
+down across a restart (numerai's evaluator daemon submits to the live tournament).
+
 `--model <nick>` appends `export MASTER_AGENT_MODEL=<nick>` to `v/env.sh`, which beats
 supervisor's `environment=MASTER_AGENT_MODEL=gpt` for both `emperor-agent.py` and
 `master-agent.py` (both read it, with the same nickname table; `glm` is
