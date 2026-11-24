@@ -321,7 +321,9 @@ mkdir -p v v/agents v/strategies v/trades v/emperor_logs v/stable
 # The kill switch goes in BEFORE the container is ever started, so supervisor's emperor
 # comes up inert and cannot run a cycle against a volume that has no venv, no repos and
 # no env.sh yet. Removed at the very end, after the container is stopped again.
-touch v/emperor.sh.UNMANAGED
+# NOJOBS does the same for emperor.sh's startup domain-jobs hook, which runs even when
+# UNMANAGED: no domain daemon may start against a volume that is still being built.
+touch v/emperor.sh.UNMANAGED v/emperor.sh.NOJOBS
 
 echo "--- ./copy.sh --to"
 ./copy.sh --to
@@ -654,11 +656,12 @@ fi
 
 echo "--- stopped container (the emperor kill switch is removed after the stop, so"
 echo "    it never gets a chance to run a cycle before you ask for one)"
-rm -f v/emperor.sh.UNMANAGED
+rm -f v/emperor.sh.UNMANAGED v/emperor.sh.NOJOBS
 
 echo ""
 echo "$name is ready. Start it with:"
 echo "    docker start $name"
 echo ""
-echo "To bring it up inert instead (emperor does nothing until you 'rm' the file):"
+echo "To bring it up inert instead (emperor runs no cycle until you 'rm' the file;"
+echo "the domain's background jobs still start -- touch v/emperor.sh.NOJOBS to stop that):"
 echo "    touch v/emperor.sh.UNMANAGED && docker start $name"
