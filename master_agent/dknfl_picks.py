@@ -7,6 +7,10 @@
     /opt/picks.sh --csv           also print DraftKings' bulk-upload CSV rows
     /opt/picks.sh --slates        every snapshotted slate, its free contests and status
     /opt/picks.sh --results [dg]  how every strategy's lineup scored on a finished slate
+    /opt/picks.sh --rebuild 156932
+                                  every strategy rebuilds that slate on its next tick
+                                  (within ten minutes) from the latest salaries and
+                                  injury statuses; the rebuilt lineup is the one scored
 
 From the host: docker exec $(cat .containername) /opt/picks.sh
 
@@ -19,6 +23,12 @@ ENTERING BY HAND: DraftKings lets an entrant upload lineups as a CSV on the desk
 (Lineups -> Upload Lineups, or "Edit entries" in a contest). Its header is the roster
 slots, QB,RB,RB,WR,WR,WR,TE,FLEX,DST, and each row is player IDs. --csv prints exactly
 that. Otherwise, enter the names in the app.
+
+REBUILDING: picks are built the evening before (dknfl_book.BUILD_LEAD_S). If injury news
+breaks after that, --rebuild asks the whole population to build that slate again. Only
+the latest lineup is scored, so re-enter (or late-swap to) the rebuilt one: otherwise the
+scores describe lineups you did not enter. A rebuild changes a lineup only if the news
+changed -- each strategy's noise is fixed per slate.
 
 AFTER THE CONTEST: download the standings CSV from the contest page (desktop site, "Export
 Lineups to CSV" in the contest's standings) and drop it into v/dknfl/standings/ on the
@@ -76,8 +86,8 @@ def _target_slate(dg, names):
     if dg is not None:
         return dknfl_book.load_slate(dg)
     for s in dknfl_book.list_slates():
-        if time.time() < s['lock_ts'] and any(dknfl_book.lineup_for(n, s['dg'])
-                                              for n in names):
+        if time.time() < s['lock_ts'] and any(
+                dknfl_book.lineup_for(n, s['dg'], include_superseded=True) for n in names):
             return s
     upcoming = [s for s in dknfl_book.list_slates() if time.time() < s['lock_ts']]
     return upcoming[0] if upcoming else None
@@ -99,15 +109,30 @@ def show_picks(dg=None, top=3, csv_rows=False):
     for c in (slate.get('free_contests') or [])[:3]:
         print(f'  free contest: {c["name"]} -- ${c["prize_pool"]:,.0f}, '
               f'{c["entries"]} entered, {c["per_user"]} per user')
+    req = dknfl_book.rebuild_requested_ts(slate['dg'])
+    if req is not None:
+        rows = [dknfl_book.lineup_for(n, slate['dg'], include_superseded=True)
+                for n in names]
+        rows = [r for r in rows if r]
+        waiting = sum(1 for r in rows if dknfl_book.is_superseded(r))
+        print(f'  rebuild requested {_when(req)}: '
+              + (f'{waiting} of {len(rows)} strategies still to rebuild (within ten '
+                 f'minutes of the request)' if waiting else
+                 f'all {len(rows)} strategies have rebuilt'))
     print()
     shown, csv_out = 0, []
     for name, path, score, replay in strategies:
-        row = dknfl_book.lineup_for(name, slate['dg'])
+        row = dknfl_book.lineup_for(name, slate['dg'], include_superseded=True)
         if row is None:
             continue
         shown += 1
         rep = f', replay {replay:.1%} of optimal' if replay is not None else ''
-        print(f'#{shown} {name}  (score {score:.1f}{rep})')
+        built = f'built {_when(row.get("timestamp"))}'
+        if dknfl_book.is_superseded(row):
+            built += ', REBUILD PENDING'
+        elif row.get('replaces'):
+            built += ', rebuilt'
+        print(f'#{shown} {name}  (score {score:.1f}{rep}; {built})')
         for slot, pid in row['slots']:
             p = by_id.get(pid, {})
             status = f' [{p["status"]}]' if p.get('status') else ''
@@ -124,6 +149,20 @@ def show_picks(dg=None, top=3, csv_rows=False):
         print(','.join(dknfl_lineup.ROSTER_SLOTS))
         for line in csv_out:
             print(line)
+
+
+def rebuild(dg):
+    slate = dknfl_book.load_slate(dg)
+    ts, why = dknfl_book.request_rebuild(dg)
+    if ts is None:
+        print(f'Rebuild of slate {dg} refused: {why}.')
+        return 1
+    print(f'Rebuild of slate {dg} ({slate.get("label")}) requested {_when(ts)}. Every '
+          f'strategy rebuilds on its next tick, within ten minutes, from the latest '
+          f'salaries and injury statuses.')
+    print(f'Check progress with: /opt/picks.sh --dg {dg}')
+    print('Then re-enter (or late-swap to) the rebuilt lineups: only those are scored.')
+    return 0
 
 
 def show_slates():
@@ -171,7 +210,13 @@ if __name__ == '__main__':
                 return cast(args[i + 1])
         return default
 
-    if '--slates' in args:
+    if '--rebuild' in args:
+        dg = opt('--rebuild')
+        if dg is None:
+            print('usage: /opt/picks.sh --rebuild <dg>   (dg from /opt/picks.sh --slates)')
+            sys.exit(2)
+        sys.exit(rebuild(dg))
+    elif '--slates' in args:
         show_slates()
     elif '--results' in args:
         show_results(opt('--results'))

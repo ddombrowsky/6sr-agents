@@ -20,11 +20,17 @@ docker exec $(cat .containername) /opt/picks.sh --dg 156932 --top 2 --csv
 docker exec $(cat .containername) /opt/picks.sh --results     # how the last slate scored
 ```
 
-1. **Picks.** Strategies build when a slate's *build window* opens, four hours before
-   lock (9am ET for a 1pm lock). From then on `/opt/picks.sh` lists the lineups of the
+1. **Picks.** Strategies build when a slate's *build window* opens, sixteen hours before
+   lock (9pm ET the evening before a 1pm lock). From then on `/opt/picks.sh` lists the lineups of the
    best-scoring strategies, ranked by the same score monitor culls on. `--csv` prints
    DraftKings' bulk-upload format: header `QB,RB,RB,WR,WR,WR,TE,FLEX,DST`, one row of
    player IDs per lineup, for the desktop site's "Upload Lineups".
+   **Rebuilding.** If injury news breaks after the evening-before build, run
+   `docker exec $(cat .containername) /opt/picks.sh --rebuild <dg>`. Every strategy
+   rebuilds that slate on its next tick (within ten minutes) from the latest salaries
+   and statuses, and only the rebuilt lineup is scored, so re-enter or late-swap to it.
+   A rebuild changes a lineup only if the news changed (each strategy's noise is fixed
+   per slate). Refused before the window opens and within 25 minutes of lock.
 2. **Enter by hand.** Use the app or the website. Free contests show up in `--slates`
    (e.g. the $2K T-Mobile Thanksgiving contest, 2 entries per user, so enter the top
    two).

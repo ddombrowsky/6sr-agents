@@ -1551,6 +1551,42 @@ else:
     check('dknfl modeled percentile puts the field median at 0.5',
           _src == 'model' and abs(_pm - 0.5) < 1e-9, (_pm, _src))
 
+    # Rebuilds (dknfl_book "REBUILDS ARE THE OPERATOR'S"): one lineup per slate until the
+    # operator asks, then exactly one replacement, and only the replacement is scored.
+    # Run against scratch dirs so the live ledger and slates are never touched.
+    _rb_dir = Path(tempfile.mkdtemp(prefix='dknfl_rebuild_'))
+    _rb_saved = (_DB.SLATES_DIR, _DB.REBUILDS_DIR, _DB.TRADES_DIR)
+    try:
+        _DB.SLATES_DIR = _rb_dir / 'slates'
+        _DB.REBUILDS_DIR = _rb_dir / 'rebuilds'
+        _DB.TRADES_DIR = _rb_dir / 'trades'
+        _t0 = 1_800_000_000.0
+        _lock = _t0 + 3 * 3600
+        _DB._write_json(_DB.slate_path(1), {'dg': 1, 'label': 't', 'lock_ts': _lock,
+                                            'players': _pool})
+        _r1, _ = _DB.submit_lineup('x', 1, _legal, now=_t0)
+        _r2, _why2 = _DB.submit_lineup('x', 1, _legal, now=_t0 + 1)
+        check('dknfl ledger refuses a second lineup with no rebuild request',
+              _r1 is not None and _r2 is None, _why2)
+        _req, _ = _DB.request_rebuild(1, now=_t0 + 2)
+        check('dknfl a rebuild request supersedes the lineup for main.py but not for display',
+              _req is not None and _DB.lineup_for('x', 1) is None
+              and _DB.lineup_for('x', 1, include_superseded=True) is not None)
+        _r3, _why3 = _DB.submit_lineup('x', 1, _legal, now=_t0 + 3)
+        _r4, _ = _DB.submit_lineup('x', 1, _legal, now=_t0 + 4)
+        check('dknfl ledger takes exactly one replacement per rebuild request',
+              _r3 is not None and _r3.get('replaces') == _t0 and _r4 is None, _why3)
+        check('dknfl only the latest lineup per slate is scored',
+              [r['timestamp'] for r in _DB.lineups('x')] == [_t0 + 3]
+              and _DB.lineup_for('x', 1)['timestamp'] == _t0 + 3)
+        _early, _ = _DB.request_rebuild(1, now=_lock - _DB.BUILD_LEAD_S - 1)
+        _late, _ = _DB.request_rebuild(1, now=_lock - _DB.CUTOFF_S - _DB.REBUILD_MARGIN_S)
+        check('dknfl rebuild refused before the window and too close to lock',
+              _early is None and _late is None)
+    finally:
+        _DB.SLATES_DIR, _DB.REBUILDS_DIR, _DB.TRADES_DIR = _rb_saved
+        shutil.rmtree(_rb_dir, ignore_errors=True)
+
 # --------------------------------------------------------------------------------- done
 
 mode = 'in the container' if Path('/opt/tools').exists() else 'outside the container'

@@ -19,8 +19,12 @@ A lineup may be submitted only inside in_build_window(): from BUILD_LEAD_S befor
 until CUTOFF_S before lock. Every strategy in the population builds on the first tick
 inside that window, so they all see the same injury news and the same lines. A strategy
 that could choose its own time would be scored partly on how late it looked, which is
-not skill. The window opens four hours before lock so the operator has time to read the
-picks (dknfl_picks.py) and enter them by hand before the contest locks.
+not skill. The window opens sixteen hours before lock -- the evening before a 1pm kickoff
+-- because the operator can usually only read the picks (dknfl_picks.py) and enter them
+by hand the night before. It was four hours until 2026-11-25, which put Thursday's picks
+at 9am on a holiday morning. The cost is overnight and game-morning news: a lineup can
+hold a player ruled out at inactives (90 minutes before kickoff), which the operator
+handles with DraftKings' late swap; the four-hour window missed inactives too.
 
 ONE LINEUP PER STRATEGY PER SLATE, ENFORCED AT THE WRITE
 ========================================================
@@ -28,6 +32,20 @@ submit_lineup() refuses a second lineup for a slate, an illegal lineup
 (dknfl_lineup.validate), and anything after the cutoff. The ledger is
 /opt/trades/<name>.log, one JSON row per lineup, and nothing a strategy writes about
 itself anywhere else is ever scored.
+
+REBUILDS ARE THE OPERATOR'S, AND THEY ARE POPULATION-WIDE
+--------------------------------------------------------
+The one exception: the operator can ask for every strategy to rebuild a slate
+(request_rebuild, `/opt/picks.sh --rebuild <dg>`), typically on game morning after the
+evening-before build, so new injury designations reach the lineups. The request is a
+file in DATA_DIR/rebuilds/. Any lineup older than it is *superseded*: lineup_for() stops
+returning it (so main.py, which skips a slate it has a lineup for, builds again on its
+next tick, unchanged) and submit_lineup() accepts one replacement row. lineups() -- and
+so scoring -- reads only the latest row per slate. A strategy whose rebuild fails keeps
+its old lineup, which is still scored. A request covers every strategy at once, so they
+still all see the same news; it is refused within CUTOFF_S + REBUILD_MARGIN_S of lock,
+so every strategy gets a tick to rebuild before the cutoff. decide()'s noise is seeded
+by strategy and slate, so a rebuild changes a lineup only if the snapshot changed.
 
 SCORING: PERCENTILE IN THE FIELD
 ================================
@@ -61,6 +79,7 @@ SLATES_DIR = DATA_DIR / 'slates'
 RESULTS_DIR = DATA_DIR / 'results'
 HISTORY_DIR = DATA_DIR / 'history'
 STANDINGS_DIR = DATA_DIR / 'standings'
+REBUILDS_DIR = DATA_DIR / 'rebuilds'
 CALIBRATION_PATH = DATA_DIR / 'calibration.json'
 TRADES_DIR = Path(os.environ.get('DKNFL_TRADES_DIR', '/opt/trades'))
 STRATEGIES_DIR = Path('/opt/strategies')
@@ -69,8 +88,11 @@ DAEMON_LOG = TRADES_DIR / 'dknfl_book.log'
 
 RECORD_INTERVAL = 600
 LOOKAHEAD_S = 8 * 86400
-BUILD_LEAD_S = 4 * 3600
+BUILD_LEAD_S = 16 * 3600
 CUTOFF_S = 10 * 60
+# A rebuild request must leave every strategy one tick (main.py's TICK_SECONDS is 600)
+# plus build time before the cutoff, or some strategies rebuild and others don't.
+REBUILD_MARGIN_S = 15 * 60
 
 # Where a real GPP field finishes, as a fraction of the slate's hindsight-optimal score,
 # before any standings file has been seen. Measured on public large-field NFL GPPs: the
@@ -254,14 +276,67 @@ def _read_rows(name):
 
 
 def lineups(name):
-    return [r for r in _read_rows(name) if r.get('type') == 'lineup']
+    """`name`'s lineups, the latest row per slate. A rebuild appends a replacement row
+    rather than editing the ledger, and only the replacement is scored."""
+    latest = {}
+    for r in _read_rows(name):
+        if r.get('type') != 'lineup':
+            continue
+        try:
+            dg = int(r['dg'])
+        except (KeyError, TypeError, ValueError):
+            continue
+        latest.pop(dg, None)
+        latest[dg] = r
+    return list(latest.values())
 
 
-def lineup_for(name, dg):
+def rebuild_requested_ts(dg):
+    """When the operator last asked for slate `dg` to be rebuilt, or None."""
+    req = _read_json(REBUILDS_DIR / f'{int(dg)}.json') or {}
+    try:
+        return float(req['requested_ts'])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def is_superseded(row):
+    """Was this lineup built before the latest rebuild request for its slate?"""
+    req = rebuild_requested_ts(row['dg'])
+    return req is not None and float(row.get('timestamp') or 0) < req
+
+
+def lineup_for(name, dg, include_superseded=False):
+    """`name`'s current lineup for `dg`. A lineup a rebuild request has superseded counts
+    as none (main.py builds again) unless `include_superseded`, which is for display and
+    for anything asking whether a lineup exists at all."""
     for r in lineups(name):
         if int(r.get('dg', -1)) == int(dg):
+            if not include_superseded and is_superseded(r):
+                return None
             return r
     return None
+
+
+def request_rebuild(dg, now=None):
+    """Ask every strategy to rebuild slate `dg` on its next tick. Returns (ts, None) or
+    (None, reason). Refused before the build window opens (nothing to rebuild yet) and
+    within CUTOFF_S + REBUILD_MARGIN_S of lock (not every strategy would get a tick)."""
+    t = _now(now)
+    slate = load_slate(dg)
+    if not slate:
+        return None, f'no snapshot of slate {dg}'
+    lock = slate['lock_ts']
+    if t < lock - BUILD_LEAD_S:
+        return None, 'its build window has not opened, so nothing has been built to rebuild'
+    latest = lock - CUTOFF_S - REBUILD_MARGIN_S
+    if t >= latest:
+        return None, (f'too close to lock: a rebuild has to be requested at least '
+                      f'{(CUTOFF_S + REBUILD_MARGIN_S) // 60} minutes before it, so every '
+                      f'strategy gets a tick before the cutoff')
+    _write_json(REBUILDS_DIR / f'{int(dg)}.json',
+                {'dg': int(dg), 'requested_ts': t, 'lock_ts': lock})
+    return t, None
 
 
 def submit_lineup(name, dg, ids, force=False, now=None):
@@ -269,7 +344,8 @@ def submit_lineup(name, dg, ids, force=False, now=None):
 
     Refused when: the slate was never snapshotted; it is past the cutoff (always, force
     or not); it is outside the build window (unless force -- smoke tests only); this
-    strategy already has a lineup for it; or dknfl_lineup.validate() rejects it."""
+    strategy already has a lineup for it that no rebuild request has superseded; or
+    dknfl_lineup.validate() rejects it."""
     t = _now(now)
     slate = load_slate(dg)
     if not slate:
@@ -287,6 +363,9 @@ def submit_lineup(name, dg, ids, force=False, now=None):
     row = {'type': 'lineup', 'timestamp': t, 'dg': int(dg), 'label': slate.get('label'),
            'lock_ts': slate['lock_ts'], 'ids': ids, 'slots': slots,
            'salary': sum(int(by_id[i]['salary']) for i in ids)}
+    prev = lineup_for(name, dg, include_superseded=True)
+    if prev:
+        row['replaces'] = prev.get('timestamp')
     TRADES_DIR.mkdir(parents=True, exist_ok=True)
     with _log_path(name).open('a') as f:
         f.write(json.dumps(row) + '\n')

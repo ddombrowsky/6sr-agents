@@ -226,7 +226,7 @@ Everything that *is* about a specific way of making money sits behind one module
   before expecting money out of it.
 - `master_agent/domain_dknfl.py` — DraftKings NFL **Classic** (salary-cap fantasy)
   lineups. Selected with `DOMAIN=dknfl`, seeds from `template_repo_dknfl`. Every strategy
-  builds one lineup per Classic slate (draft group) inside a shared build window (4h
+  builds one lineup per Classic slate (draft group) inside a shared build window (16h
   before lock to 10min before, `dknfl_book.in_build_window`). The operator reads them with
   `docker exec $(cat .containername) /opt/picks.sh` (`master_agent/dknfl_picks.py`) and
   enters them by hand. There is no entry path, no money and no login. Score is

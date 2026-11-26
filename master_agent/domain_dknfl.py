@@ -757,7 +757,9 @@ def stuck_report(performances, state, obs):
     except Exception:
         return None
     for s in window:
-        built = [n for n in names if book.lineup_for(n, s['dg'])]
+        # A lineup a rebuild request has superseded still counts: the slate is not stuck
+        # for the ten minutes it takes the population to rebuild.
+        built = [n for n in names if book.lineup_for(n, s['dg'], include_superseded=True)]
         if not built and time.time() > s['lock_ts'] - book.BUILD_LEAD_S + 3 * 600:
             return (f'STUCK: slate {s["dg"]} ({s["label"]}) has been in its build window '
                     f'for over half an hour and none of the {len(names)} running '
