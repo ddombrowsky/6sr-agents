@@ -84,7 +84,12 @@ def ranked(names_paths):
 
 def _target_slate(dg, names):
     if dg is not None:
-        return dknfl_book.load_slate(dg)
+        slate = dknfl_book.load_slate(dg)
+        if dknfl_book.is_withdrawn(slate):
+            print(f'Slate {dg} was withdrawn by DraftKings: it has no contests and is not '
+                  f'built or scored.')
+            return None
+        return slate
     for s in dknfl_book.list_slates():
         if time.time() < s['lock_ts'] and any(
                 dknfl_book.lineup_for(n, s['dg'], include_superseded=True) for n in names):
@@ -98,7 +103,10 @@ def show_picks(dg=None, top=3, csv_rows=False):
     names = [r[0] for r in strategies]
     slate = _target_slate(dg, names)
     if slate is None:
-        print('No open slate has been snapshotted yet. Is dknfl_book running?')
+        if dg is None:
+            print('No open slate has been snapshotted yet. Is dknfl_book running?')
+        elif not dknfl_book.load_slate(dg):
+            print(f'No snapshot of slate {dg}. See /opt/picks.sh --slates.')
         return
     by_id = {str(p['id']): p for p in slate['players']}
     print(f'Slate {slate["dg"]} -- {slate["label"]}, {slate["game_count"]} games, '
@@ -166,9 +174,11 @@ def rebuild(dg):
 
 
 def show_slates():
-    for s in dknfl_book.list_slates():
+    for s in dknfl_book.list_slates(include_withdrawn=True):
         res = dknfl_book.load_results(s['dg'])
-        status = ('scored' if res and res.get('final') else
+        status = ('WITHDRAWN by DraftKings (no lineups, not scored)'
+                  if dknfl_book.is_withdrawn(s) else
+                  'scored' if res and res.get('final') else
                   'open' if time.time() < s['lock_ts'] else 'in progress')
         field = f', real field of {len(res["field"])}' if res and res.get('field') else ''
         print(f'{s["dg"]:>7}  {s["label"]:<10} {s["game_count"]:>2} games  locks '

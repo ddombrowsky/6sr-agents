@@ -48,6 +48,13 @@ docker exec $(cat .containername) /opt/picks.sh --results     # how the last sla
 You can skip step 3 and the loop still runs, scored against the modeled field. The
 standings file is what turns "probably good" into "beat 92% of 8,262 real entries".
 
+**Withdrawn slates.** DraftKings sometimes replaces a draft group with a corrected one
+(2026-11-25: Sunday Afternoon Only 157069 → 157535, same games and salaries, two
+late-added WRs, new player IDs). When a saved slate disappears from the lobby before it
+locks, `dknfl_book` marks it withdrawn: no lineups are built on it, nothing on it is
+scored, and standings never match it. `--slates` still lists it, as WITHDRAWN. If the
+lobby lists it again, the next snapshot restores it.
+
 ## What's reachable, and what isn't (measured 2026-11-24)
 
 | Source | Gives | Notes |

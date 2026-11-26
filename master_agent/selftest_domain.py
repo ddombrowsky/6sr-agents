@@ -1583,6 +1583,25 @@ else:
         _late, _ = _DB.request_rebuild(1, now=_lock - _DB.CUTOFF_S - _DB.REBUILD_MARGIN_S)
         check('dknfl rebuild refused before the window and too close to lock',
               _early is None and _late is None)
+
+        # Withdrawn slates (dknfl_book.is_withdrawn): a draft group the lobby stops
+        # listing before lock is dropped from building and scoring, and a bad (empty)
+        # lobby fetch withdraws nothing. (Restoring a slate that comes back happens in
+        # snapshot_slates, which needs the network, so it is not checked here.)
+        _DB._write_json(_DB.slate_path(2), {'dg': 2, 'label': 'u', 'lock_ts': _lock,
+                                            'players': _pool})
+        _lobby = {'DraftGroups': [{'DraftGroupId': 1}]}
+        check('dknfl an empty lobby withdraws nothing',
+              _DB.mark_withdrawn({'DraftGroups': []}, _t0) == [])
+        check('dknfl a draft group missing from the lobby is withdrawn',
+              _DB.mark_withdrawn(_lobby, _t0) == [2]
+              and [s['dg'] for s in _DB.list_slates()] == [1]
+              and [s['dg'] for s in _DB.list_slates(include_withdrawn=True)] == [1, 2])
+        _w, _why_w = _DB.submit_lineup('x', 2, _legal, force=True, now=_t0)
+        check('dknfl ledger refuses a lineup on a withdrawn slate', _w is None, _why_w)
+        check('dknfl a locked slate is never withdrawn',
+              _DB.mark_withdrawn({'DraftGroups': [{'DraftGroupId': 9}]}, _lock + 1) == [])
+
     finally:
         _DB.SLATES_DIR, _DB.REBUILDS_DIR, _DB.TRADES_DIR = _rb_saved
         shutil.rmtree(_rb_dir, ignore_errors=True)

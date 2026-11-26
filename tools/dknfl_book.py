@@ -134,12 +134,23 @@ def load_slate(dg):
     return _read_json(slate_path(dg))
 
 
-def list_slates():
-    """Every snapshotted slate, oldest lock first."""
+def is_withdrawn(slate):
+    """Did DraftKings drop this slate from the lobby before it locked? It happens: a
+    draft group is replaced by a corrected one (2026-11-25, Sunday Afternoon Only 157069
+    by 157535 -- same games and salaries, two late-added receivers, new player ids). A
+    withdrawn slate has no contests, so nothing can be entered on it, and scoring it
+    would count the replacement's games twice."""
+    return bool((slate or {}).get('withdrawn_ts'))
+
+
+def list_slates(include_withdrawn=False):
+    """Every snapshotted slate, oldest lock first. Withdrawn slates are left out unless
+    `include_withdrawn` (display only): nothing builds, scores or matches standings on
+    them, because everything that does goes through here."""
     out = []
     for p in sorted(SLATES_DIR.glob('*.json')) if SLATES_DIR.exists() else []:
         s = _read_json(p)
-        if s and s.get('players'):
+        if s and s.get('players') and (include_withdrawn or not is_withdrawn(s)):
             out.append(s)
     out.sort(key=lambda s: s.get('lock_ts') or 0)
     return out
@@ -162,10 +173,12 @@ def in_build_window(slate, now=None, force=False):
 
 
 def snapshot_slates(now=None, verbose=True):
-    """One daemon pass: refresh every Classic slate locking within LOOKAHEAD_S. Returns
+    """One daemon pass: refresh every Classic slate locking within LOOKAHEAD_S, and mark
+    withdrawn any unlocked snapshot whose draft group the lobby no longer lists. Returns
     the number of slates written. Never rewrites a slate that has locked."""
     t = _now(now)
     data = dknfl_data.lobby(force=True)
+    mark_withdrawn(data, t, verbose=verbose)
     written = 0
     for s in dknfl_data.classic_slates(data):
         if s['lock_ts'] <= t or s['lock_ts'] - t > LOOKAHEAD_S:
@@ -193,9 +206,37 @@ def snapshot_slates(now=None, verbose=True):
                     free_contests=dknfl_data.free_contests(s['dg'], data),
                     season=dknfl_data.nfl_season(s['lock_ts']),
                     first_seen=prev.get('first_seen') or t, updated_ts=t)
+        # dict(s, ...) carries no withdrawn_ts, so a slate the lobby lists again is
+        # un-withdrawn here.
         _write_json(slate_path(s['dg']), snap)
         written += 1
     return written
+
+
+def mark_withdrawn(data, now=None, verbose=True):
+    """Mark every unlocked snapshot whose draft group `data` (the lobby) no longer lists.
+    Returns the dgs newly marked. A lobby with no draft groups at all is a bad fetch,
+    not every slate withdrawn at once, so it marks nothing. A slate that has locked is
+    never touched: DraftKings stops listing slates once they start."""
+    t = _now(now)
+    groups = data.get('DraftGroups') or []
+    if not groups:
+        return []
+    listed = set()
+    for g in groups:
+        try:
+            listed.add(int(g['DraftGroupId']))
+        except (KeyError, TypeError, ValueError):
+            continue
+    marked = []
+    for s in list_slates():
+        if s['lock_ts'] <= t or int(s['dg']) in listed:
+            continue
+        _write_json(slate_path(s['dg']), dict(s, withdrawn_ts=t))
+        marked.append(int(s['dg']))
+        if verbose:
+            print(f'  dg {s["dg"]} ({s.get("label")}): no longer in the lobby; withdrawn')
+    return marked
 
 
 # --------------------------------------------------------------------------------------
@@ -326,6 +367,8 @@ def request_rebuild(dg, now=None):
     slate = load_slate(dg)
     if not slate:
         return None, f'no snapshot of slate {dg}'
+    if is_withdrawn(slate):
+        return None, 'DraftKings withdrew it from the lobby'
     lock = slate['lock_ts']
     if t < lock - BUILD_LEAD_S:
         return None, 'its build window has not opened, so nothing has been built to rebuild'
@@ -350,6 +393,8 @@ def submit_lineup(name, dg, ids, force=False, now=None):
     slate = load_slate(dg)
     if not slate:
         return None, f'no snapshot of slate {dg}'
+    if is_withdrawn(slate):
+        return None, 'slate withdrawn from the lobby'
     if not in_build_window(slate, t, force=force):
         return None, 'outside the build window'
     if lineup_for(name, dg):
@@ -421,6 +466,8 @@ def scored(name):
     cal = calibration()
     out = []
     for row in lineups(name):
+        if is_withdrawn(load_slate(row['dg'])):
+            continue
         res = load_results(row['dg'])
         if not res or not res.get('final'):
             continue
@@ -451,9 +498,11 @@ def decayed_percentile(name, half_life_s, now=None):
 
 
 def pending(name):
-    """Lineups submitted whose slate is not final yet."""
+    """Lineups submitted whose slate is not final yet (a withdrawn slate never will be)."""
     out = []
     for row in lineups(name):
+        if is_withdrawn(load_slate(row['dg'])):
+            continue
         res = load_results(row['dg'])
         if not res or not res.get('final'):
             out.append(row)
