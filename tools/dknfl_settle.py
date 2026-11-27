@@ -20,10 +20,16 @@ Each pass does three things:
    on the contest page, desktop web) and drops it in DATA_DIR/standings/ -- on the host,
    v/dknfl/standings/. Each new file is matched to its slate by the players it names,
    and then:
-     * its entries' points become that slate's `field`, so every strategy's lineup on
-       that slate -- entered or not -- is ranked against the real field;
+     * its entries' points are added to that slate's `field`, so every strategy's lineup
+       on that slate -- entered or not -- is ranked against the real field. A slate's
+       field is the union of EVERY contest file dropped for it, whenever each arrived:
+       a second file for the same slate adds its entries rather than replacing the
+       first, and re-dropping a file under the same name replaces only that file's
+       entries. (Contest types are mixed in -- a 13-entry cash game and a 67k GPP --
+       and a user entered in both counts twice; more of the real field beats less.);
      * its per-player FPTS replace the computed points wherever they overlap, since they
-       are DraftKings' own numbers (and %Drafted is kept as `ownership`);
+       are DraftKings' own numbers (and %Drafted is kept as `ownership`, averaged across
+       the slate's contests weighted by entries);
      * the slate's optimal is recomputed on those points.
    Then the field model (dknfl_book.calibration) is refit from every slate with a field.
 
@@ -114,11 +120,8 @@ def settle_slate(slate, now=None, verbose=True):
     if t < slate['lock_ts']:
         return None
     existing = dknfl_book.load_results(slate['dg'])
-    standings = _read_json(PARSED_DIR / f'{slate["dg"]}.json')
-    if existing and existing.get('final') and not standings:
-        return existing
-    if existing and existing.get('final') and standings and \
-            existing.get('standings_file') == standings.get('file'):
+    standings = load_standings(slate['dg'])
+    if existing and existing.get('final') and not _standings_new(existing, standings):
         return existing
     events, last_kick = _slate_events(slate)
     boxes, all_final = [], bool(events)
@@ -146,10 +149,10 @@ def settle_slate(slate, now=None, verbose=True):
             if pid in points:
                 points[pid] = float(pts)
         res['points_source'] = 'espn+standings'
-        res['field'] = sorted(standings.get('field') or [])
-        res['ownership'] = standings.get('ownership') or {}
-        res['standings_file'] = standings.get('file')
-        res['contest'] = standings.get('contest')
+        res['field'] = sorted(standings['field'])
+        res['ownership'] = standings['ownership']
+        res['standings_files'] = standings['files']
+        res['contests'] = standings['contests']
     res['points'] = points
     opt, opt_ids = _optimal(slate['players'], points)
     res['optimal_pts'], res['optimal_ids'] = opt, opt_ids
@@ -167,10 +170,8 @@ def settle_all(now=None, verbose=True):
         if slate['lock_ts'] > t:
             continue
         res = dknfl_book.load_results(slate['dg'])
-        standings_new = (PARSED_DIR / f'{slate["dg"]}.json').exists() and (
-            not res or res.get('standings_file') !=
-            (_read_json(PARSED_DIR / f'{slate["dg"]}.json') or {}).get('file'))
-        if res and res.get('final') and not standings_new:
+        if res and res.get('final') and \
+                not _standings_new(res, load_standings(slate['dg'])):
             continue
         if settle_slate(slate, t, verbose):
             n += 1
@@ -186,6 +187,46 @@ def _read_json(path, default=None):
         return json.loads(Path(path).read_text())
     except Exception:
         return default
+
+
+def _staged_contests(dg):
+    """{filename: staged contest} for one slate. A slate staged before contests were
+    merged holds one contest at the top level; read it as a one-entry map."""
+    raw = _read_json(PARSED_DIR / f'{dg}.json') or {}
+    if 'contests' in raw:
+        return raw['contests']
+    return {raw['file']: raw} if raw.get('file') else {}
+
+
+def load_standings(dg):
+    """Every contest staged for slate `dg`, merged: the union of their fields, DraftKings'
+    FPTS (identical across contests on one slate; the largest contest's wins if not),
+    and %Drafted averaged weighted by each contest's entries. None if none staged."""
+    contests = _staged_contests(dg)
+    if not contests:
+        return None
+    by_size = sorted(contests.items(), key=lambda kv: len(kv[1].get('field') or []))
+    field, fpts, own_sum, own_w = [], {}, {}, {}
+    for _, c in by_size:
+        n = len(c.get('field') or [])
+        field.extend(c.get('field') or [])
+        fpts.update(c.get('fpts') or {})
+        for pid, pct in (c.get('ownership') or {}).items():
+            own_sum[pid] = own_sum.get(pid, 0.0) + pct * n
+            own_w[pid] = own_w.get(pid, 0) + n
+    own = {pid: round(own_sum[pid] / own_w[pid], 2) for pid in own_sum if own_w[pid]}
+    return {'files': sorted(contests),
+            'contests': sorted(c['contest'] for c in contests.values() if c.get('contest')),
+            'field': field, 'fpts': fpts, 'ownership': own}
+
+
+def _standings_new(res, standings):
+    """True if the slate's staged contests differ from the ones `res` was settled on."""
+    if not standings:
+        return False
+    if not res:
+        return True
+    return res.get('standings_files') != standings['files']
 
 
 def _float(v):
@@ -265,13 +306,16 @@ def ingest_standings(path, now=None, verbose=True):
         if pct is not None:
             own[pid] = pct
     m = re.search(r'(\d{6,})', path.name)
-    staged = {'file': path.name, 'contest': int(m.group(1)) if m else None,
-              'field': parsed['field'], 'fpts': fpts, 'ownership': own,
-              'ingested_ts': time.time()}
-    dknfl_book._write_json(PARSED_DIR / f'{slate["dg"]}.json', staged)
+    contests = _staged_contests(slate['dg'])
+    contests[path.name] = {'file': path.name, 'contest': int(m.group(1)) if m else None,
+                           'field': parsed['field'], 'fpts': fpts, 'ownership': own,
+                           'ingested_ts': time.time()}
+    dknfl_book._write_json(PARSED_DIR / f'{slate["dg"]}.json', {'contests': contests})
     if verbose:
+        total = sum(len(c.get('field') or []) for c in contests.values())
         print(f'  {path.name}: {len(parsed["field"])} entries -> dg {slate["dg"]} '
-              f'({slate.get("label")}), {len(fpts)} player scores')
+              f'({slate.get("label")}), {len(fpts)} player scores; slate field now '
+              f'{total} from {len(contests)} contest(s)')
     return slate['dg']
 
 

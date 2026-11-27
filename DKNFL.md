@@ -43,7 +43,10 @@ docker exec $(cat .containername) /opt/picks.sh --results     # how the last sla
    `dknfl_settle` matches it to its slate by the players it names and re-ranks every
    strategy's lineup on that slate against the real field. It also replaces computed
    points with DraftKings' own, and refits the field model used on the slates you
-   didn't enter.
+   didn't enter. Drop as many contests per slate as you have, all at once or days
+   apart: a slate's field is the union of every file dropped for it (each later file
+   adds its entries and re-settles the slate), and re-dropping a file under the same
+   name replaces only that file's entries.
 
 You can skip step 3 and the loop still runs, scored against the modeled field. The
 standings file is what turns "probably good" into "beat 92% of 8,262 real entries".
