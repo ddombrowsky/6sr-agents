@@ -58,10 +58,11 @@ ROTOGURU_URL = 'http://rotoguru1.com/cgi-bin/fyday.pl'
 
 CLASSIC_GAME_TYPE = 1
 CLASSIC_CONTEST_TYPE = 21
-# A two-game slate has so few players that most strategies converge on the same handful
-# and rank is mostly a coin flip; three is the smallest slate DraftKings runs a featured
-# free contest on (the Thanksgiving early slate).
-MIN_GAMES = 3
+# Two is the smallest slate a Classic lineup can be legal on (players from at least two
+# games). A two-game slate has so few players that most strategies converge on the same
+# handful and rank is mostly a coin flip, but DraftKings runs free contests on them (the
+# Mon-Thu slate), and the operator wants picks for every slate there is a free contest on.
+MIN_GAMES = 2
 
 SALARY_CAP = 50000
 ROSTER = ('QB', 'RB', 'RB', 'WR', 'WR', 'WR', 'TE', 'FLEX', 'DST')
