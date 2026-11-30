@@ -15,15 +15,16 @@ never trains or scores anything.
 /opt/tools/numerai_engine.py imports this module in a separate process, under an
 unprivileged user, and calls:
 
-    model = fit(X, y, eras, config, data=data)   # training eras only
-    preds = predict(model, X, eras, config)      # held-out eras, features only
+    model = fit(X, y, eras, config, data=data)    # training eras only
+    preds = predict(model, X, eras, config, data=pdata)   # held-out eras, features only
 
 The engine chooses every row. fit() never sees a held-out era and predict() never sees a
 target; the held-out targets file is not even readable from that process. The score is
 computed by the engine from what predict() returns.
 
-  X      numpy int8 (n_rows, 1017): Numerai v6.0's `all` feature set (its 22 float
-         `signals` factors and text feature_country excluded), bins 0..4 (2 = missing)
+  X      numpy int8 (n_rows, 1017): Numerai v6.0's `all` feature set, bins 0..4
+         (2 = missing) -- all of it except the 22 float columns and feature_country,
+         which arrive in `data` instead (below)
   y      numpy float32 (n_rows,): the target named by config["target"] (default
          "target" = target_jupiter_60, the 60-day payout target), bins 0, .25, .5,
          .75, 1; rows where it is unresolved are already dropped
@@ -33,7 +34,26 @@ computed by the engine from what predict() returns.
           NaN where unresolved,   -- for target ensembles
           "bench_names": ["lgbm_jupiter_60"],
           "train_bench": fn(name) -> that benchmark's predictions for these same rows,
-          NaN where absent (training rows only; predict() never gets them)}
+          NaN where absent (training rows only; predict() never gets them),
+          "float_names": [...22], "float_X": float32 (n_rows, 22) for these same rows,
+          "country_names": [...47], "country": int8 (n_rows,) for these same rows}
+  pdata  what predict() gets, ONLY if its signature has a `data` parameter: the same
+         "float_names", "float_X", "country_names", "country" keys, for the rows of X it
+         is predicting -- held-out eras in evaluation, the live era when submitted.
+         Nothing else: no targets, no benchmark columns.
+
+  The float columns (since SPLIT_VERSION 7): 15 risk factors `feature_<x>_factor`
+  (adv_20d, beta, book_to_price, dividend_yield, earnings_yield, growth, impact_cost,
+  market_cap, momentum_12w / 26w / 52w / 52w_less_4w, price, value, volatility) and 7
+  technicals ranked within country, `feature_<x>_country_ranknorm` (ppo_60d_130d,
+  ppo_60d_90d, rsi_60d / 90d / 130d, trix_60d / 130d). Roughly standardized (about
+  -4..4), NOT binned, and NaN where Numerai has no value: ~1-5% of rows in most eras,
+  far more in 2003 (52w momentum is 100% missing there). LightGBM takes NaN as is; a
+  linear step (neutralization, least squares) needs them filled first. `country` is an
+  index into country_names (US, JP, KR, TW, GB, ... 47 in all), -1 if missing or a
+  country absent from training -- for grouping, per-country neutralization, or a
+  categorical feature. Stack them onto X yourself (np.hstack) if you want them as
+  ordinary features; the template does not use them.
 
 predict() must return one float per row of X. Only the ORDER within each era matters.
 
@@ -93,8 +113,9 @@ def neutralize(pred, X, eras, proportion):
     return out
 
 
-def predict(model, X, eras, config):
-    """One float per row of X."""
+def predict(model, X, eras, config, data=None):
+    """One float per row of X. `data` has the float columns and country code for these
+    rows (see the module docstring); the template ignores it."""
     pred = model.predict(X)
     proportion = float(config.get('neutralize', 0.0) or 0.0)
     if proportion > 0:

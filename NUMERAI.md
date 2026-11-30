@@ -764,39 +764,34 @@ How the system took it:
 - Every v5.3 genome was archived, not migrated: none of their 780 feature indices, targets
   or benchmark arithmetic exist in v6.0. The population restarts from the template.
 
-## Next engine revision: float features (planned 2026-11-12)
+## Float columns and country code (SPLIT_VERSION 7, 2026-11-14)
 
-`SPLIT_VERSION` 6 (2026-11-12) switched the cache to v6.0's `all` feature set,
-`cache/v6.0_all`. It holds 1017 int8 features and the budget doubled to 3600s. That run
-is the test. If, once its queue drains, no genome (the template seeds especially) shows
-an edge over the template on SELECT and HOLDOUT, the next revision extends the cache to
-carry float columns too.
+`SPLIT_VERSION` 6 (2026-11-12) switched X to v6.0's `all` feature set (1017 int8
+features, budget 3600s). Its queue drained on 2026-11-14 with no edge: 68 genomes, best
+t 0.75 against the template, 39/68 ahead. So the 23 columns the int8 cache dropped now
+reach genomes, through `data` rather than X:
 
-The int8 cache drops 23 v6.0 columns today (manifest `dropped_features`). Genomes cannot
-see any of them:
-- `feature_country` (text): give it to genomes as an integer code, or as a separate
-  array for grouping and neutralising by country.
-- 15 float risk factors (`feature_*_factor`): adv_20d, beta, book_to_price,
-  dividend_yield, earnings_yield, growth, impact_cost, market_cap, momentum_12w / 26w /
-  52w / 52w_less_4w, price, value, volatility.
-- 7 country-ranknorm technicals (`feature_*_country_ranknorm`): ppo_60d_130d,
-  ppo_60d_90d, rsi_60d / 90d / 130d, trix_60d / 130d.
+- `data["float_X"]` float32 (n, 22), names in `data["float_names"]`: the 15 risk factors
+  `feature_<x>_factor` (adv_20d, beta, book_to_price, dividend_yield, earnings_yield,
+  growth, impact_cost, market_cap, momentum_12w / 26w / 52w / 52w_less_4w, price,
+  value, volatility) and the 7 `feature_<x>_country_ranknorm` technicals (ppo_60d_130d,
+  ppo_60d_90d, rsi_60d / 90d / 130d, trix_60d / 130d). Roughly standardized, NaN kept:
+  1.6% of train cells, 1.0% of validation, far more in 2003 (52w momentum 100%).
+- `data["country"]` int8 (n,), index into `data["country_names"]` (47, from train), -1
+  for missing or unseen.
+- fit() gets them for its training rows. predict() gets the same four keys for the rows
+  it predicts (held-out and live) only if its signature has a `data` parameter
+  (`_call_predict`), so pre-v7 genomes are called exactly as before.
 
-Many of these are null in early eras (the first row of train, 000270 KR on 2003-01-03,
-lacks beta, volatility, impact_cost, every momentum factor and every technical), so the
-cache must keep them as NaN, not as a bin.
+Cache: `numerai_v6_cache.py extras --features all` writes `F.npy` and `country.npy`
+beside `X.npy` in place (7s) and adds `float_features` / `country_names` to the
+manifest. It rechecks every row's era against `era.npy`; a 20k-row sample per split
+matched the raw parquet for X, floats and country. `ready()` refuses a cache without
+them.
 
-Why: by 2026-11-02 the population had converged on LightGBM + neutralization, and its
-SELECT edge did not hold on HOLDOUT. More int8 features is the cheap experiment. Risk
-factors and country are information no genome can reach at all today.
+Carry: every v6 result except the reference genome's was copied into `results_v7`,
+since no pre-v7 genome can ask for the new data. The reference (89df619abaff075f) was
+re-run, and its v7 prediction_fingerprint had to match v6 exactly. If a future change
+can alter what an existing genome predicts, re-run instead of carrying.
 
-The change:
-- `numerai_v6_cache.py` writes a float32 array (and the country code) beside `X.npy`.
-- `numerai_engine.py` hands it to `fit`/`predict`, e.g. as `data["factors"]`, with the
-  same row alignment and the same child-process isolation as `X`.
-- The template `model.py` docstring and the revision prompt in `master-agent.py`
-  document it.
-- This is a `SPLIT_VERSION` bump.
-
-Edit the `v/` copies, commit inside the container as root, then run `./copy.sh` to
-mirror the change back.
+Commits: /opt/tools 3924b21, /opt/master_agent 66f956c, template_repo_numerai b6ff246.

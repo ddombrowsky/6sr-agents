@@ -24,8 +24,12 @@ live scores are the defences against that (NUMERAI.md "Design problem 2").
 
 DATA (since 2026-11-01): Numerai Classic v6.0 "Unity", built by /opt/numerai_v6_cache.py.
 Since SPLIT_VERSION 6 (2026-11-12) the `all` feature set, cache/v6.0_all: 1017 int8
-features (v6.0's 1040 minus the 22 float `signals` factors and feature_country, which the
-int8 cache cannot hold); before that `medium` (350). v6.0 rows are (numerai_ticker, date);
+features in X.npy; before that `medium` (350). Since SPLIT_VERSION 7 (2026-11-14) the
+rest of v6.0's 1040 reach genomes too, through `data` rather than X: the 22 float columns
+(15 `*_factor` risk factors, 7 `*_country_ranknorm` technicals; NaN where absent) as
+data["float_X"], and feature_country as an int8 code, data["country"] (-1 = missing).
+fit() gets them for its training rows and predict() for the rows it predicts -- held-out
+and live alike -- when it accepts a `data` argument (_call_predict). v6.0 rows are (numerai_ticker, date);
 the cache numbers each weekly date as an era (1 = 2003-01-03), so train holds eras
 1..835 and validation 836..1231. v5.x data was retired by Numerai (training/validation
 downloads on 2026-10-16, live on 2026-11-06), and with it every v5.3 genome.
@@ -127,8 +131,12 @@ QUEUE_DIR = DATA_DIR / 'queue'
 # v5 (/opt/numerai_resplit_v5.py), not re-run; quick results were not carried (quick
 # gained eras) and re-run on demand. v6 (2026-11-12): same eras and metric, but the
 # `all` feature set (1017 features) instead of `medium` (350) -- what the child sees
-# changed, so every genome is re-run; nothing is carried from v5.
-SPLIT_VERSION = 6
+# changed, so every genome is re-run; nothing is carried from v5. v7 (2026-11-14): same
+# eras, metric and X, plus the float columns and country code in `data` (F.npy,
+# country.npy). A genome written before v7 cannot ask for them, so its predictions are
+# unchanged: v6 results were carried into v7 once the reference re-ran and reproduced
+# its v6 prediction_fingerprint exactly (the procedure is in NUMERAI.md).
+SPLIT_VERSION = 7
 LEGACY_RESULTS_DIR = DATA_DIR / 'results'
 RESULTS_DIR = DATA_DIR / f'results_v{SPLIT_VERSION}'
 HEAVY_LOCK = DATA_DIR / '.heavy.lock'
@@ -326,6 +334,11 @@ def ready():
     m = manifest()
     if not m:
         return False, f'no data cache at {CACHE_DIR} (run /opt/numerai_phase0.py cache)'
+    if not m.get('float_features') or not all(
+            (CACHE_DIR / part / f).exists() for part in ('train', 'validation')
+            for f in ('F.npy', 'country.npy')):
+        return False, (f'{CACHE_DIR} has no float columns (run /opt/numerai_v6_cache.py '
+                       f'extras --features {FEATURESET})')
     return True, ''
 
 
@@ -610,6 +623,7 @@ def child_main(genome_dir, split, out_dir):
     X[int(ktr.sum()):] = Xva[vrows[kva]]
     eras = np.concatenate([np.asarray(np.load(tr / 'era.npy', mmap_mode='r')[trows[ktr]]),
                            np.asarray(np.load(va / 'era.npy', mmap_mode='r')[vrows[kva]])])
+    Fall = _extras_rows(trows[ktr], vrows[kva])
     Tkeep = Tall[keep]
     y = np.ascontiguousarray(Tkeep[:, targets.index(tname)])
     del Tall
@@ -633,7 +647,8 @@ def child_main(genome_dir, split, out_dir):
 
     data = {'feature_names': m['features'], 'target_names': targets,
             'train_target': train_target, 'bench_names': bench_names,
-            'train_bench': train_bench}
+            'train_bench': train_bench, **_extras_meta(m), **Fall}
+    del Fall
 
     sys.path.insert(0, str(genome_dir))
     model_mod = importlib.import_module('model')
@@ -651,13 +666,15 @@ def child_main(genome_dir, split, out_dir):
     print(f'fit {fit_s:.0f}s on {n_train} rows', flush=True)
 
     timings = {'fit_s': round(fit_s), 'train_rows': int(n_train)}
+    data.pop('float_X', None)
+    data.pop('country', None)
     if split == 'live':
         # Either or both, as run_child asked: keep the model for later rounds
         # (prefit_slate), predict this round's live features (_live_predictions).
         if (out / 'save_model').exists():
             timings.update(_save_model(model, out / 'model.pkl'))
         if (out / 'live_X.npy').exists():
-            timings.update(_predict_live(predict, model, out, cfg))
+            timings.update(_predict_live(predict, model, out, cfg, m))
         _write_json(out / 'done.json', timings)
         return
 
@@ -667,7 +684,8 @@ def child_main(genome_dir, split, out_dir):
     for part, wanted in parts.items():
         t1 = time.time()
         prow = _rows_for(VE, wanted)
-        pred = predict(model, np.asarray(VX[prow]), _opaque_eras(VE[prow]), cfg)
+        pred = _call_predict(predict, model, np.asarray(VX[prow]), _opaque_eras(VE[prow]),
+                             cfg, {**_extras_meta(m), **_extras_rows(None, prow)})
         pred = np.asarray(pred, dtype=np.float32).reshape(-1)
         if pred.shape[0] != prow.shape[0]:
             raise ValueError(f'predict() returned {pred.shape[0]} values for '
@@ -676,6 +694,36 @@ def child_main(genome_dir, split, out_dir):
         timings[f'predict_{part}_s'] = round(time.time() - t1)
         print(f'predicted {part}: {len(prow)} rows in {time.time() - t1:.0f}s', flush=True)
     _write_json(out / 'done.json', timings)
+
+
+def _extras_meta(m):
+    return {'float_names': list(m['float_features']),
+            'country_names': list(m['country_names'])}
+
+
+def _extras_rows(train_rows, val_rows):
+    """{"float_X": float32 (n, n_float), "country": int8 (n,)} for train-cache rows then
+    validation-cache rows, in that order (either may be None) -- the same rows, in the
+    same order, as the X they accompany."""
+    F, C = [], []
+    for part, rows in (('train', train_rows), ('validation', val_rows)):
+        if rows is None:
+            continue
+        F.append(np.asarray(np.load(CACHE_DIR / part / 'F.npy', mmap_mode='r')[rows]))
+        C.append(np.asarray(np.load(CACHE_DIR / part / 'country.npy', mmap_mode='r')[rows]))
+    return {'float_X': np.ascontiguousarray(np.concatenate(F), dtype=np.float32),
+            'country': np.ascontiguousarray(np.concatenate(C), dtype=np.int8)}
+
+
+def _call_predict(predict, model, X, eras, cfg, pdata):
+    """predict(model, X, eras, cfg[, data=pdata]). `data` only when predict() takes it, so a
+    genome written before SPLIT_VERSION 7 is called exactly as before."""
+    import inspect
+    try:
+        takes = 'data' in inspect.signature(predict).parameters
+    except (TypeError, ValueError):
+        takes = False
+    return predict(model, X, eras, cfg, data=pdata) if takes else predict(model, X, eras, cfg)
 
 
 def _opaque_eras(eras):
@@ -702,10 +750,13 @@ def _save_model(model, path):
     return {'model_bytes': len(data)}
 
 
-def _predict_live(predict, model, out, cfg):
+def _predict_live(predict, model, out, cfg, m):
     LX = np.load(out / 'live_X.npy')
+    pdata = {**_extras_meta(m), 'float_X': np.load(out / 'live_F.npy'),
+             'country': np.load(out / 'live_country.npy')}
     t1 = time.time()
-    pred = np.asarray(predict(model, LX, np.full(len(LX), LIVE_ERA, dtype=np.int16), cfg),
+    pred = np.asarray(_call_predict(predict, model, LX,
+                                    np.full(len(LX), LIVE_ERA, dtype=np.int16), cfg, pdata),
                       dtype=np.float32).reshape(-1)
     if pred.shape[0] != LX.shape[0]:
         raise ValueError(f'predict() returned {pred.shape[0]} values for {LX.shape[0]} rows')
@@ -726,7 +777,7 @@ def child_predict(genome_dir, model_path, out_dir):
     t0 = time.time()
     model = pickle.loads(Path(model_path).read_bytes())
     timings = {'prefit': True, 'load_s': round(time.time() - t0, 1)}
-    timings.update(_predict_live(predict, model, out, cfg))
+    timings.update(_predict_live(predict, model, out, cfg, manifest()))
     _write_json(out / 'done.json', timings)
 
 
@@ -762,12 +813,13 @@ def protect_targets():
             log(f'could not protect {p}: {e}')
 
 
-def run_child(h, split, live_X=None, save_model=False, model_path=None):
+def run_child(h, split, live=None, save_model=False, model_path=None):
     """-> (ok, detail_dict, out_dir). Caller removes out_dir.
 
-    `live` only: save_model leaves the fitted model at out_dir/model.pkl (live_X may then
-    be None: fit, keep, predict nothing), and model_path skips the fit altogether and
-    predicts live_X with that saved model (child_predict).
+    `live` only: `live` is _live_features()'s dict (X, float_X, country). save_model
+    leaves the fitted model at out_dir/model.pkl (live may then be None: fit, keep,
+    predict nothing), and model_path skips the fit altogether and predicts the live rows
+    with that saved model (child_predict).
 
     Every split but `live` runs as `nobody` (65534), which cannot read the 0600 held-out
     targets. A split whose training eras reach into the validation cache (full and quick
@@ -797,8 +849,10 @@ def run_child(h, split, live_X=None, save_model=False, model_path=None):
             np.asarray(np.load(CACHE_DIR / part / 'bench.npy', mmap_mode='r')[rows])
             for part, rows in (('train', trows), ('validation', vrows))]))
     if split == 'live':
-        if live_X is not None:
-            np.save(out / 'live_X.npy', live_X)
+        if live is not None:
+            np.save(out / 'live_X.npy', live['X'])
+            np.save(out / 'live_F.npy', live['float_X'])
+            np.save(out / 'live_country.npy', live['country'])
         if save_model:
             (out / 'save_model').touch()
         for f in out.iterdir():
@@ -1328,9 +1382,11 @@ def promoted():
 
 
 def _live_features(round_number):
-    """(ids, int8 X in the cache's feature order) for this round's live file. Under v6.0
-    the ids are numerai_ticker values (the live file has a RangeIndex and ticker/date
-    columns); a v5.x file keeps its id index."""
+    """(ids, live) for this round's live file: live = {"X": int8 in the cache's feature
+    order, "float_X": float32 in manifest float_features order (NaN kept), "country":
+    int8 code into manifest country_names, -1 for missing or unseen}. Under v6.0 the ids
+    are numerai_ticker values (the live file has a RangeIndex and ticker/date columns); a
+    v5.x file keeps its id index."""
     import pandas as pd
     d = LIVE_DIR / str(round_number)
     d.mkdir(parents=True, exist_ok=True)
@@ -1339,13 +1395,20 @@ def _live_features(round_number):
         from numerapi import NumerAPI
         NumerAPI(verbosity='warning').download_dataset(
             f'{manifest()["version"]}/live.parquet', dest_path=str(path))
-    feats = manifest()['features']
+    m = manifest()
+    feats, fl = m['features'], m['float_features']
     import pyarrow.parquet as pq
     keyed = 'numerai_ticker' in pq.ParquetFile(path).schema_arrow.names
-    df = pd.read_parquet(path, columns=(['numerai_ticker'] if keyed else []) + feats)
-    X = df[feats].to_numpy(dtype=np.int8, na_value=2)
+    df = pd.read_parquet(path, columns=(['numerai_ticker'] if keyed else []) + feats + fl
+                         + ['feature_country'])
+    lut = {c: i for i, c in enumerate(m['country_names'])}
+    live = {'X': df[feats].to_numpy(dtype=np.int8, na_value=2),
+            'float_X': df[fl].to_numpy(dtype=np.float32, na_value=np.nan),
+            'country': np.fromiter((lut.get(v, -1) for v in
+                                    df['feature_country'].astype(object).tolist()),
+                                   dtype=np.int8, count=len(df))}
     ids = df['numerai_ticker'].astype(str).to_numpy() if keyed else df.index.to_numpy()
-    return ids, X
+    return ids, live
 
 
 def current_round(napi=None):
@@ -1458,7 +1521,7 @@ def _check_live_pred(pred, n):
     return None
 
 
-def _live_predictions(h, round_number, ids, X):
+def _live_predictions(h, round_number, ids, live):
     """(pred, detail) for genome h this round, or (None, detail). The prefit model when
     there is one (seconds); otherwise one live fit, kept for later rounds. Cached per
     (round, genome): two slots holding the same genome, or an upload retry a minute later,
@@ -1468,7 +1531,7 @@ def _live_predictions(h, round_number, ids, X):
         return np.load(pred_cache), {'cached_predictions': True}
     mp = live_model_path(h)
     if mp.exists():
-        good, detail, out = run_child(h, 'live', live_X=X, model_path=mp)
+        good, detail, out = run_child(h, 'live', live=live, model_path=mp)
         try:
             if good:
                 pred = np.load(out / 'pred_live.npy')
@@ -1484,7 +1547,7 @@ def _live_predictions(h, round_number, ids, X):
     with _heavy_lock():
         if pred_cache.exists():
             return np.load(pred_cache), {'cached_predictions': True}
-        good, detail, out = run_child(h, 'live', live_X=X, save_model=True)
+        good, detail, out = run_child(h, 'live', live=live, save_model=True)
         try:
             if not good:
                 return None, {'reason': detail.get('reason')}
@@ -1572,7 +1635,7 @@ def _submission_frame(ids, pred, pred_col='prediction'):
     return pd.DataFrame({SUBMISSION_ID_COL: ids, pred_col: ranked})
 
 
-def _submit_one(napi, rnd, entry, ids, X, dry_run=False, force=False):
+def _submit_one(napi, rnd, entry, ids, live, dry_run=False, force=False):
     """Submit one slate entry {slot, role, name, dir}. -> record dict."""
     round_number = rnd['number']
     slot = entry['slot']
@@ -1588,7 +1651,7 @@ def _submit_one(napi, rnd, entry, ids, X, dry_run=False, force=False):
         return {'status': 'skipped', 'slot': slot,
                 'reason': f'round {round_number} locked at staking close on genome '
                           f'{prev.get("genome")}; {h} waits for the next round'}
-    pred, detail = _live_predictions(h, round_number, ids, X)
+    pred, detail = _live_predictions(h, round_number, ids, live)
     rec = {'round': round_number, 'slot': slot, 'role': entry['role'],
            'strategy': entry['name'], 'genome': h, 'rows': int(len(ids)),
            'time': time.time(), **detail}
@@ -1648,7 +1711,7 @@ def submit_slate(dry_run=False, force=False):
     slate = _slate()
     if not slate:
         return [{'status': 'skipped', 'reason': 'empty slate'}]
-    ids, X = _live_features(rnd['number'])
+    ids, live = _live_features(rnd['number'])
     # Slots that only need a predict go first, so one genome without a prefit model (a
     # ~15-minute fit) cannot hold the others past the staking close. Stable sort: the
     # domain's order stands otherwise.
@@ -1656,7 +1719,8 @@ def submit_slate(dry_run=False, force=False):
     out = []
     for entry in slate:
         try:
-            out.append(_submit_one(napi, rnd, entry, ids, X, dry_run=dry_run, force=force))
+            out.append(_submit_one(napi, rnd, entry, ids, live, dry_run=dry_run,
+                                   force=force))
         except Exception as e:
             out.append({'status': 'error', 'slot': entry.get('slot'),
                         'reason': f'{type(e).__name__}: {e}'})
@@ -1670,10 +1734,10 @@ def submit_dry_run(strategy_dir):
         return {'status': 'refused', 'reason': why}
     napi = _napi()
     rnd = current_round(napi)
-    ids, X = _live_features(rnd['number'])
+    ids, live = _live_features(rnd['number'])
     return _submit_one(napi, rnd, {'slot': MODEL_SLOT, 'role': 'dry-run',
                                    'name': Path(strategy_dir).name, 'dir': strategy_dir},
-                       ids, X, dry_run=True)
+                       ids, live, dry_run=True)
 
 
 MANUAL_DIR = DATA_DIR / 'manual'
@@ -1698,8 +1762,8 @@ def export_csv(spec, out_path=None):
     costs nothing and one off it is fitted once (and then cached for the daemon too)."""
     h = _resolve_genome(spec)
     rnd = current_round()
-    ids, X = _live_features(rnd['number'])
-    pred, detail = _live_predictions(h, rnd['number'], ids, X)
+    ids, live = _live_features(rnd['number'])
+    pred, detail = _live_predictions(h, rnd['number'], ids, live)
     rec = {'round': rnd['number'], 'round_open': rnd['open'], 'close': rnd['closeTime'],
            'genome': h, 'rows': int(len(ids)), **detail}
     if pred is None:

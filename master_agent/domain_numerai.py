@@ -3,16 +3,18 @@
 
 THE GAME
 ========
-A strategy's genome is model.py -- `fit(X, y, eras, config, data=None)` and `predict(model,
-X, eras, config)` -- plus any other *.py beside it (except main.py) and config.json. The
-judge is /opt/tools/numerai_engine.py; this module is the thin contract wrapper around
-it, the same relationship domain_forecast.py has to forecast_engine.py.
+A strategy's genome is model.py -- `fit(X, y, eras, config, data=None)` and
+`predict(model, X, eras, config, data=None)` -- plus any other *.py beside it (except
+main.py) and config.json. The judge is /opt/tools/numerai_engine.py; this module is the
+thin contract wrapper around it, the same relationship domain_forecast.py has to
+forecast_engine.py.
 
   * A single evaluator daemon (`numerai_engine.py --daemon`, kept alive by
     ensure_background_jobs) trains each genome on every 7th era of 1-905 and predicts
     held-out validation eras, one genome at a time, as an unprivileged user that cannot
     read the held-out targets. Data: Numerai v6.0 "Unity" (since 2026-11-01; v5.x was
-    retired), `all` feature set (1017 features), one era per weekly date.
+    retired), `all` feature set (1017 int8 features in X; since SPLIT_VERSION 7 the 22
+    float columns and country code too, in `data`), one era per weekly date.
   * score_path() is a cache lookup by genome hash. Score is a property of the GENOME, not
     of elapsed time: an unrevised clone inherits its parent's score instantly, and age
     buys nothing. Not evaluated yet = STARTING_SCORE.
