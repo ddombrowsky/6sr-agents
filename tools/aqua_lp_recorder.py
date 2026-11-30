@@ -39,9 +39,15 @@ Each capture fails on its own: a dead API skips its row and is logged, never the
     aqua_lp_recorder.py --once [pool|lps|market]  print one capture (lps may build
                                                   stream_state.json; nothing else is written)
     aqua_lp_recorder.py --report [--hours H]      accrual vs model, in-range time, yield
+    aqua_lp_recorder.py --fund-paid [XLM] [--tx HASH] [--note TEXT]
+                                                  record XLM taken out of the XLM fund
+                                                  (default: its whole balance), so the
+                                                  fund counts up from zero again
 
 Files in AQUA_LP_DIR (default /opt/aqua_lp): the above, and events.jsonl from the manager
-(read by --report to put claims and re-centres back into the accrual).
+(read by --report to put claims and re-centres back into the accrual), and
+fund_payouts.jsonl, the operator's ledger of XLM taken out of the XLM fund (written only by
+--fund-paid; a file of its own because the manager rewrites state.json every pass).
 """
 import calendar
 import json
@@ -508,6 +514,51 @@ def tx_fees_xlm(events):
 
 # What the XLM fund (manager's `xlm_fund_share`) is for: an xlm.domains name.
 XLM_FUND_TARGET_USD = 10.0
+FUND_PAYOUTS_PATH = AQUA_LP_DIR / 'fund_payouts.jsonl'
+
+
+def fund_balance():
+    """The XLM fund as a ledger: (received, paid_out, swaps, payouts). received is every
+    `xlm_fund` row's xlm_received; paid_out is every --fund-paid row's xlm. The fund is
+    received - paid_out. It is not read off the wallet, which also holds the gas float."""
+    swaps = [e for e in _rows(EVENTS_PATH, 0) if e['event'] == 'xlm_fund' and e.get('tx')]
+    payouts = _rows(FUND_PAYOUTS_PATH, 0)
+    received = sum(e.get('xlm_received') or 0 for e in swaps)
+    paid = sum(p['xlm'] for p in payouts)
+    return received, paid, swaps, payouts
+
+
+def fund_paid(args):
+    """Record a payout from the XLM fund. Does not move any XLM: the operator sends it
+    themselves, then runs this so the report's fund balance starts over."""
+    received, paid, _, _ = fund_balance()
+    balance = received - paid
+    opts, amounts, i = {}, [], 0
+    while i < len(args):
+        if args[i] in ('--tx', '--note') and i + 1 < len(args):
+            opts[args[i][2:]] = args[i + 1]
+            i += 2
+        else:
+            amounts.append(args[i])
+            i += 1
+    if len(amounts) > 1:
+        print(f'usage: --fund-paid [XLM] [--tx HASH] [--note TEXT]; got {amounts}',
+              file=sys.stderr)
+        return 2
+    xlm = float(amounts[0]) if amounts else balance
+    if xlm <= 0:
+        print(f'nothing to record: fund balance is {balance:.7f} XLM', file=sys.stderr)
+        return 1
+    if xlm > balance + 1e-7:
+        print(f'refused: {xlm:.7f} XLM is more than the fund balance {balance:.7f} XLM '
+              f'(the rest of the wallet is the gas float)', file=sys.stderr)
+        return 1
+    row = {'ts': int(time.time()), 'xlm': round(xlm, 7)}
+    row.update(opts)
+    _append(FUND_PAYOUTS_PATH, row)
+    print(f'recorded payout of {xlm:.7f} XLM; fund balance {balance:.7f} -> '
+          f'{balance - xlm:.7f} XLM')
+    return 0
 
 
 def xlm_price():
@@ -655,20 +706,28 @@ def report(hours):
         if exit_usd is not None:
             line += f', ${pnl - fees_usd - exit_usd:+.4f} if the AQUA were sold now'
         print(line)
-    fund = [e for e in _rows(EVENTS_PATH, 0) if e['event'] == 'xlm_fund' and e.get('tx')]
+    received, paid, fund, payouts = fund_balance()
     if fund:
-        xlm_total = sum(e.get('xlm_received') or 0 for e in fund)
+        balance = received - paid
         in_window = sum(e.get('xlm_received') or 0 for e in fund if e['ts'] >= since)
+        # Swaps since the last payout are the ones the current balance is made of.
+        start = max((p['ts'] for p in payouts), default=0)
+        current = [e for e in fund if e['ts'] > start] if payouts else fund
+        first = current[0]['ts'] if current else start
         try:
-            value = xlm_total * xlm_price()
+            value = balance * xlm_price()
             usd = f'${value:.4f}'
             pct = (f', {100 * value / XLM_FUND_TARGET_USD:.0f}% of the '
                    f'${XLM_FUND_TARGET_USD:.0f} domain target')
         except Exception:
             usd, pct = '$?', ''
-        print(f'xlm fund      {xlm_total:.4f} XLM = {usd} over {len(fund)} swap(s) since '
-              f'{time.strftime("%Y-%m-%d", time.gmtime(fund[0]["ts"]))}{pct}; '
+        print(f'xlm fund      {balance:.4f} XLM = {usd} over {len(current)} swap(s) since '
+              f'{time.strftime("%Y-%m-%d", time.gmtime(first))}{pct}; '
               f'+{in_window:.4f} XLM in this window')
+        if payouts:
+            print(f'fund paid out {paid:.4f} XLM over {len(payouts)} payout(s), last '
+                  f'{time.strftime("%Y-%m-%d", time.gmtime(start))}; '
+                  f'{received:.4f} XLM received in all')
     else:
         try:
             share = json.loads((AQUA_LP_DIR / 'config.json').read_text()).get('xlm_fund_share', 0)
@@ -691,6 +750,8 @@ def main():
         daemon(interval)
     elif '--report' in args:
         report(float(args[args.index('--hours') + 1]) if '--hours' in args else 24.0)
+    elif '--fund-paid' in args:
+        return fund_paid(args[args.index('--fund-paid') + 1:])
     elif 'pool' in args:
         print(json.dumps(pool_sample(), indent=1))
     elif 'lps' in args:

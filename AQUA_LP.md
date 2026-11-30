@@ -134,7 +134,12 @@ logged as an `xlm_fund` row with `xlm_received`. A refused swap stays owed in `s
 choice). The XLM sits in the same wallet as the gas float, so the fund is the ledger of
 `xlm_fund` rows, not a balance. `--report` prints an `xlm fund` line (lifetime XLM, value,
 % of `XLM_FUND_TARGET_USD`), and because net worth holds no XLM, it adds fund swaps back
-into p&l as a flow out. On 11-12 a 2,075 AQUA quote was a direct AQUA/XLM book, 0.29% under
+into p&l as a flow out. Taking the XLM out is manual: send it, then run
+`/opt/aqua_lp.sh fund-paid [XLM] [--tx HASH]` (default: the whole fund balance), which appends
+a row to `fund_payouts.jsonl`. The `xlm fund` line then shows `xlm_received` minus payouts,
+so it starts again from zero, and a `fund paid out` line keeps the lifetime totals. It refuses
+more than the fund balance, because the rest of the wallet is the gas float. Sending XLM
+out doesn't touch p&l: net worth and `external_flows` count only AQUA and USDC. On 11-12 a 2,075 AQUA quote was a direct AQUA/XLM book, 0.29% under
 fair.
 
 **Effect on the data.** Neither the training data (pool-wide) nor calibration items 1–3

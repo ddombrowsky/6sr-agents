@@ -10,6 +10,9 @@
 #   /opt/aqua_lp.sh close-all   stop the manager and withdraw every range
 #   /opt/aqua_lp.sh log         follow the manager's log
 #   /opt/aqua_lp.sh report [H]  accrual vs the contract's model, last H hours (default 24)
+#   /opt/aqua_lp.sh fund-paid [XLM] [--tx HASH] [--note TEXT]
+#                               after sending XLM out of the XLM fund yourself, record it so
+#                               the fund counts from zero again (default: its whole balance)
 #
 # The recorder starts with the container and never signs anything; it is only ever
 # stopped by hand (`supervisorctl stop aqua_lp_recorder`). The manager never autostarts.
@@ -51,8 +54,12 @@ case "$1" in
     report)
         "$PYTHON" /opt/tools/aqua_lp_recorder.py --report --hours "${2:-24}"
         ;;
+    fund-paid)
+        shift
+        "$PYTHON" /opt/tools/aqua_lp_recorder.py --fund-paid "$@"
+        ;;
     *)
-        echo "usage: $0 start|stop|status|dry-run|close-all|log|report [hours]" >&2
+        echo "usage: $0 start|stop|status|dry-run|close-all|log|report [hours]|fund-paid [xlm]" >&2
         exit 2
         ;;
 esac
