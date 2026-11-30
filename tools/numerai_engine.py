@@ -1780,10 +1780,15 @@ def export_csv(spec, out_path=None):
 LIVE_SCORE_NAMES = ('corr60', 'mmc60', 'bmc')
 # From the 2026-11-06 Unity rounds Numerai pays "NCORR and NMMC" against its meta model.
 # The exact score names were not published in advance; these spellings are read as the
-# payout pair so the ledger keeps pairing. Unmatched names are simply not read -- check
-# live_scores_<slot>.json after the first v6 rounds score and extend this if needed.
+# payout pair so the ledger keeps pairing. Unmatched names are simply not read.
+# Checked 2026-11-23 on rounds 1393-1400: v6 rounds report neutral_corr / neutral_mmc /
+# neutral_bmc, an identical canon_neutral_* copy of each (deliberately not mapped, so one
+# name per slot is read), and season_score. Nothing matched until then, so the ledger had
+# no v6 rounds at all.
 LIVE_SCORE_ALIASES = {'ncorr60': 'corr60', 'nmmc60': 'mmc60', 'ncorr': 'corr60',
-                      'nmmc': 'mmc60', 'ncorr_60': 'corr60', 'nmmc_60': 'mmc60'}
+                      'nmmc': 'mmc60', 'ncorr_60': 'corr60', 'nmmc_60': 'mmc60',
+                      'neutral_corr': 'corr60', 'neutral_mmc': 'mmc60',
+                      'neutral_bmc': 'bmc'}
 
 
 def live_scores(slot=MODEL_SLOT, last_n_rounds=120, max_age_s=6 * 3600):
