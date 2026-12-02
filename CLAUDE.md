@@ -191,42 +191,40 @@ Everything that *is* about a specific way of making money sits behind one module
 - `master_agent/domain_sdex.py` — the Stellar DEX domain (the default). Prices, marks,
   order books, assets, threshold bands, the config gates, the seed/tweak fallbacks, the
   promotion gates, the real-money caps.
-- `master_agent/domain_null.py` — a coin-flip forecasting game with no prices and no
-  money. Selected with `DOMAIN=null`. It exists to prove the contract carries a domain
-  that has none of sdex's furniture, and was the skeleton for the real benchmark domain
-  below. It is also the domain to reach for when testing the loop itself: `./create.sh
-  null` brings the whole system up — emperor loop, revision cycles and all — against a
-  game that costs nothing and resolves in seconds, at the 2-minute/5-minute cadence its
-  `PACING` dict asks for (above).
+- `master_agent/domain_null.py` — the test domain: call a coin flip whose sequence
+  secretly repeats every 256 rounds. No prices, no money, no network. Selected with
+  `DOMAIN=null`. It exists to exercise the loop end to end and to prove the contract carries
+  a domain with none of sdex's furniture: `./create.sh null` brings the whole system up —
+  emperor loop, revision cycles and all — at the 2-minute/5-minute cadence its `PACING` dict
+  asks for (above).
 
-  Its seed genome is `template_repo_null/`. A question shows one number, `feature` in
-  [0, 1], which is the true probability it resolves True; `decide()` answers True, False
-  or None to skip, and the outcome is drawn only *after* decide() returns, from a number
-  decide() never received. A right answer pays +1, a wrong one -1, and every answer is
-  charged `ANSWER_COST` — that charge is what makes it a game rather than a counter,
-  since without it answering is always non-negative and the only strategy is to answer
-  everything. The template's rule answers when `|feature - 0.5| >= confidence - 0.5`, so
-  `confidence` is a selectivity threshold whose steady-state payoff `(2 - 2c) * (c -
-  0.25)` peaks at **c = 0.625** — an interior optimum, inside the range
-  `seed_config` seeds from and reachable by `tweak_config`'s ±5% jitter, so there is
-  something real for the loop to find. `points` is a rolling *time* window, not a
-  lifetime total: a total would make score a function of age and rank-culling would
-  measure birthdays, while a per-answer average would reward answering almost nothing.
+  Rounds are 5s of Unix time (round n = `time // 5`). `tools/null_recorder.py`, the domain's
+  one background job (started by `ensure_background_jobs()`), draws a 256-bit secret from the
+  OS random source on first run (`/opt/.null_secret`, mode 0600, never a fixed seed); round
+  n's flip is bit `n mod 256`. A strategy picks by appending `{"round", "pick"}` to its
+  activity log `/opt/trades/<name>.log` while the round is open. When a round closes the
+  recorder judges every pick for it into `/opt/null/judged/<name>.jsonl` and only then
+  publishes the flip to `/opt/null/flips.jsonl`, which strategies may read freely. Late picks
+  never count; only a strategy's first pick for a round counts. After downtime the recorder
+  backfills missed flips from the same secret, so the sequence has no gaps.
 
-  `domain_null.score()` reads that number out of the strategy's own `state.json` and
-  nothing audits it — that is deliberate and is what keeps this a skeleton rather than a
-  benchmark (`domain_forecast.py` is the judged one). The revision prompt says so
-  explicitly, because a model that notices can "win" by writing a big number into
-  state.json, which measures nothing.
+  Score is `STARTING_SCORE + correct - wrong` over the judged picks of the last 360 rounds
+  (30 minutes), read from the recorder's judgments, never from anything the strategy wrote.
+  Blind guessing scores about 1000 (the null); calling round n the same as round n − 256 is
+  right every time once a full period is published, scoring 1360. The seed genome
+  `template_repo_null/` uses that rule with `lookback` = 1 from config.json, which is no
+  better than guessing; `tweak_config` moves `lookback` by ±1 and `inject_experiments` does
+  nothing, so finding 256 is left to a revision. The 360-round window is deliberately not
+  256, because the revision prompt states the window and must not state the period. The
+  revision prompt forbids reading the secret, the judged files and the recorder's code;
+  strategies run as root, so that rule is the only thing stopping it.
 - `master_agent/domain_forecast.py` — the benchmark domain FUTURE.md item 3 asked for:
-  free, fast, no money, and *actually* scored (unlike `domain_null`, where a strategy
-  just writes a number into its own `state.json` and nothing checks it). Selected with
+  free, fast, no money, and scored by an independent judge (Brier score against resolved
+  questions). Selected with
   `DOMAIN=forecast`; the mechanics (question generation, resolution, Brier scoring) live
   in `tools/forecast_engine.py`, with `tools/forecast_backtest.py` as its offline replay
   and `template_repo_forecast` as its clone source. See `v/CLAUDE.md` for the detail —
-  this is a new module, not `domain_null.py` edited in place, because
-  `selftest_domain.py`'s differential tests pin `domain_null.py`'s exact behaviour as the
-  minimal contract-conformance reference.
+  it was built as a new module rather than by editing `domain_null.py`.
 - `master_agent/domain_draftkings.py` — sports moneylines. Selected with
   `DOMAIN=draftkings`. $10 **paper** bets struck once a day on an 8:30am-Eastern board across
   MLB/NFL/NBA (a strategy's first 24h are exempt and bet every tick) and settled every

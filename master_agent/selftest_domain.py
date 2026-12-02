@@ -34,9 +34,10 @@ Two assertions are not differential and are the most important ones anyway:
   * the contract check over every shipped domain -- sdex, null, and now forecast
     (FUTURE.md item 3's real benchmark). domain_null has no prices, no assets, no order
     book and no money; domain_forecast has all of that too, but is a REAL game (an
-    independently-judged Brier score against resolved questions) rather than null's
-    admittedly fake "trust a number the strategy wrote down" placeholder. This is the
-    evidence that the boundary generalizes, not just that it can be typed to.
+    independently-judged Brier score against resolved questions) and null is a test game
+    (call a coin whose flips repeat every 256 rounds, judged by a recorder rather than by
+    anything the strategy writes). This is the evidence that the boundary generalizes,
+    not just that it can be typed to.
   * driving monitor's real smoke-test harness with DOMAIN=null. Reading the loop is not
     enough to show that no sdex assumption leaked into it; running it is.
 
@@ -1246,28 +1247,28 @@ monitor.SMOKE_TEST_SECONDS = int(os.environ['SMOKE_TEST_SECONDS'])
 _LIVE_MAIN = '''import json
 import time
 
-def decide(question, state, config):
-    return config.get('confidence', 0.6)
+def decide(round_no, flips, state, config):
+    return 1
 
 def main():
-    state = {'points': 0.0}
+    state = {'picks': 0}
     json.dump(state, open('state.json', 'w'))
     while True:
         time.sleep(1)
-        state['points'] += 1
+        state['picks'] += 1
         json.dump(state, open('state.json', 'w'))
 
 if __name__ == '__main__':
     main()
 '''
-_DEAD_MAIN = 'def decide(q, s, c):\n    return 0.5\n'          # no loop; exits at once
-_BROKEN_MAIN = 'def decide(q, s, c)\n    return 0.5\n'          # syntax error
+_DEAD_MAIN = 'def decide(r, f, s, c):\n    return 1\n'          # no loop; exits at once
+_BROKEN_MAIN = 'def decide(r, f, s, c)\n    return 1\n'          # syntax error
 
 for label, source, expect_ok in (('a running main.py', _LIVE_MAIN, True),
                                  ('a main.py that exits', _DEAD_MAIN, False),
                                  ('a main.py that will not parse', _BROKEN_MAIN, False)):
     monitor.DOMAIN = NULL
-    d = _scratch({'name': 'nulltest', 'confidence': 0.6, 'questions_per_tick': 1})
+    d = _scratch({'name': 'nulltest', 'lookback': 1})
     try:
         (d / 'main.py').write_text(source)
         ok, reason = monitor.main_py_is_sane(d, 'nulltest', _null_obs)
@@ -1277,7 +1278,7 @@ for label, source, expect_ok in (('a running main.py', _LIVE_MAIN, True),
         if expect_ok:
             check('null domain: the harness formats the domain clause',
                   reason.startswith(f'ran {monitor.SMOKE_TEST_SECONDS}s, ')
-                  and 'points' in reason, reason)
+                  and 'picks' in reason, reason)
     finally:
         monitor.DOMAIN = _real_domain
         shutil.rmtree(d, ignore_errors=True)
@@ -1285,7 +1286,7 @@ for label, source, expect_ok in (('a running main.py', _LIVE_MAIN, True),
 # The rest of the genome path, against the same money-free domain.
 monitor.DOMAIN = NULL
 try:
-    d = _scratch({'confidence': 3.0})
+    d = _scratch({'lookback': 0})
     try:
         cfg_path = d / 'config.json'
         check('null domain: normalize_config fills its own keys',
@@ -1323,6 +1324,60 @@ try:
         shutil.rmtree(d, ignore_errors=True)
 finally:
     monitor.DOMAIN = _real_domain
+
+# The null game itself: the recorder judges before it publishes, refuses late picks, and
+# the domain scores from its judgments alone. Driven against a scratch directory with the
+# real recorder module (from /opt/tools in the container, ../tools beside a checkout).
+_rec_path = next((p for p in (Path('/opt/tools/null_recorder.py'),
+                              Path(__file__).resolve().parent.parent / 'tools' / 'null_recorder.py')
+                  if p.exists()), None)
+if _rec_path is None:
+    check('null game: null_recorder.py is deployed', False, 'not in /opt/tools or ../tools')
+else:
+    _spec = importlib.util.spec_from_file_location('null_recorder_selftest', _rec_path)
+    _rec_mod = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(_rec_mod)
+    _g = Path(tempfile.mkdtemp(prefix='nullgame_'))
+    _saved = (NULL.NULL_DIR, NULL.FLIPS_PATH, NULL.JUDGED_DIR)
+    try:
+        rec = _rec_mod.Recorder(_g / 'null', _g / 'trades', _g / 'secret')
+        check('null game: the secret is 256 bits from the OS, stored 0600',
+              oct((_g / 'secret').stat().st_mode & 0o777) == '0o600'
+              and len((_g / 'secret').read_text().strip()) == 64)
+        check('null game: flips repeat every 256 rounds',
+              all(_rec_mod.flip_for(rec.secret, r) == _rec_mod.flip_for(rec.secret, r + 256)
+                  for r in range(512)))
+        first = rec.next_round
+        right = _rec_mod.flip_for(rec.secret, first)
+        log = _g / 'trades' / 'gametest.log'
+        log.write_text(json.dumps({'round': first, 'pick': right}) + '\n'
+                       + json.dumps({'round': first, 'pick': 1 - right}) + '\n')
+        rec.close_rounds(now=(first + 1) * _rec_mod.ROUND_S + 0.5)
+        judged = [json.loads(x) for x in open(_g / 'null' / 'judged' / 'gametest.jsonl')]
+        check('null game: only the first pick for a round counts, and it is judged',
+              len(judged) == 1 and judged[0]['correct'] is True, judged)
+        with log.open('a') as f:
+            f.write(json.dumps({'round': first, 'pick': right}) + '\n')
+        rec.close_rounds(now=(first + 2) * _rec_mod.ROUND_S + 0.5)
+        judged = [json.loads(x) for x in open(_g / 'null' / 'judged' / 'gametest.jsonl')]
+        check('null game: a pick for a closed round is refused as late',
+              len(judged) == 1 and rec.late.get('gametest') == 1, (judged, rec.late))
+        flips = [json.loads(x) for x in open(_g / 'null' / 'flips.jsonl')]
+        check('null game: closed rounds are published in order',
+              [f['round'] for f in flips] == [first, first + 1], flips)
+        NULL.NULL_DIR, NULL.FLIPS_PATH, NULL.JUDGED_DIR = (
+            _g / 'null', _g / 'null' / 'flips.jsonl', _g / 'null' / 'judged')
+        sd = _scratch({'name': 'gametest', 'lookback': 1})
+        try:
+            (sd / 'state.json').write_text(json.dumps({'picks': 999999, 'points': 999999}))
+            got = NULL.judged_tally('gametest', now=(first + 3) * _rec_mod.ROUND_S)
+            check('null game: the score comes from the judgments, not state.json',
+                  got == (1, 0) and NULL.score_path(sd, None) is not None, got)
+        finally:
+            shutil.rmtree(sd, ignore_errors=True)
+    finally:
+        NULL.NULL_DIR, NULL.FLIPS_PATH, NULL.JUDGED_DIR = _saved
+        shutil.rmtree(_g, ignore_errors=True)
 
 # The loop must actually HONOUR the switch -- a contract member nothing calls is a switch
 # that switches nothing, which is the failure mode this whole file exists to catch. Driven

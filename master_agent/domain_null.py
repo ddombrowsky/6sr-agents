@@ -1,29 +1,55 @@
 #!/usr/bin/env python3
-"""The reference domain: a coin-flip forecasting game with no prices and no money.
+"""The test domain: call a coin flip whose sequence secretly repeats every 256 rounds.
 
-This exists to prove that domain.py's contract carries a domain that has none of the
-things the Stellar DEX has -- no price, no order book, no assets, no issuers, no
-threshold band, no spread, no trustlines, no real-money caps -- and that monitor.py can
-therefore score, gate, seed, mutate, cull and promote against it unchanged. Reading the
-loop is not enough to establish that; running it is. selftest_domain.py drives
-main_py_is_sane and provision_strategy against this module for exactly that reason.
+This exists to exercise the evolutionary loop end to end -- score, rank, cull, clone,
+revise, gate, promote -- on a game that costs nothing, needs no network and resolves
+every few seconds. It is also the proof that domain.py's contract carries a domain with
+none of sdex's furniture: no price, no order book, no assets, no money. Select it with
+DOMAIN=null; `./create.sh null` brings up a container for it.
 
-It is also the skeleton for FUTURE.md's item 3 (a free, fast, unambiguously-scored
-benchmark domain, in a fresh container). What is deliberately NOT here is a real game:
-`score` reads a number a strategy wrote down, and nothing checks whether the strategy
-earned it. A real benchmark domain replaces observe()/score()/replay() with resolved
-questions and a Brier score against the base rate, and keeps everything else.
+THE GAME
+========
+Time is cut into rounds of ROUND_S seconds (round n covers [n*ROUND_S, (n+1)*ROUND_S) of
+Unix time). /opt/tools/null_recorder.py, the domain's one background job:
 
-The game, such as it is: a strategy writes `{"points": N}` into state.json. Fitness is
-STARTING_SCORE + points. The null is "always guess the base rate", which scores exactly
-STARTING_SCORE -- so beats_null is `points > 0`. There is no execution, so there is no
-money boundary to enforce and caps() is None.
+  * draws a 256-bit secret from the OS random source on its first run and keeps it at
+    SECRET_PATH (never a fixed seed);
+  * makes round n's flip bit (n mod 256) of that secret -- so the flips look random but
+    repeat exactly every 256 rounds;
+  * when a round closes, judges every strategy's pick for it, THEN publishes the flip to
+    FLIPS_PATH. Picks that arrive after their round closed never count.
 
-Select it with DOMAIN=null.
+A strategy picks by appending {"round", "pick"} to its activity log while the round is
+open. It may read FLIPS_PATH freely; that is the only thing it can know about the coin.
+
+What the loop should find: a strategy that calls round n the same as round n - 256 is
+right every time once one full period has been published, while any rule that ignores
+the period gets about half right. The template ships `lookback` = 1 ("the coin repeats
+its last flip"), which is a coin flip itself. The jump to 256 is meant to come from a
+revision; mechanical mutation moves `lookback` by 1 at a time and will not get there on
+its own in any reasonable time. That makes this a test of whether the loop finds, keeps
+and spreads a good revision.
+
+SCORING
+=======
+score_path() reads the recorder's judgment of a strategy's picks, never anything the
+strategy wrote about itself: points = correct - wrong over the judged picks of the last
+WINDOW_ROUNDS rounds (30 minutes). Blind guessing scores about 0, which is the null; a
+strategy that has learned the period scores up to +WINDOW_ROUNDS. A rolling window rather
+than a lifetime total, so score measures skill and not age. The window is deliberately
+NOT the period: the revision prompt states the window, and stating 256 there would hand
+over the answer.
+
+The one way to "win" without playing is to read the secret. The file is mode 0600 but
+strategies run as root, so the revision prompt's rule is what forbids it. Nothing in the
+genome may open SECRET_PATH.
 """
+import hashlib
 import json
 import os
 import random
+import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -31,39 +57,43 @@ import domain
 
 NAME = 'null'
 
-# Overridable because this domain is used from a scratch directory by the self-test, and
-# from a fresh container by whatever succeeds it. There is no /opt/template_repo for a
-# forecasting game.
+# Overridable because this domain is used from a scratch directory by the self-test.
 TEMPLATE_REPO = os.environ.get('NULL_TEMPLATE_REPO', 'file:///opt/template_repo_null')
 
 STARTING_SCORE = 1000.0
+
+# The game's constants. The template strategy and tools/null_recorder.py restate the
+# first three and must agree with them.
+ROUND_S = 5
+NULL_DIR = Path(os.environ.get('NULL_DIR', '/opt/null'))
+FLIPS_PATH = NULL_DIR / 'flips.jsonl'
+JUDGED_DIR = NULL_DIR / 'judged'
+SECRET_PATH = Path(os.environ.get('NULL_SECRET', '/opt/.null_secret'))
+PERIOD = 256
+WINDOW_ROUNDS = 360
+MAX_LOOKBACK = 4096
+
+RECORDER_SCRIPT = Path('/opt/tools/null_recorder.py')
+RECORDER_PID_FILE = NULL_DIR / 'recorder.pid'
+RECORDER_LOG = NULL_DIR / 'recorder.log'
 
 # How fast this domain wants to be RUN. create.sh writes these into v/env.sh (see
 # domain.py's group 8), so `./create.sh null` brings up a container whose monitor cycles
 # every 2 minutes and whose emperor window is 5 minutes, instead of the image's 8h/12h.
 #
 # The point of this domain is to exercise the loop, and the loop's unit of progress is a
-# cycle: score, rank, cull, clone, revise, gate. At the sdex cadence a full turnover of
-# the population takes most of a day, which is the right speed when each observation is a
-# real market and the wrong speed when the whole game resolves in 5-second ticks and
-# costs nothing. Two minutes is comfortably longer than one cycle's own work (the
+# cycle. Two minutes is comfortably longer than one cycle's own work (the
 # SMOKE_TEST_SECONDS=120 smoke run is the slow part, and cycles that overrun simply
 # arrive late -- monitor sleeps between cycles, it does not schedule them).
 #
 # EMPEROR_RUN_HOURS is a *window*, not a period: emperor.sh runs monitor.py for it, then
-# asks it to stop and spends however long the self-revision LLM call takes before the
-# next window opens. So five minutes is the floor of the emperor cycle, not its length.
-# It is deliberately more than one CYCLE_SLEEP: a window shorter than a cycle would stop
-# monitor at its first sleep every time and the emperor would review a log of one cycle.
+# asks it to stop and spends however long the self-revision step takes before the next
+# window opens. It is deliberately more than one CYCLE_SLEEP: a window shorter than a
+# cycle would stop monitor at its first sleep every time.
 #
 # IDLE_GRACE_S is monitor.py's, not this module's, and is scaled for the same reason
-# RANK_GRACE_S below is: at 3h it is 90 cycles here, so a strategy whose main.py died
-# would go on being ranked for three hours of a test that is meant to show turnover.
-#
-# EMPEROR_LOG_RETENTION is here because emperor.sh prunes to a count of cycles, not a span
-# of time: its default 48 is 24 days at the sdex window and under four hours at this one,
-# on the domain whose entire job is to leave a readable record of what the loop did. 288
-# is a day's worth at five minutes.
+# RANK_GRACE_S below is. EMPEROR_LOG_RETENTION is here because emperor.sh prunes to a
+# count of cycles, not a span of time: 288 is a day's worth at five minutes.
 PACING = {
     'CYCLE_SLEEP': '120',
     'EMPEROR_RUN_HOURS': '5m',
@@ -71,48 +101,41 @@ PACING = {
     'EMPEROR_LOG_RETENTION': '288',
 }
 
-# See domain_sdex.RANK_GRACE_S's comment: 3h is the value every domain shared as
-# monitor.py's bare YOUNG_GRACE_S constant before it became domain-owned. Ticks resolve
-# instantly here and PACING above runs cycles 30x faster than monitor.py's own 3600s
-# default, so this is the same *three cycles* that constant always meant -- expressed against this domain's cadence rather
-# than sdex's. Left at 3h it would exempt every newcomer from the rank cull for 90
-# cycles, which is a population that never turns over: exactly the behaviour this domain
-# exists to test.
+# Three of this domain's own cycles, the same three cycles monitor.py's old flat
+# YOUNG_GRACE_S always meant (selftest_domain.py pins it that way). A winning newcomer
+# needs a full period of history (~21 minutes) and then a full scoring window (30 minutes)
+# before its score shows everything it can do, so this is short: rank-culling inside the first period culls on noise. Kept at
+# three cycles anyway, because this domain exists to show the population turning over.
 RANK_GRACE_S = 3 * 120
 
-# How long a strategy must have had to act before never having acted counts against it.
-# 3h is monitor.py's historical flat default, preserved exactly: this domain's behaviour
-# under the pre-per-domain loop is the baseline selftest_domain.py pins, and a domain that
-# already worked should not change because the constant moved. See domain.py's contract
-# entry for why this is a domain's opinion at all.
+# monitor.py's historical flat default, preserved (selftest_domain.py pins every domain
+# that predates the per-domain split to it). PACING overrides it to 360s via env.sh.
 IDLE_GRACE_S = 3 * 3600
 
-# No money exists in this domain, so there is no execution to suppress. An empty dict is
-# the honest answer and the contract explicitly allows it -- unlike sdex, where omitting
-# PAPER_ONLY would let a smoke run place a real order.
+# No money exists in this domain, so there is no execution to suppress.
 SMOKE_ENV = {}
 
-OBSERVE_FAILURE_NOTE = 'Could not read the question queue'
+OBSERVE_FAILURE_NOTE = 'Could not read the coin-flip log'
 
-# How many resolved questions a replay covers. Free and instant, which is the whole
-# argument for a domain like this one: sdex's replay needs 720 candles off a rate-limited
-# exchange API, and criterion 2 is the gate everything else depends on.
 REPLAY_DAYS = 1
-REPLAY_WINDOW = 'the resolved question set'
+REPLAY_WINDOW = f'the last {WINDOW_ROUNDS} published flips'
 
 
 @dataclass
 class Observation:
-    """A cycle counter. There is no market to observe, and that is the point."""
+    """Which round it is. There is no market to observe beyond the clock."""
     tick: int = 0
 
 
+def current_round(now=None):
+    return int((time.time() if now is None else now) // ROUND_S)
+
+
 def observe():
-    return Observation(tick=int(random.random() * 0))    # deterministic: always 0
+    return Observation(tick=current_round())
 
 
 def observe_population(obs, state):
-    """Nothing to enrich -- no per-population network I/O exists here."""
     return obs
 
 
@@ -132,30 +155,80 @@ def decode_observation(text):
 def observation_line(obs):
     if obs is None:
         return 'No observation for this cycle.\n'
-    return f'Cycle tick: {obs.tick}. There is no price in this domain.\n'
+    return (f'Current round: {obs.tick} ({ROUND_S}s rounds). There is no price in this '
+            f'domain; the published flips are in {FLIPS_PATH}.\n')
 
 
-def _points(strategy_path):
+# ---------------------------------------------------------------------------- scoring
+
+def _read_jsonl(path, limit=None):
+    rows = []
     try:
-        data = json.load(open(Path(strategy_path) / 'state.json'))
+        with open(path) as f:
+            lines = f.readlines()
+    except (FileNotFoundError, NotADirectoryError):
+        return rows
     except Exception:
-        return None
+        return rows
+    for line in lines[-limit:] if limit else lines:
+        try:
+            rows.append(json.loads(line))
+        except Exception:
+            continue
+    return rows
+
+
+def _strategy_name(strategy_path):
     try:
-        return float(data.get('points', 0.0))
-    except (TypeError, ValueError):
-        return None
+        name = json.load(open(Path(strategy_path) / 'config.json')).get('name')
+        if isinstance(name, str) and name:
+            return name
+    except Exception:
+        pass
+    return Path(strategy_path).name
+
+
+def judged_tally(name, now=None):
+    """(correct, wrong) over this strategy's judged picks in the last WINDOW_ROUNDS
+    closed rounds."""
+    oldest = current_round(now) - WINDOW_ROUNDS
+    correct = wrong = 0
+    for row in _read_jsonl(JUDGED_DIR / f'{name}.jsonl', limit=WINDOW_ROUNDS + 16):
+        try:
+            if int(row['round']) < oldest:
+                continue
+        except Exception:
+            continue
+        if row.get('correct'):
+            correct += 1
+        else:
+            wrong += 1
+    return correct, wrong
+
+
+def points(name, now=None):
+    correct, wrong = judged_tally(name, now)
+    return float(correct - wrong)
 
 
 def score(state_dict, obs):
-    try:
-        return STARTING_SCORE + float(state_dict.get('points', 0.0)), []
-    except (TypeError, ValueError):
-        return STARTING_SCORE, ['points']
+    """Only ever called by tests (monitor scores through score_path). state.json is not
+    evidence of anything here, so all it contributes is which strategy to look up."""
+    name = state_dict.get('name') if isinstance(state_dict, dict) else None
+    if not isinstance(name, str) or not name:
+        return STARTING_SCORE, ['name']
+    return STARTING_SCORE + points(name), []
 
 
 def score_path(strategy_path, obs):
-    points = _points(strategy_path)
-    return None if points is None else STARTING_SCORE + points
+    """STARTING_SCORE + correct - wrong, from the recorder's judgments.
+
+    None (monitor's "no state.json yet" path) until the strategy has written state.json,
+    so a strategy started this cycle reads as cold-starting rather than as a zero.
+    """
+    if not (Path(strategy_path) / 'state.json').exists():
+        return None
+    return STARTING_SCORE + points(_strategy_name(strategy_path))
 
 
 def activity_log_path(name):
@@ -163,8 +236,8 @@ def activity_log_path(name):
 
 
 def activity(name):
-    """(count, first_ts, last_ts) of resolved forecasts, from the same one-JSON-per-line
-    log shape sdex uses -- monitor's idle detection and promotion gates read this."""
+    """(count, first_ts, last_ts) of picks, from the strategy's activity log -- the same
+    one-JSON-per-line shape sdex uses, read by monitor's idle detection."""
     log_path = activity_log_path(name)
     if not log_path.exists():
         return 0, 0.0, 0.0
@@ -189,26 +262,56 @@ def activity(name):
 
 
 def config_signature(state_entry):
+    """Two strategies are the same strategy if they run the same code with the same
+    lookback. The code is part of it: a revision that rewrites decide() but leaves
+    config.json alone is a different strategy, and deduping it against its parent would
+    waste a revision slot."""
+    path = Path(state_entry['path'])
     try:
-        cfg = json.load(open(Path(state_entry['path']) / 'config.json'))
+        cfg = json.load(open(path / 'config.json'))
     except Exception:
         return None
-    return (cfg.get('confidence'), cfg.get('questions_per_tick'))
+    try:
+        code = hashlib.sha1((path / 'main.py').read_bytes()).hexdigest()[:12]
+    except Exception:
+        code = None
+    return (cfg.get('lookback'), code)
 
+
+# ----------------------------------------------------------------------------- replay
 
 def replay(strategy_dir):
-    """A replay that costs nothing: count how many forecasts the config would produce.
+    """Score the config's lookback rule against the last WINDOW_ROUNDS published flips.
 
-    Returns None only when the config is unreadable, so the loop's fail-open path is
-    exercised by the self-test rather than being theoretical.
+    This replays the TEMPLATE's rule with this config's `lookback`, not the strategy's
+    own code -- a revision that rewrites decide() is not replayed here. It answers the
+    loop's real question ("would this ever act?") honestly either way: the rule picks
+    every round. None only when the config is unreadable.
     """
     try:
         cfg = json.load(open(Path(strategy_dir) / 'config.json'))
+        lookback = int(cfg.get('lookback', 1))
     except Exception:
         return None
-    per_tick = int(cfg.get('questions_per_tick') or 0)
-    return {'trades': per_tick * 10, 'beats_null': per_tick > 0, 'null_pct': 0.0,
-            'raw': {'questions_per_tick': per_tick}}
+    flips = {}
+    for row in _read_jsonl(FLIPS_PATH, limit=WINDOW_ROUNDS + MAX_LOOKBACK):
+        try:
+            flips[int(row['round'])] = int(row['flip'])
+        except Exception:
+            continue
+    rounds = sorted(flips)[-WINDOW_ROUNDS:]
+    scored = [r for r in rounds if r - lookback in flips]
+    correct = sum(1 for r in scored if flips[r - lookback] == flips[r])
+    wrong = len(scored) - correct
+    # `trades` is WINDOW_ROUNDS whatever the history holds: the rule picks every round
+    # (calling 1 when the round it looks back to is unknown). Counting only `scored`
+    # would report a lookback longer than the published history -- the winning rule,
+    # early in a run -- as a strategy that never acts, and monitor would throw it away.
+    return {'trades': WINDOW_ROUNDS,
+            'beats_null': correct > wrong,
+            'null_pct': 50.0,
+            'raw': {'lookback': lookback, 'rounds_scored': len(scored),
+                    'correct': correct, 'wrong': wrong}}
 
 
 def importability(source_or_path):
@@ -216,28 +319,19 @@ def importability(source_or_path):
     return None
 
 
-def live_enabled():
-    """(enabled, reason). Constant False, for the same reason can_execute_live is.
+# ---------------------------------------------------------------------------- no money
 
-    There is no money in this domain, so the only honest answer is that real
-    execution is off and cannot be switched on.
-    The switch is still a real member rather than an inherited default: the loop asks it
-    every cycle, and a domain that answered "enabled" here while refusing every strategy
-    below would put a "live trading is on" line in the cycle log of a system with no
-    money in it.
-    """
+def live_enabled():
+    """(enabled, reason). Constant False: there is no money in this domain, so real
+    execution is off and cannot be switched on."""
     return False, 'the null domain has no execution path, so nothing can ever be live'
 
 
 def caps():
-    """No money, no caps. None is the contract's "cannot be consulted" value and every
-    caller in the loop already tolerates it."""
     return None
 
 
 def can_execute_live(name):
-    """Fails closed like sdex's, but for a domain with nothing to execute the honest
-    answer is that no strategy can ever be promoted to real money."""
     return False, 'the null domain has no execution path, so nothing can go live'
 
 
@@ -253,6 +347,15 @@ def retire_live(old_name):
     return True, []
 
 
+# ----------------------------------------------------------------------------- genome
+
+def _lookback_ok(value):
+    try:
+        return 1 <= int(value) <= MAX_LOOKBACK and float(value) == int(value)
+    except (TypeError, ValueError):
+        return False
+
+
 def normalize_config(cfg_path, name):
     try:
         cfg = json.load(open(cfg_path))
@@ -263,8 +366,8 @@ def normalize_config(cfg_path, name):
     filled = {}
     if 'name' not in cfg:
         filled['name'] = name
-    if 'questions_per_tick' not in cfg:
-        filled['questions_per_tick'] = 1
+    if 'lookback' not in cfg:
+        filled['lookback'] = 1
     if not filled:
         return False
     cfg.update(filled)
@@ -287,17 +390,10 @@ def repair_config(cfg_path, name, obs):
     if not isinstance(cfg, dict):
         return []
     repairs = []
-    try:
-        confidence = float(cfg.get('confidence'))
-    except (TypeError, ValueError):
-        confidence = None
-    if confidence is None or not 0.5 <= confidence <= 1.0:
-        # `old` captured before the assignment, or the message reports the repaired value
-        # as though it were the defect -- which is how you get a log line reading
-        # "confidence 0.6 -> 0.6".
-        old = cfg.get('confidence')
-        cfg['confidence'] = 0.6
-        repairs.append(f'confidence {old!r} -> 0.6 (outside [0.5, 1.0])')
+    if not _lookback_ok(cfg.get('lookback')):
+        old = cfg.get('lookback')
+        cfg['lookback'] = 1
+        repairs.append(f'lookback {old!r} -> 1 (not an integer in [1, {MAX_LOOKBACK}])')
     if not repairs:
         return []
     json.dump(cfg, open(cfg_path, 'w'), indent=2)
@@ -309,24 +405,14 @@ def repair_config(cfg_path, name, obs):
 def config_is_sane(cfg, name, obs):
     if not isinstance(cfg.get('name'), str) or cfg['name'] != name:
         return False
-    try:
-        return 0.5 <= float(cfg['confidence']) <= 1.0 and int(cfg['questions_per_tick']) > 0
-    except (KeyError, TypeError, ValueError):
-        return False
+    return _lookback_ok(cfg.get('lookback'))
 
 
 def inject_experiments(cfg_path, obs):
-    """The one mechanical novelty channel: a coin flip at answering more per tick."""
-    try:
-        cfg = json.load(open(cfg_path))
-    except Exception:
-        return False
-    if cfg.get('questions_per_tick', 1) != 1 or random.random() >= 0.5:
-        return False
-    cfg['questions_per_tick'] = 2
-    json.dump(cfg, open(cfg_path, 'w'), indent=2)
-    print('  seeded questions_per_tick=2')
-    return True
+    """No mechanical novelty channel. The interesting move in this game is a structural
+    one (noticing the period), and a mechanical jump that happened to land on it would
+    make the test say nothing about the revision layer."""
+    return False
 
 
 def seed_config(cfg_path, name, obs):
@@ -339,28 +425,24 @@ def seed_config(cfg_path, name, obs):
         except Exception:
             pass
     new_cfg = dict(existing)
-    new_cfg.update({'name': name,
-                    'confidence': round(random.uniform(0.55, 0.9), 3),
-                    'questions_per_tick': existing.get('questions_per_tick', 1)})
+    new_cfg.update({'name': name, 'lookback': random.randint(1, 8)})
     json.dump(new_cfg, open(cfg_path, 'w'), indent=2)
 
 
 def tweak_config(parent_cfg_path, new_cfg_path, new_name):
+    """Move `lookback` one step either way. Deliberately a small step: see the module
+    docstring for why mutation alone should not be able to find the period."""
     try:
         parent = json.load(open(parent_cfg_path))
     except Exception as e:
         print(f'  could not read parent config {parent_cfg_path}: {e}')
         return False
-    if not isinstance(parent, dict):
+    if not isinstance(parent, dict) or not _lookback_ok(parent.get('lookback')):
+        print(f'  parent config {parent_cfg_path} has no usable lookback')
         return False
-    try:
-        confidence = float(parent['confidence'])
-    except (KeyError, TypeError, ValueError) as e:
-        print(f'  parent config {parent_cfg_path} has no usable confidence: {e}')
-        return False
+    lookback = int(parent['lookback']) + random.choice((-1, 1))
     new_cfg = dict(parent)
-    new_cfg.update({'name': new_name,
-                    'confidence': round(min(1.0, max(0.5, confidence * random.uniform(0.95, 1.05))), 3)})
+    new_cfg.update({'name': new_name, 'lookback': min(MAX_LOOKBACK, max(1, lookback))})
     json.dump(new_cfg, open(new_cfg_path, 'w'), indent=2)
     return True
 
@@ -374,25 +456,38 @@ def prepare_smoke_config(cfg, obs):
 
 
 def check_smoke_state(raw, cfg, obs):
+    """A strategy that made no picks in the whole smoke run would sit idle forever."""
     try:
-        points = float(raw.get('points', 0.0))
-    except (TypeError, ValueError):
-        return False, 'main.py wrote a non-numeric points value'
-    return True, f'{points:+.1f} points'
+        picks = int(raw.get('picks', 0))
+    except (TypeError, ValueError, AttributeError):
+        return False, 'main.py wrote a non-numeric picks count'
+    if picks <= 0:
+        return False, 'main.py made no picks during the smoke run'
+    return True, f'{picks} picks'
 
 
 def cleanup_scratch(scratch_name):
     activity_log_path(scratch_name).unlink(missing_ok=True)
+    try:
+        (JUDGED_DIR / f'{scratch_name}.jsonl').unlink(missing_ok=True)
+    except OSError:
+        pass
 
+
+# -------------------------------------------------------------------------- reporting
 
 def report_activity(performances, limit=None):
-    rows = [(name, activity(name)[0]) for name, _ in performances[:limit]]
-    rows = [(name, count) for name, count in rows if count]
+    rows = []
+    for name, _score in performances[:limit]:
+        correct, wrong = judged_tally(name)
+        if correct or wrong:
+            rows.append((name, correct, wrong))
     if not rows:
         return
-    print('Forecasts logged:')
-    for name, count in rows:
-        print(f'  {name}: {count} resolved')
+    print(f'Judged picks over the last {WINDOW_ROUNDS} rounds:')
+    for name, correct, wrong in rows:
+        total = correct + wrong
+        print(f'  {name}: {correct}/{total} correct ({100.0 * correct / total:.0f}%)')
 
 
 def stuck_report(performances, state, obs):
@@ -411,15 +506,64 @@ def report_live(live_name):
     pass
 
 
+# ------------------------------------------------------------------ the recorder daemon
+
+def _strategy_python():
+    """Same resolution strat_manager uses to start a strategy, imported at call time so
+    this module stays importable outside the container."""
+    from strat_manager import _strategy_python as resolve
+    return resolve()
+
+
+def _recorder_alive():
+    """Pid file plus a check that the pid really is the recorder: a stale pid file that
+    survived a container restart can name a live, unrelated process."""
+    try:
+        pid = int(RECORDER_PID_FILE.read_text().strip())
+        os.kill(pid, 0)
+        cmdline = Path(f'/proc/{pid}/cmdline').read_bytes().decode('utf-8', 'replace')
+    except Exception:
+        return False
+    return 'null_recorder' in cmdline
+
+
 def ensure_background_jobs():
-    pass
+    """Start the recorder if it is not running, then report how fresh its output is.
+    Idempotent; monitor calls it every cycle."""
+    if not _recorder_alive():
+        NULL_DIR.mkdir(parents=True, exist_ok=True)
+        log = open(RECORDER_LOG, 'a')
+        proc = subprocess.Popen(
+            [_strategy_python(), '-u', str(RECORDER_SCRIPT), '--daemon',
+             '--dir', str(NULL_DIR), '--trades', str(domain.TRADES_DIR),
+             '--secret', str(SECRET_PATH)],
+            stdout=log, stderr=subprocess.STDOUT,
+            preexec_fn=os.setsid,       # survives a TERM to monitor's process group
+        )
+        RECORDER_PID_FILE.write_text(str(proc.pid))
+        print(f'Started null_recorder (pid {proc.pid}) -> {RECORDER_LOG}')
+        return
+    rows = _read_jsonl(FLIPS_PATH, limit=1)
+    if not rows:
+        print('null_recorder is running but has published no flips yet')
+        return
+    age = time.time() - float(rows[-1].get('ts', 0))
+    print(f'null_recorder: last flip is round {rows[-1].get("round")}, {age:.0f}s ago')
+    if age > ROUND_S * 6:
+        print(f'WARNING: the coin-flip log is {age:.0f}s stale. Check {RECORDER_LOG}')
 
 
 def background_jobs_alive():
-    """Nothing to supervise, so nothing can be down. True keeps monitor.py's
-    --ensure-recorder exit status meaningful for a domain with no daemon."""
-    return True
+    return _recorder_alive()
 
 
 def prompt_facts():
-    return {'starting_score': STARTING_SCORE, 'null_baseline': 'always guess the base rate'}
+    return {
+        'starting_score': STARTING_SCORE,
+        'round_seconds': ROUND_S,
+        'window_rounds': WINDOW_ROUNDS,
+        'flips_path': str(FLIPS_PATH),
+        'max_lookback': MAX_LOOKBACK,
+        'null_baseline': ('picking blindly, which gets about half the rounds right and '
+                          'so scores about the starting value'),
+    }
