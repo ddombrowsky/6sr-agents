@@ -19,6 +19,11 @@ on -- so "the best strategy" here is the one the loop itself believes is best. A
 with no scored slate yet sits at the starting score; ties are broken by the replay's mean
 fraction of optimal, which is the only evidence such a strategy has.
 
+Each score is shown with the number of slates behind it. A record of fewer than
+THIN_RECORD_SLATES scored slates is flagged "thin": one good slate is enough to put a
+strategy on top (seed_1e3ea8de5d2e led Sun-Mon 2026-11-29 on a single Thanksgiving
+slate, then finished ~178th of 200), so a thin #1 is a coin flip, not a verdict.
+
 ENTERING BY HAND: DraftKings lets an entrant upload lineups as a CSV on the desktop site
 (Lineups -> Upload Lineups, or "Edit entries" in a contest). Its header is the roster
 slots, QB,RB,RB,WR,WR,WR,TE,FLEX,DST, and each row is player IDs. --csv prints exactly
@@ -52,6 +57,10 @@ import dknfl_backtest
 import dknfl_book
 import dknfl_lineup
 
+# Below this many scored slates a strategy's score is mostly the prior plus one or two
+# results; picks.sh flags it instead of presenting the rank as earned.
+THIN_RECORD_SLATES = 3
+
 
 def _when(ts):
     return time.strftime('%a %b %d %H:%M %Z', time.localtime(ts)) if ts else '?'
@@ -76,10 +85,22 @@ def ranked(names_paths):
             replay = cached.get('mean_frac')
         except Exception:
             pass
+        try:
+            n_scored = len(dknfl_book.scored(name))
+        except Exception:
+            n_scored = 0
         rows.append((name, path, score if score is not None else DOMAIN.STARTING_SCORE,
-                     replay))
+                     replay, n_scored))
     rows.sort(key=lambda r: (-r[2], -(r[3] or 0)))
     return rows
+
+
+def _record(n_scored):
+    """How much evidence sits behind a score, for the operator."""
+    if n_scored == 0:
+        return 'no scored slates -- ranked by replay only'
+    s = f'{n_scored} scored slate{"s" if n_scored != 1 else ""}'
+    return s + (' -- THIN' if n_scored < THIN_RECORD_SLATES else '')
 
 
 def _target_slate(dg, names):
@@ -102,6 +123,8 @@ def show_picks(dg=None, top=3, csv_rows=False):
     strategies = ranked(running_strategies())
     names = [r[0] for r in strategies]
     slate = _target_slate(dg, names)
+    built = [r for r in strategies
+             if slate and dknfl_book.lineup_for(r[0], slate['dg'], include_superseded=True)]
     if slate is None:
         if dg is None:
             print('No open slate has been snapshotted yet. Is dknfl_book running?')
@@ -127,9 +150,15 @@ def show_picks(dg=None, top=3, csv_rows=False):
               + (f'{waiting} of {len(rows)} strategies still to rebuild (within ten '
                  f'minutes of the request)' if waiting else
                  f'all {len(rows)} strategies have rebuilt'))
+    if built and built[0][4] < THIN_RECORD_SLATES:
+        n = built[0][4]
+        print(f'  CAUTION: the top-ranked strategy has {n} scored slate'
+              f'{"s" if n != 1 else ""} (thin record: < {THIN_RECORD_SLATES}). Its rank '
+              f'is mostly noise; the players most of these lineups share are a steadier '
+              f'guide than #1 alone.')
     print()
     shown, csv_out = 0, []
-    for name, path, score, replay in strategies:
+    for name, path, score, replay, n_scored in strategies:
         row = dknfl_book.lineup_for(name, slate['dg'], include_superseded=True)
         if row is None:
             continue
@@ -140,7 +169,7 @@ def show_picks(dg=None, top=3, csv_rows=False):
             built += ', REBUILD PENDING'
         elif row.get('replaces'):
             built += ', rebuilt'
-        print(f'#{shown} {name}  (score {score:.1f}{rep}; {built})')
+        print(f'#{shown} {name}  (score {score:.1f}, {_record(n_scored)}{rep}; {built})')
         for slot, pid in row['slots']:
             p = by_id.get(pid, {})
             status = f' [{p["status"]}]' if p.get('status') else ''
