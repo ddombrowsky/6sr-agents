@@ -728,3 +728,70 @@ self-reported. It would be a new module (`domain_signals.py` + a `signals_engine
 point-in-time hygiene; whether the 15 GB host fits the cache beside Classic's; and
 whether Signals' per-round submission window and universe file fit the daemon's existing
 round-open logic.
+
+## v6.0 "Unity" migration (2026-11-01)
+
+Numerai released Classic v6.0 on 2026-10-16 and retired v5.0–v5.3 training/validation
+downloads the same day; v5.x live data ends 2026-11-06, and from the round opening that day
+every submission must be on v6.0 (payouts move to NCORR/NMMC against the Numerai Meta
+Model). Sources: docs.numer.ai/numerai-tournament/data, forum "The Unity Data Release".
+
+What v6.0 is: rows keyed by `numerai_ticker` + `date` (no id, no era), 1040 features with
+no name overlap with v5.3 (medium = 350 int8 bins 0..4 + `feature_country`, text), 24
+targets (`target` = `target_jupiter_60`), one benchmark (`lgbm_jupiter_60`), and **no
+meta-model file**. Train: 2003-01-03..2018-12-28 (835 weekly dates, 4.33M rows);
+validation: 2019-01-04..2026-10-23 (2.64M rows; the last 12 dates are `test`, unresolved).
+
+How the system took it:
+- `scripts/numerai_v6_cache.py` (deployed as `/opt/numerai_v6_cache.py`) writes the same
+  cache layout the engine always read, at `cache/v6.0_medium`. Era = 1 + weeks since
+  2003-01-03, so train is eras 1..835 and validation 836..1231; the manifest keeps the
+  era -> date table. `feature_country` is dropped (text). `meta.npy` is all NaN. 36s build.
+- Engine `SPLIT_VERSION` 4 (`results_v4`): train every 7th era of 1..905, SELECT 919..1125,
+  HOLDOUT 1139..1231 — v5.3's shape on the new axis. `BMC_BENCHMARKS = ('lgbm_jupiter_60',)`.
+  HOLDOUT has no MMC, so `holdout_paired` falls back to BMC and the promotion gate reads
+  CORR + BMC there; real NMMC reaches the loop only through the live ledger.
+- Live: ids are `numerai_ticker`; the submission frame is `numerai_ticker, prediction`, with
+  one retry as `numerai_ticker, signal` (Numerai's own example file's shape) if headers are
+  refused. Neither could be tried before the first v6 round. `FIRST_ROUND_OPEN` keeps v6
+  predictions out of rounds that opened before 2026-11-06. Live score names `ncorr*`/`nmmc*`
+  are aliased onto corr60/mmc60 (`LIVE_SCORE_ALIASES`) — check after the first v6 rounds
+  score.
+- Measured on the template (Numerai's example LightGBM, 2000 trees, colsample 0.1): full
+  258s wall (fit 121s on 683k rows), SELECT CORR 0.0300 / BMC +0.0016, HOLDOUT CORR 0.0184
+  / BMC -0.0026; quick 58s (ratio 4.45, FULL_PER_QUICK 4.4 still holds); live fit 153s on
+  876k rows; live predictions Spearman 0.67 with Numerai's live_example_preds.
+- Every v5.3 genome was archived, not migrated: none of their 780 feature indices, targets
+  or benchmark arithmetic exist in v6.0. The population restarts from the template.
+
+## Float columns and country code (SPLIT_VERSION 7, 2026-11-14)
+
+`SPLIT_VERSION` 6 (2026-11-12) switched X to v6.0's `all` feature set (1017 int8
+features, budget 3600s). Its queue drained on 2026-11-14 with no edge: 68 genomes, best
+t 0.75 against the template, 39/68 ahead. So the 23 columns the int8 cache dropped now
+reach genomes, through `data` rather than X:
+
+- `data["float_X"]` float32 (n, 22), names in `data["float_names"]`: the 15 risk factors
+  `feature_<x>_factor` (adv_20d, beta, book_to_price, dividend_yield, earnings_yield,
+  growth, impact_cost, market_cap, momentum_12w / 26w / 52w / 52w_less_4w, price,
+  value, volatility) and the 7 `feature_<x>_country_ranknorm` technicals (ppo_60d_130d,
+  ppo_60d_90d, rsi_60d / 90d / 130d, trix_60d / 130d). Roughly standardized, NaN kept:
+  1.6% of train cells, 1.0% of validation, far more in 2003 (52w momentum 100%).
+- `data["country"]` int8 (n,), index into `data["country_names"]` (47, from train), -1
+  for missing or unseen.
+- fit() gets them for its training rows. predict() gets the same four keys for the rows
+  it predicts (held-out and live) only if its signature has a `data` parameter
+  (`_call_predict`), so pre-v7 genomes are called exactly as before.
+
+Cache: `numerai_v6_cache.py extras --features all` writes `F.npy` and `country.npy`
+beside `X.npy` in place (7s) and adds `float_features` / `country_names` to the
+manifest. It rechecks every row's era against `era.npy`; a 20k-row sample per split
+matched the raw parquet for X, floats and country. `ready()` refuses a cache without
+them.
+
+Carry: every v6 result except the reference genome's was copied into `results_v7`,
+since no pre-v7 genome can ask for the new data. The reference (89df619abaff075f) was
+re-run, and its v7 prediction_fingerprint had to match v6 exactly. If a future change
+can alter what an existing genome predicts, re-run instead of carrying.
+
+Commits: /opt/tools 3924b21, /opt/master_agent 66f956c, template_repo_numerai b6ff246.
