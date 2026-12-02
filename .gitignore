@@ -9,3 +9,8 @@ env.sh
 example-scripts
 numerai_pkl/
 .numerai_pkl_venv/
+aqua_lp/data/
+aqua_lp/out/*.json
+aqua_lp/out/*.jsonl
+aqua_lp/inout/data/
+aqua_lp/inout/out/

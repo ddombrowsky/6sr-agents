@@ -44,9 +44,87 @@ for arg in "$@"; do
     esac
 done
 
-# Startup kill switch. While this file exists the script does nothing at all --
-# no interpreter probe, no env.sh, no monitor.py -- it just polls for the file's
-# removal, then carries on as normal. That makes it safe to wire emperor.sh in as
+# Domain background jobs, started once at startup -- BEFORE the kill switch below, so
+# they run whether or not the emperor is UNMANAGED.
+#
+# Every domain's data lives in processes monitor.py starts via
+# DOMAIN.ensure_background_jobs() (recorders, the dknfl slate snapshotter and settler,
+# the numerai evaluator...), and those die with the container. Before this hook, a
+# container restarted with UNMANAGED in place came back with none of them, and nothing
+# would ever start them again until someone ran once.sh by hand. `monitor.py
+# --ensure-recorder` is idempotent (a job already alive is left alone) and runs no
+# cycle: no scoring, no culling, no revision, no LLM call.
+#
+# Then `strat_manager.py revive` restarts every strategy recorded as 'running' whose
+# process died with the container (culled 'stopped' ones stay stopped). Without it an
+# UNMANAGED restart brought the daemons back to a population of dead strategies.
+#
+# Skipped, never fatal:
+#   * while $NOJOBS_FILE exists. create.sh touches it beside UNMANAGED for the whole
+#     bootstrap (the container runs with a half-built /opt) and removes it at the end;
+#     an operator can also touch it to keep a container's jobs down across a restart --
+#     e.g. a numerai container, whose evaluator daemon SUBMITS to the live tournament.
+#   * when there is no venv or no env.sh yet (a volume create.sh has not finished).
+#   * when DOMAIN names no domain module (DOMAIN=stable has its own supervisor programs).
+#
+# Before any of that, supervisor programs that were running by choice are restarted. The
+# live programs of the supervisor-only domains (aqua_lp_manager, stable_maker) have
+# autostart=false, so going live stays an explicit `/opt/<domain>.sh start` -- but that
+# also meant a container restart silently left them down for good (aqua_lp's manager sat
+# STOPPED for 16h after the 2026-12-01 restart, recorder up, range unmanaged). The start
+# command now writes $WANTED_DIR/<program> and `stop`/`close-all` remove it, so a program
+# comes back iff it was last started on purpose. A program stopped with a bare
+# `supervisorctl stop` keeps its marker and WILL come back: stop through the script.
+NOJOBS_FILE="${EMPEROR_NOJOBS_FILE:-/opt/emperor.sh.NOJOBS}"
+WANTED_DIR="${EMPEROR_WANTED_DIR:-/opt/supervisor.wanted}"
+start_wanted_programs() {
+    [ -d "$WANTED_DIR" ] || return 0
+    command -v supervisorctl >/dev/null 2>&1 || return 0
+    for marker in "$WANTED_DIR"/*; do
+        [ -f "$marker" ] || continue
+        prog=$(basename "$marker")
+        if supervisorctl status "$prog" 2>&1 | grep -q RUNNING; then
+            echo "[emperor] domain jobs: $prog already running"
+        else
+            echo "[emperor] domain jobs: starting $prog ($marker exists)"
+            supervisorctl start "$prog" \
+                || echo "[emperor] domain jobs: supervisorctl start $prog failed (continuing)"
+        fi
+    done
+}
+start_domain_jobs() {
+    jobs_py=/opt/agents/venv/bin/python
+    if [ -e "$NOJOBS_FILE" ]; then
+        echo "[emperor] domain jobs: skipped ($NOJOBS_FILE exists)"
+        return 0
+    fi
+    start_wanted_programs
+    if [ ! -x "$jobs_py" ] || [ ! -f /opt/env.sh ]; then
+        echo "[emperor] domain jobs: skipped (no $jobs_py or /opt/env.sh yet)"
+        return 0
+    fi
+    (
+        cd /opt || exit 1
+        . ./env.sh
+        dom=${DOMAIN:-sdex}
+        if [ ! -f "/opt/master_agent/domain_${dom}.py" ]; then
+            echo "[emperor] domain jobs: skipped (DOMAIN=$dom names no domain module)"
+            exit 0
+        fi
+        echo "[emperor] domain jobs: ensuring background jobs for DOMAIN=$dom"
+        "$jobs_py" monitor.py --ensure-recorder \
+            || echo "[emperor] domain jobs: monitor.py --ensure-recorder exited $? (continuing)"
+        # After the daemons, so a strategy's first tick finds its data writers up.
+        echo "[emperor] domain jobs: reviving strategies recorded as running"
+        "$jobs_py" /opt/strat_manager.py revive \
+            || echo "[emperor] domain jobs: strat_manager.py revive exited $? (continuing)"
+    ) || echo "[emperor] domain jobs: hook exited $? (continuing)"
+}
+start_domain_jobs
+
+# Startup kill switch. While this file exists the script does nothing else -- no
+# interpreter probe, no env.sh, no monitor.py cycle (only the idempotent domain-jobs hook
+# above has run) -- it just polls for the file's removal, then carries on as normal. That makes it safe to wire emperor.sh in as
 # a new container's startup command while still refining things by hand: create
 # the file first, and enable the system later with a plain `rm` (no restart, no
 # change to the container's command).

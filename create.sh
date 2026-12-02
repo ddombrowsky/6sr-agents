@@ -5,6 +5,8 @@
 #     ./create.sh [--reuse-volume] [--model <nick>] [<domain>]   # domain defaults to sdex
 #     docker start $(cat .containername)
 #
+#     <domain> may also be `stable` or `aqua_lp`, the two standalone live bots (7b).
+#
 # Those two lines are the whole contract. Everything the running system needs -- the
 # populated v/ tree, the venv with `ollama` in it, the three git repos, env.sh with the
 # API key and the DOMAIN selection -- is built here, so that `docker start` brings up a
@@ -128,8 +130,12 @@ DOMAIN_NAME=${DOMAIN_NAME:-sdex}
 # with a self-modifying agent that runs `exec` as root and may edit /opt/tools. The
 # emperor is left permanently inert (v/emperor.sh.UNMANAGED is never removed), and the
 # recorder and bot run as supervisor programs instead. See section 7b.
+#
+# `aqua_lp` is the second standalone bot, built the same way for the same reasons: the
+# AQUA/USDC concentrated-LP measurement (AQUA_LP.md, "Live"), a read-only recorder that
+# autostarts and a manager that holds a real range in the pool and never autostarts.
 STANDALONE=0
-[ "$DOMAIN_NAME" = stable ] && STANDALONE=1
+case "$DOMAIN_NAME" in stable|aqua_lp) STANDALONE=1 ;; esac
 
 cd "$REPO"
 
@@ -146,8 +152,8 @@ cd "$REPO"
 # typo here would otherwise run a container on a model nobody chose. Omitted, nothing
 # is written and the image's default stands, exactly as before this flag existed.
 if [ -n "$MODEL_NICK" ] ; then
-    if [ "$DOMAIN_NAME" = stable ] ; then
-        echo "ERROR: --model means nothing for stable: it runs no LLM" >&2
+    if [ "$DOMAIN_NAME" = stable ] || [ "$DOMAIN_NAME" = aqua_lp ] ; then
+        echo "ERROR: --model means nothing for $DOMAIN_NAME: it runs no LLM" >&2
         exit 1
     fi
     known_nicks=$(sed -n '/^MODEL_NICKNAMES = {/,/^}/s/^ *'"'"'\([a-z0-9_]*\)'"'"':.*/\1/p' \
@@ -292,8 +298,10 @@ if [ -z "$name" ]; then
     exit 1
 fi
 
-if [ "$STANDALONE" -eq 1 ] ; then
+if [ "$DOMAIN_NAME" = stable ] ; then
     echo "mode:      stable (standalone market maker; emperor permanently inert)"
+elif [ "$DOMAIN_NAME" = aqua_lp ] ; then
+    echo "mode:      aqua_lp (standalone concentrated-LP measurement; emperor permanently inert)"
 else
     echo "domain:    $DOMAIN_NAME  (seeds from $TEMPLATE_URL)"
 fi
@@ -316,12 +324,14 @@ trap on_error ERR
 
 # --------------------------------------------------------- 3. lay out the volume
 echo "--- laying out ./v"
-mkdir -p v v/agents v/strategies v/trades v/emperor_logs v/stable
+mkdir -p v v/agents v/strategies v/trades v/emperor_logs v/stable v/aqua_lp
 
 # The kill switch goes in BEFORE the container is ever started, so supervisor's emperor
 # comes up inert and cannot run a cycle against a volume that has no venv, no repos and
 # no env.sh yet. Removed at the very end, after the container is stopped again.
-touch v/emperor.sh.UNMANAGED
+# NOJOBS does the same for emperor.sh's startup domain-jobs hook, which runs even when
+# UNMANAGED: no domain daemon may start against a volume that is still being built.
+touch v/emperor.sh.UNMANAGED v/emperor.sh.NOJOBS
 
 echo "--- ./copy.sh --to"
 ./copy.sh --to
@@ -354,9 +364,9 @@ fi
 if [ "$STANDALONE" -eq 1 ] ; then
     cat >> v/env.sh <<'ENV_EOF'
 
-# DOMAIN=stable names no domain module, on purpose: if v/emperor.sh.UNMANAGED is ever
-# removed from this volume, monitor.py fails at domain.get() instead of running a
-# population against the account the market maker is quoting on.
+# DOMAIN=$DOMAIN_NAME names no domain module, on purpose: if v/emperor.sh.UNMANAGED is
+# ever removed from this volume, monitor.py fails at domain.get() instead of running a
+# population against the account this container's live bot is trading on.
 ENV_EOF
 fi
 if [ -n "$PACING_LINES" ] ; then
@@ -587,6 +597,8 @@ else
         || { echo "ERROR: the image has no 'claudio' stellar identity" >&2 ; false ; }
     echo "    signing identity claudio -> $address"
 
+fi
+if [ "$DOMAIN_NAME" = stable ] ; then
     docker exec -e STABLE_DIR=/tmp/stable-verify "$name" /opt/agents/venv/bin/python -c "
 import sys
 sys.path.insert(0, '/opt/tools')
@@ -632,6 +644,47 @@ redirect_stderr=true
 stopsignal=TERM
 SUPERVISOR_EOF
     echo "    /etc/supervisor/conf.d/stable.conf"
+elif [ "$DOMAIN_NAME" = aqua_lp ] ; then
+    docker exec -e AQUA_LP_DIR=/tmp/aqua_lp-verify "$name" /opt/agents/venv/bin/python -c "
+import sys
+sys.path.insert(0, '/opt/tools')
+import aquarius, aqua_lp_trader, aqua_lp_manager, aqua_lp_recorder
+cfg, reason = aqua_lp_manager.validate_config({})
+sys.exit(reason) if reason else print('    aqua_lp_manager imports; default config is valid')
+"
+
+    # Same shape and the same reasons as stable.conf above: the recorder never signs and
+    # autostarts, because an unrecorded day is unrecoverable; the manager holds a real
+    # range and never autostarts, so going live is always `/opt/aqua_lp.sh start`. A
+    # stopped manager leaves its range in the pool, where it simply stops earning once
+    # the price leaves it.
+    echo "--- supervisor programs for the recorder and the manager"
+    docker exec -i "$name" sh -c 'cat > /etc/supervisor/conf.d/aqua_lp.conf' <<'SUPERVISOR_EOF'
+[program:aqua_lp_recorder]
+command=/opt/agents/venv/bin/python -u /opt/tools/aqua_lp_recorder.py --daemon
+directory=/opt
+autostart=true
+autorestart=true
+startsecs=5
+stdout_logfile=/opt/aqua_lp/aqua_lp_recorder.log
+stdout_logfile_maxbytes=10MB
+stdout_logfile_backups=3
+redirect_stderr=true
+stopsignal=TERM
+
+[program:aqua_lp_manager]
+command=/opt/agents/venv/bin/python -u /opt/tools/aqua_lp_manager.py
+directory=/opt
+autostart=false
+autorestart=true
+startsecs=10
+stdout_logfile=/opt/aqua_lp/aqua_lp_manager.log
+stdout_logfile_maxbytes=10MB
+stdout_logfile_backups=3
+redirect_stderr=true
+stopsignal=TERM
+SUPERVISOR_EOF
+    echo "    /etc/supervisor/conf.d/aqua_lp.conf"
 fi
 
 # --------------------------------------------------------------- 8. leave it stopped
@@ -640,6 +693,16 @@ docker stop "$name" >/dev/null
 trap - ERR
 echo ""
 
+if [ "$DOMAIN_NAME" = aqua_lp ] ; then
+    # v/emperor.sh.UNMANAGED is deliberately left in place, forever, as for stable.
+    echo "$name is ready (aqua_lp measurement; the recorder starts with the container,"
+    echo "the manager does not). Start it, then:"
+    echo "    docker start $name"
+    echo "    docker exec $name /opt/aqua_lp.sh dry-run    # what it would do, submits nothing"
+    echo "    docker exec $name /opt/aqua_lp.sh start      # LIVE from here on"
+    echo "    docker exec $name /opt/aqua_lp.sh report"
+    exit 0
+fi
 if [ "$STANDALONE" -eq 1 ] ; then
     # v/emperor.sh.UNMANAGED is deliberately left in place, forever: this container
     # runs no emperor and no population.
@@ -654,11 +717,12 @@ fi
 
 echo "--- stopped container (the emperor kill switch is removed after the stop, so"
 echo "    it never gets a chance to run a cycle before you ask for one)"
-rm -f v/emperor.sh.UNMANAGED
+rm -f v/emperor.sh.UNMANAGED v/emperor.sh.NOJOBS
 
 echo ""
 echo "$name is ready. Start it with:"
 echo "    docker start $name"
 echo ""
-echo "To bring it up inert instead (emperor does nothing until you 'rm' the file):"
+echo "To bring it up inert instead (emperor runs no cycle until you 'rm' the file;"
+echo "the domain's background jobs still start -- touch v/emperor.sh.NOJOBS to stop that):"
 echo "    touch v/emperor.sh.UNMANAGED && docker start $name"

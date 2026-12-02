@@ -198,6 +198,46 @@ def reconcile_state():
         save_state(state)
     return state
 
+def _is_alive_as(pid, path):
+    """_is_alive, AND the process's command line names this strategy's directory.
+
+    After a container restart PIDs start over from 1, so the pid a strategy was
+    recorded under can now belong to something else entirely -- a domain daemon the
+    emperor's startup hook just spawned, say -- and _is_alive alone would read it as
+    the strategy still running and leave it dead."""
+    if not _is_alive(pid):
+        return False
+    try:
+        cmdline = Path(f'/proc/{pid}/cmdline').read_bytes().decode('utf-8', 'replace')
+    except Exception:
+        return False
+    return str(path) in cmdline
+
+
+def revive_strategies():
+    # Restart every strategy that is recorded as 'running' but whose process is gone --
+    # what a container stop/start leaves behind for the whole population. Called by
+    # emperor.sh's startup hook, which runs even when the emperor is UNMANAGED, because
+    # nothing else restarts them then: monitor.py's keep-alive only runs inside a cycle,
+    # and only for the top KEEP_TOP_N. Strategies marked 'stopped' (culled, or stopped by
+    # hand) are left alone -- reviving those would undo the loop's own decisions.
+    state = load_state()
+    dead = [name for name, info in state.items()
+            if info.get('status') == 'running'
+            and not _is_alive_as(info.get('pid'), info.get('path', name))]
+    if not dead:
+        print('revive: every strategy recorded as running is alive')
+        return []
+    for name in dead:
+        state[name]['pid'] = None
+        state[name]['status'] = 'stopped'
+    save_state(state)
+    for name in dead:
+        start_strategy(name)
+    print(f'revive: restarted {len(dead)} strateg{"y" if len(dead) == 1 else "ies"}')
+    return dead
+
+
 def prune_zombies():
     # A strategy whose clone/revise step got cut short (e.g. monitor.py's whole
     # process group killed mid-cycle by emperor.sh's window timeout while a
@@ -381,6 +421,7 @@ def usage():
     print("  list                       List known strategies and status")
     print("  reconcile                  Fix state entries stuck 'running' with a dead pid")
     print("  prune                      Remove clones that were never successfully started")
+    print("  revive                     Restart strategies recorded as running whose process is gone")
 
 if __name__ == '__main__':
     if len(sys.argv) < 2:
@@ -406,6 +447,8 @@ if __name__ == '__main__':
         reconcile_state()
     elif cmd == 'prune':
         prune_zombies()
+    elif cmd == 'revive':
+        revive_strategies()
     else:
         usage()
         sys.exit(1)
