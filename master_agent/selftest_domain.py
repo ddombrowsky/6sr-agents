@@ -402,8 +402,10 @@ KALSHI = domain.get('kalshi')
 # either (it postdates the pre-refactor monitor.py they pin against), but a domain this
 # file never imports is a domain domain.check() has never been run against.
 DRAFTKINGS = domain.get('draftkings')
+# Same reasoning again for domain_dknfl (DraftKings NFL Classic lineups).
+DKNFL = domain.get('dknfl')
 
-for mod in (SDEX, NULL, FORECAST, MAKER, KALSHI, DRAFTKINGS):
+for mod in (SDEX, NULL, FORECAST, MAKER, KALSHI, DRAFTKINGS, DKNFL):
     problems = domain.check(mod)
     check(f'{mod.NAME} satisfies the contract', not problems, '; '.join(problems))
 
@@ -1496,6 +1498,143 @@ if NE is not None:
         (NE.LIVE_LEDGER_FILE, NE.SUBMISSIONS_DIR, NE.live_scores, NE.weights,
          NE._ledger_cache, NE._paired_series, NE._family_cache) = _ne_saved
         shutil.rmtree(_ne_dir, ignore_errors=True)
+
+# ------------------------------------------------------------------- dknfl (NFL Classic)
+#
+# A weekly sport: a slate is scored days after a lineup is built. The two grace periods
+# must cover a full week of slates, or the rank-cull reaps newcomers on STARTING_SCORE
+# before their first result (and a too-short IDLE_GRACE_S voids RANK_GRACE_S outright).
+check('dknfl RANK_GRACE_S covers a full week of slates',
+      DKNFL.RANK_GRACE_S >= 7 * 86400, DKNFL.RANK_GRACE_S)
+check('dknfl IDLE_GRACE_S covers the longest gap between build windows',
+      DKNFL.IDLE_GRACE_S >= 3 * 86400, DKNFL.IDLE_GRACE_S)
+check('dknfl caps() is None and live execution is refused',
+      DKNFL.caps() is None and DKNFL.can_execute_live('x')[0] is False
+      and DKNFL.live_enabled()[0] is False)
+check('dknfl: no evidence scores the null, and the shrink pulls toward 0.5',
+      DKNFL._shrunk(0.0, None) == DKNFL.NULL_PCT
+      and DKNFL.NULL_PCT < DKNFL._shrunk(1.0, 0.9) < DKNFL._shrunk(10.0, 0.9) < 0.9)
+_smoked = DKNFL.prepare_smoke_config({'name': 'x'}, None)
+check('dknfl prepare_smoke_config forces a build', _smoked.get('force_slate') is True)
+_dkn_dir = Path(tempfile.mkdtemp(prefix='dknfl_selftest_'))
+try:
+    _cfg = _dkn_dir / 'config.json'
+    _cfg.write_text(json.dumps(dict(DKNFL.DEFAULTS, name='x', force_slate=True)))
+    check('dknfl sanitize_config strips force_slate from a live config',
+          DKNFL.sanitize_config(_cfg) and 'force_slate' not in json.loads(_cfg.read_text()))
+    check('dknfl DEFAULTS are sane', DKNFL.config_is_sane(json.loads(_cfg.read_text()),
+                                                          'x', None))
+    _cfg.write_text(json.dumps(dict(DKNFL.DEFAULTS, name='x', qb_stack=3, max_per_team=2,
+                                    upside='lots', recent_n=True)))
+    DKNFL.repair_config(_cfg, 'x', None)
+    check('dknfl repair_config makes an infeasible/garbled config sane',
+          DKNFL.config_is_sane(json.loads(_cfg.read_text()), 'x', None),
+          _cfg.read_text())
+    _ok = True
+    for _ in range(25):
+        DKNFL.seed_config(_cfg, 'x', None)
+        _ok &= DKNFL.config_is_sane(json.loads(_cfg.read_text()), 'x', None)
+        DKNFL.tweak_config(_cfg, _cfg, 'x')
+        _ok &= DKNFL.config_is_sane(json.loads(_cfg.read_text()), 'x', None)
+        DKNFL.inject_experiments(_cfg, None)
+        _ok &= DKNFL.config_is_sane(json.loads(_cfg.read_text()), 'x', None)
+    check('dknfl seed/tweak/inject always yield a sane config', _ok)
+finally:
+    shutil.rmtree(_dkn_dir, ignore_errors=True)
+
+try:
+    sys.path.append('/opt/tools')
+    import dknfl_lineup as _DL
+    import dknfl_book as _DB
+except Exception as _e:
+    _skipped.append(f'dknfl lineup/percentile checks ({_e})')
+else:
+    def _pl(i, pos, team, opp, salary):
+        return {'id': str(i), 'name': f'p{i}', 'pos': pos, 'team': team, 'opp': opp,
+                'salary': salary, 'game_ts': i}
+    _pool = ([_pl(1, 'QB', 'A', 'B', 6000), _pl(2, 'RB', 'A', 'B', 5000),
+              _pl(3, 'RB', 'C', 'D', 5000), _pl(4, 'WR', 'A', 'B', 5000),
+              _pl(5, 'WR', 'C', 'D', 5000), _pl(6, 'WR', 'B', 'A', 5000),
+              _pl(7, 'TE', 'D', 'C', 4000), _pl(8, 'WR', 'D', 'C', 5000),
+              _pl(9, 'DST', 'C', 'D', 3000), _pl(10, 'QB', 'C', 'D', 9000),
+              _pl(11, 'RB', 'B', 'A', 9500)])
+    _legal = ['1', '2', '3', '4', '5', '6', '7', '8', '9']
+    check('dknfl validate accepts a legal lineup', _DL.validate(_legal, _pool)[0],
+          _DL.validate(_legal, _pool)[1])
+    check('dknfl validate rejects two QBs',
+          not _DL.validate(['1', '10', '3', '4', '5', '6', '7', '8', '9'], _pool)[0])
+    check('dknfl validate rejects a lineup over the cap',
+          not _DL.validate(['10', '11', '3', '4', '5', '6', '7', '8', '9'], _pool)[0])
+    check('dknfl validate rejects a duplicate player',
+          not _DL.validate(['1', '2', '2', '4', '5', '6', '7', '8', '9'], _pool)[0])
+    _slots = [s for s, _ in _DL.assign_slots(_legal, _pool)]
+    check('dknfl assign_slots fills DraftKings roster order', tuple(_slots) == _DL.ROSTER_SLOTS,
+          _slots)
+    _opt = _DL.optimize(_pool, {p['id']: float(p['salary']) / 1000 for p in _pool})
+    check('dknfl optimize returns a legal lineup', bool(_opt) and _DL.validate(_opt, _pool)[0],
+          _opt)
+    _res = {'field': [10.0, 20.0, 30.0, 40.0], 'optimal_pts': 100.0}
+    check('dknfl percentile against a real field counts the entries beaten',
+          _DB.percentile(30.0, _res) == (0.625, 'field'), _DB.percentile(30.0, _res))
+    _pm, _src = _DB.percentile(_DB.FIELD_MU * 100.0, {'optimal_pts': 100.0},
+                               (_DB.FIELD_MU, _DB.FIELD_SIGMA, 0))
+    check('dknfl modeled percentile puts the field median at 0.5',
+          _src == 'model' and abs(_pm - 0.5) < 1e-9, (_pm, _src))
+
+    # Rebuilds (dknfl_book "REBUILDS ARE THE OPERATOR'S"): one lineup per slate until the
+    # operator asks, then exactly one replacement, and only the replacement is scored.
+    # Run against scratch dirs so the live ledger and slates are never touched.
+    _rb_dir = Path(tempfile.mkdtemp(prefix='dknfl_rebuild_'))
+    _rb_saved = (_DB.SLATES_DIR, _DB.REBUILDS_DIR, _DB.TRADES_DIR)
+    try:
+        _DB.SLATES_DIR = _rb_dir / 'slates'
+        _DB.REBUILDS_DIR = _rb_dir / 'rebuilds'
+        _DB.TRADES_DIR = _rb_dir / 'trades'
+        _t0 = 1_800_000_000.0
+        _lock = _t0 + 3 * 3600
+        _DB._write_json(_DB.slate_path(1), {'dg': 1, 'label': 't', 'lock_ts': _lock,
+                                            'players': _pool})
+        _r1, _ = _DB.submit_lineup('x', 1, _legal, now=_t0)
+        _r2, _why2 = _DB.submit_lineup('x', 1, _legal, now=_t0 + 1)
+        check('dknfl ledger refuses a second lineup with no rebuild request',
+              _r1 is not None and _r2 is None, _why2)
+        _req, _ = _DB.request_rebuild(1, now=_t0 + 2)
+        check('dknfl a rebuild request supersedes the lineup for main.py but not for display',
+              _req is not None and _DB.lineup_for('x', 1) is None
+              and _DB.lineup_for('x', 1, include_superseded=True) is not None)
+        _r3, _why3 = _DB.submit_lineup('x', 1, _legal, now=_t0 + 3)
+        _r4, _ = _DB.submit_lineup('x', 1, _legal, now=_t0 + 4)
+        check('dknfl ledger takes exactly one replacement per rebuild request',
+              _r3 is not None and _r3.get('replaces') == _t0 and _r4 is None, _why3)
+        check('dknfl only the latest lineup per slate is scored',
+              [r['timestamp'] for r in _DB.lineups('x')] == [_t0 + 3]
+              and _DB.lineup_for('x', 1)['timestamp'] == _t0 + 3)
+        _early, _ = _DB.request_rebuild(1, now=_lock - _DB.BUILD_LEAD_S - 1)
+        _late, _ = _DB.request_rebuild(1, now=_lock - _DB.CUTOFF_S - _DB.REBUILD_MARGIN_S)
+        check('dknfl rebuild refused before the window and too close to lock',
+              _early is None and _late is None)
+
+        # Withdrawn slates (dknfl_book.is_withdrawn): a draft group the lobby stops
+        # listing before lock is dropped from building and scoring, and a bad (empty)
+        # lobby fetch withdraws nothing. (Restoring a slate that comes back happens in
+        # snapshot_slates, which needs the network, so it is not checked here.)
+        _DB._write_json(_DB.slate_path(2), {'dg': 2, 'label': 'u', 'lock_ts': _lock,
+                                            'players': _pool})
+        _lobby = {'DraftGroups': [{'DraftGroupId': 1}]}
+        check('dknfl an empty lobby withdraws nothing',
+              _DB.mark_withdrawn({'DraftGroups': []}, _t0) == [])
+        check('dknfl a draft group missing from the lobby is withdrawn',
+              _DB.mark_withdrawn(_lobby, _t0) == [2]
+              and [s['dg'] for s in _DB.list_slates()] == [1]
+              and [s['dg'] for s in _DB.list_slates(include_withdrawn=True)] == [1, 2])
+        _w, _why_w = _DB.submit_lineup('x', 2, _legal, force=True, now=_t0)
+        check('dknfl ledger refuses a lineup on a withdrawn slate', _w is None, _why_w)
+        check('dknfl a locked slate is never withdrawn',
+              _DB.mark_withdrawn({'DraftGroups': [{'DraftGroupId': 9}]}, _lock + 1) == [])
+
+    finally:
+        _DB.SLATES_DIR, _DB.REBUILDS_DIR, _DB.TRADES_DIR = _rb_saved
+        shutil.rmtree(_rb_dir, ignore_errors=True)
 
 # --------------------------------------------------------------------------------- done
 

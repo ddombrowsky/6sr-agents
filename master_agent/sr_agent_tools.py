@@ -597,6 +597,32 @@ def backtest_draftkings_strategy(strategy_path: str) -> str:
         return f'error: {type(e).__name__}: {e}'
 
 
+def backtest_dknfl_strategy(strategy_path: str) -> str:
+    """Replay a DraftKings NFL Classic strategy over 30 real historical weeks.
+
+    The dknfl analogue of backtest_draftkings_strategy: same lazy import and the same
+    decide_source guard. The measure is each week's lineup points as a fraction of that
+    week's hindsight-optimal lineup; the null is the chalk lineup (best by season-average
+    points, no stacking, no upside).
+    """
+    try:
+        from dknfl_backtest import replay
+        result = replay(str(strategy_path))
+        if isinstance(result, dict) and result.get('decide_source') not in (None, 'main.py:decide'):
+            result['WARNING'] = (
+                f"decide_source is {result.get('decide_source')!r}: the backtester could "
+                f"NOT import decide() from main.py, so every number here describes the "
+                f"chalk fallback lineup, NOT this strategy's code. Fix the structure "
+                f"first: main.py's top level may contain only imports, assignments, defs, "
+                f"the docstring and an `if __name__ == '__main__'` guard, with the logic in "
+                f"a top-level decide(slate, record, state, config). Then re-run this tool "
+                f"and check that decide_source is 'main.py:decide' before trusting any "
+                f"result.")
+        return json.dumps(result)
+    except Exception as e:
+        return f'error: {type(e).__name__}: {e}'
+
+
 def get_tape_stats(hours: int = 24) -> str:
     """Executed-trade statistics for XLM/USDC by size bucket, as JSON.
 
@@ -735,6 +761,7 @@ TOOLS = {
     'get_tape_stats': get_tape_stats,
     'backtest_kalshi_strategy': backtest_kalshi_strategy,
     'backtest_draftkings_strategy': backtest_draftkings_strategy,
+    'backtest_dknfl_strategy': backtest_dknfl_strategy,
     'get_price_history': get_price_history,
     'calculate': calculate,
     'get_current_time': get_current_time,

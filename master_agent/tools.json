@@ -201,6 +201,25 @@
   {
     "type": "function",
     "function": {
+      "name": "backtest_dknfl_strategy",
+      "description": "Replay a DraftKings NFL Classic lineup strategy over 30 real historical DraftKings weeks (2020-2021, weeks 3-17: DraftKings' own salaries and DraftKings' own points) and return trades (weeks with a legal lineup), invalid, decide_source, mean_frac, null_frac, beats_null, weeks_beating_null and best_week_frac. Use it as your fitness check instead of guessing. mean_frac is the strategy's average lineup score as a fraction of each week's hindsight-optimal lineup; null_frac is the same for the chalk lineup (best lineup by season-average points, no stacking, no upside), and beats_null asks whether the strategy beat chalk on average. Each replay week is a whole Thursday-Monday pool with NO Vegas lines, NO injury statuses and NO kickoff times, so logic that depends on those runs on its fallback path here. An illegal lineup or an exception scores the week as zero and is counted in invalid. Always check decide_source first: 'main.py:decide' means your code was replayed; anything else means the backtester could not import decide() from main.py and replayed the chalk fallback, a top-level WARNING key is present, and every other number describes chalk, not your code. Results are cached by a hash of main.py and config.json, so re-running after an edit replays the edit.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "strategy_path": {
+            "type": "string",
+            "description": "Directory of the strategy to test, e.g. /opt/strategies/clone_ab12cd34ef56"
+          }
+        },
+        "required": [
+          "strategy_path"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
       "name": "get_price_history",
       "description": "Return recent XLM/USD closing prices as a JSON list, oldest first, from real exchange candles (Kraken with a Coinbase fallback, cached and shared). Use when you want to look at the actual recent trend, volatility, or price range before choosing thresholds or indicator periods -- not the single spot price. Defaults to 720 hourly closes (~30 days).",
       "parameters": {

@@ -92,13 +92,17 @@ start_wanted_programs() {
         fi
     done
 }
+
+
 start_domain_jobs() {
     jobs_py=/opt/agents/venv/bin/python
     if [ -e "$NOJOBS_FILE" ]; then
         echo "[emperor] domain jobs: skipped ($NOJOBS_FILE exists)"
         return 0
     fi
+
     start_wanted_programs
+
     if [ ! -x "$jobs_py" ] || [ ! -f /opt/env.sh ]; then
         echo "[emperor] domain jobs: skipped (no $jobs_py or /opt/env.sh yet)"
         return 0
