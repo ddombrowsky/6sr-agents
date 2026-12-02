@@ -27,13 +27,21 @@ if supervisorctl status aqua_lp_manager 2>&1 | grep -qi 'no such process\|refuse
     exit 1
 fi
 
+# While this marker exists, emperor.sh's startup hook restarts the manager after a
+# container restart (autostart=false only covers a container that was never started live).
+# start writes it; stop and close-all remove it. Stop through this script, not a bare
+# `supervisorctl stop`, or the manager comes back at the next restart.
+WANTED=/opt/supervisor.wanted/aqua_lp_manager
+
 case "$1" in
     start)
         supervisorctl status aqua_lp_recorder | grep -q RUNNING \
             || supervisorctl start aqua_lp_recorder
+        mkdir -p "$(dirname "$WANTED")" && touch "$WANTED"
         supervisorctl start aqua_lp_manager
         ;;
     stop)
+        rm -f "$WANTED"
         supervisorctl stop aqua_lp_manager
         ;;
     status)
@@ -45,6 +53,7 @@ case "$1" in
         ;;
     close-all)
         # Stopped first so a running pass cannot re-open what this withdraws.
+        rm -f "$WANTED"
         supervisorctl stop aqua_lp_manager
         "$PYTHON" /opt/tools/aqua_lp_manager.py --close-all
         ;;

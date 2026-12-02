@@ -64,6 +64,13 @@ live population with no evolution. `v/emperor.sh.NOJOBS` skips the hook too: `cr
 holds it for the whole bootstrap, and an operator can use it to keep a container's jobs
 down across a restart (numerai's evaluator daemon submits to the live tournament).
 
+The hook also restarts supervisor programs that were running by choice: any
+`/opt/supervisor.wanted/<program>` marker gets `supervisorctl start <program>`.
+`/opt/aqua_lp.sh start` writes the marker for `aqua_lp_manager`; `stop` and `close-all`
+remove it. So a container restart brings the manager back if and only if it was last
+started through the script. A bare `supervisorctl stop` leaves the marker, so the manager
+comes back on the next restart. `NOJOBS` suppresses this too.
+
 `--model <nick>` appends `export MASTER_AGENT_MODEL=<nick>` to `v/env.sh`, which beats
 supervisor's `environment=MASTER_AGENT_MODEL=gpt` for both `emperor-agent.py` and
 `master-agent.py` (both read it, with the same nickname table; `glm` is
@@ -114,7 +121,7 @@ edit `/opt/tools`.
 
 `./create.sh aqua_lp` is the second standalone bot, built the same way: the AQUA/USDC
 concentrated-LP measurement (`AQUA_LP.md`, "Live measurement"). `aqua_lp_recorder`
-autostarts and never signs. `aqua_lp_manager` never autostarts (`/opt/aqua_lp.sh start`)
+autostarts and never signs. `aqua_lp_manager` never autostarts on a fresh container (`/opt/aqua_lp.sh start`; after that the emperor's startup hook restores it across restarts, see above)
 and keeps one range centred on the price, swapping only if `swap` is on in its config. `tools/aqua_lp_trader.py` is
 its money boundary, with its own caps, and the only file that signs. Runtime files live in
 `/opt/aqua_lp/`. Read AQUA_LP.md's correction section first: since the pool's 2026-10-06
