@@ -8,8 +8,9 @@ The game (see master_agent/domain_null.py's docstring for why it is shaped this 
     agrees on which round it is without asking anyone.
   * On its very first run this recorder draws a 256-bit secret from the operating
     system's random source (`secrets`, i.e. os.urandom -- never a fixed seed) and stores
-    it at SECRET_PATH. The flip for round n is bit (n mod 256) of that secret, so the
-    sequence of flips repeats exactly every 256 rounds.
+    it at SECRET_PATH. That secret seeds the generator in null_prng.py, and the flip for
+    round n is the generator's output number (n mod PERIOD). So the sequence of flips
+    repeats exactly every PERIOD rounds: 2880 of them, which is 4 hours.
   * A strategy picks a round's flip (0 or 1) by appending a line to its own activity log,
     /opt/trades/<name>.log, while that round is still open.
   * When a round closes, this recorder FIRST judges every pick made for it, and only THEN
@@ -35,6 +36,7 @@ Usage:
     null_recorder.py --status     # what has been recorded; never prints the secret
 """
 import argparse
+import hashlib
 import json
 import os
 import secrets
@@ -42,8 +44,16 @@ import sys
 import time
 from pathlib import Path
 
+# null_prng.py is deployed beside this file. The self-test loads this module by path, which
+# does not put its directory on sys.path the way running it as a script does.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import null_prng  # noqa: E402
+
 ROUND_S = 5
-PERIOD = 256                 # bits in the secret, and so the length of the cycle
+SECRET_BITS = 256
+PERIOD = 4 * 3600 // ROUND_S # rounds before the flips repeat: 2880, i.e. 4 hours
+MAX_AHEAD = 256              # keep picks for at most this many rounds into the future
+STATUS_PICKS = 360           # judged picks --status summarises: the scoring window
 SETTLE_S = 0.25              # wait this long past a boundary before closing the round
 MAX_BACKFILL = 4096          # after downtime, publish at most this many missed rounds
 KEEP_FLIPS = 8192            # ~11h of flips kept in flips.jsonl
@@ -59,8 +69,15 @@ def current_round(now=None):
     return int((time.time() if now is None else now) // ROUND_S)
 
 
-def flip_for(secret_int, round_no):
-    return (secret_int >> (round_no % PERIOD)) & 1
+def seed_from(secret_int):
+    """The generator takes a 64-bit seed and ignores anything above that, so hash the whole
+    secret down to 64 bits rather than silently using only its low quarter."""
+    digest = hashlib.sha256(secret_int.to_bytes(SECRET_BITS // 8, 'big')).digest()
+    return int.from_bytes(digest[:8], 'big')
+
+
+def flip_for(seed, round_no):
+    return null_prng.below(seed, round_no % PERIOD, 2)
 
 
 def load_or_create_secret(path):
@@ -72,7 +89,7 @@ def load_or_create_secret(path):
     path = Path(path)
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
-        value = secrets.randbits(PERIOD)
+        value = secrets.randbits(SECRET_BITS)
         try:
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         except FileExistsError:
@@ -80,11 +97,11 @@ def load_or_create_secret(path):
         else:
             with os.fdopen(fd, 'w') as f:
                 f.write(f'{value:064x}\n')
-            print(f'[null_recorder] created a new {PERIOD}-bit secret at {path}', flush=True)
+            print(f'[null_recorder] created a new {SECRET_BITS}-bit secret at {path}', flush=True)
     text = path.read_text().strip()
     value = int(text, 16)
-    if len(text) != PERIOD // 4:
-        raise ValueError(f'{path} does not hold a {PERIOD}-bit hex number')
+    if len(text) != SECRET_BITS // 4:
+        raise ValueError(f'{path} does not hold a {SECRET_BITS}-bit hex number')
     return value
 
 
@@ -132,7 +149,7 @@ class Recorder:
         self.base.mkdir(parents=True, exist_ok=True)
         self.judged_dir.mkdir(parents=True, exist_ok=True)
         self.trades.mkdir(parents=True, exist_ok=True)
-        self.secret = load_or_create_secret(secret_path)
+        self.seed = seed_from(load_or_create_secret(secret_path))
 
         last = _last_line(self.flips_path)
         now_round = current_round()
@@ -200,7 +217,7 @@ class Recorder:
         flips = []
         judged = {}
         for round_no in range(self.next_round, last_closed + 1):
-            flip = flip_for(self.secret, round_no)
+            flip = flip_for(self.seed, round_no)
             ts = round((round_no + 1) * ROUND_S, 3)
             for name, picks in self.pending.items():
                 if round_no in picks:
@@ -220,7 +237,7 @@ class Recorder:
         # must not pile up forever.
         for name in list(self.pending):
             picks = self.pending[name]
-            for round_no in [r for r in picks if r > last_closed + PERIOD]:
+            for round_no in [r for r in picks if r > last_closed + MAX_AHEAD]:
                 del picks[round_no]
             if not picks:
                 del self.pending[name]
@@ -266,7 +283,7 @@ def status(base_dir):
     print(f'{count} flips in {flips}; last is round {last.get("round")}, {age:.0f}s ago')
     for path in sorted((base / 'judged').glob('*.jsonl')):
         rows = [json.loads(line) for line in open(path) if line.strip()]
-        recent = rows[-PERIOD:]
+        recent = rows[-STATUS_PICKS:]
         right = sum(1 for r in recent if r.get('correct'))
         print(f'  {path.stem}: {right}/{len(recent)} correct over its last '
               f'{len(recent)} judged picks')
