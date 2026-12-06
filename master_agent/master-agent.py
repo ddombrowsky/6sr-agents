@@ -322,9 +322,15 @@ def _error_body(r: httpx.Response) -> dict:
 def _openai_error(r: httpx.Response) -> ResponseError:
     err = _error_body(r)
     text, code = err.get('message') or r.reason_phrase, err.get('code', '')
-    # run_turn's truncation branch keys on Ollama's wording; give it that.
+    # run_turn's truncation branch keys on Ollama's wording; give it that. Groq's 413 (one
+    # request over the per-minute token limit) states the overshoot -- "Limit 8000,
+    # Requested 9077" -- so pass it on in the form _OVERFLOW_RE reads, and only as many
+    # old messages are dropped as the overshoot needs instead of half of them.
     if code == 'context_length_exceeded' or r.status_code == 413:
         text = f'prompt too long: {text}'
+        m = re.search(r'Limit (\d+), Requested (\d+)', text)
+        if m and int(m.group(2)) > int(m.group(1)):
+            text += f' (exceeded max context length by {int(m.group(2)) - int(m.group(1))} tokens)'
     return ResponseError(text, r.status_code)
 
 
@@ -390,10 +396,16 @@ def _chat_openai(messages: list, tools: list) -> dict:
             # request only, not to `messages`, so it never reaches the saved history.
             # Each retry is a full request against the daily token budget, hence the
             # default of 1.
-            tool_failures += 1
             err = _error_body(r)
             reason = err.get('message', 'invalid tool call')
             failed = str(err.get('failed_generation') or '')
+            repaired = _repair_tool_call(failed) if failed else None
+            if repaired:
+                print(f'[warning] model produced an invalid tool call ({reason}); '
+                      f'repaired it locally as {repaired["name"]}(...) instead of resampling')
+                return {'message': {'role': 'assistant', 'content': '',
+                                    'tool_calls': [{'function': repaired}]}}
+            tool_failures += 1
             print(f'[warning] model produced an invalid tool call ({reason}); '
                   f'retrying ({tool_failures}/{TOOL_USE_MAX_RETRIES})...')
             print(f'[warning] rejected generation: {failed[:2000] or "(none returned)"}')
@@ -412,16 +424,83 @@ def _chat_openai(messages: list, tools: list) -> dict:
         return {'message': _from_openai(r.json())}
 
 
+def _repair_tool_call(failed: str):
+    """Recover the tool call from a generation Groq refused as invalid JSON, or None.
+
+    The failure seen on 2026-12-06 (6 of 7 rejected generations) is one habit: gpt-oss
+    writes exec's `cmd` as a string, then closes it with the `]` of the argv array it was
+    trained to send -- `{"cmd": "bash -lc \\"...PY\\""]"}`. Everything before the stray
+    bracket is the intended call. So: parse the arguments object, and where parsing stops
+    on stray closing punctuation, close the object there. Whatever the repaired call does
+    wrong (an unclosed shell quote, say) comes back to the model as an ordinary tool error,
+    which costs nothing against the token budget; resampling costs a whole request.
+    """
+    name = re.search(r'"name"\s*:\s*"([^"]+)"', failed)
+    at = re.search(r'"arguments"\s*:\s*', failed)
+    if not name or not at:
+        return None
+    name = name.group(1).split('.')[-1]          # 'functions.exec' -> 'exec'
+    if name not in TOOLS:
+        return None
+    text = failed[at.end():]
+    if not text.startswith('{'):
+        return None
+    for _ in range(4):
+        try:
+            args, _end = json.JSONDecoder().raw_decode(text)   # trailing junk ignored
+            return {'name': name, 'arguments': args} if isinstance(args, dict) else None
+        except json.JSONDecodeError as e:
+            if e.pos >= len(text) or text[e.pos] not in ']}"':
+                return None
+            try:
+                args = json.loads(text[:e.pos] + '}')
+                return {'name': name, 'arguments': args} if isinstance(args, dict) else None
+            except json.JSONDecodeError:
+                text = text[:e.pos] + text[e.pos + 1:]
+    return None
+
+
 def _is_tool_use_failure(r: httpx.Response) -> bool:
     err = _error_body(r)
     message = str(err.get('message', '')).lower()
     return err.get('code') == 'tool_use_failed' or 'tool call' in message
 
 
+# Tool parameters whose schema type is narrower than what the implementation accepts.
+# Ollama never enforced a schema, so this never mattered; Groq validates every generated
+# call and rejects the mismatch. gpt-oss is trained on the codex shell tool, whose command
+# is an argv list, and sends exec(cmd=["bash", "-lc", "..."]) -- which sr_agent_tools.exec
+# has accepted since 2026-08-23, but which tools.json types as a string. On 2026-12-06 that
+# rejection was the most common way a Groq revision died, and the retry it prompted came
+# back as broken JSON trying to convert the list. Widened on the wire only, so the schema
+# the Ollama models are prompted with is unchanged.
+_OPENAI_PARAM_OVERRIDES = {
+    ('exec', 'cmd'): {'anyOf': [{'type': 'string'},
+                                {'type': 'array', 'items': {'type': 'string'}}]},
+}
+
+
+def _openai_tools(tools: list) -> list:
+    out = []
+    for tool in tools:
+        fn = tool.get('function', {})
+        props = fn.get('parameters', {}).get('properties', {})
+        hits = [(p, o) for (n, p), o in _OPENAI_PARAM_OVERRIDES.items()
+                if n == fn.get('name') and p in props]
+        if hits:
+            tool = json.loads(json.dumps(tool))
+            props = tool['function']['parameters']['properties']
+            for p, override in hits:
+                desc = props[p].get('description')
+                props[p] = dict(override, **({'description': desc} if desc else {}))
+        out.append(tool)
+    return out
+
+
 def _chat(messages: list) -> dict:
     """One model completion, on whichever backend LLM_BASE_URL selects."""
     if LLM_BASE_URL:
-        return _chat_openai(messages, TOOL_SCHEMAS)
+        return _chat_openai(messages, _openai_tools(TOOL_SCHEMAS))
     return client.chat(MODEL, messages=messages, tools=TOOL_SCHEMAS, think=_should_think())
 
 TOOLS = sr_agent_tools.TOOLS
