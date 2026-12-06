@@ -222,7 +222,11 @@ RATE_LIMIT_MAX_RETRIES = int(os.environ.get('RATE_LIMIT_MAX_RETRIES', '6'))
 RATE_LIMIT_MAX_WAIT_S = float(os.environ.get('RATE_LIMIT_MAX_WAIT_S', '120'))
 # How many times one completion is resampled after the server rejects the model's own tool
 # call (see _chat_openai).
-TOOL_USE_MAX_RETRIES = int(os.environ.get('TOOL_USE_MAX_RETRIES', '3'))
+TOOL_USE_MAX_RETRIES = int(os.environ.get('TOOL_USE_MAX_RETRIES', '1'))
+# Models to continue on, in order, once a model's per-day token budget is spent. Comma-
+# separated raw model ids, e.g. openai/gpt-oss-20b,qwen/qwen3.8-27b. Empty: no fallback.
+LLM_FALLBACK_MODELS = [m.strip() for m in os.environ.get('LLM_FALLBACK_MODELS', '').split(',') if m.strip()]
+_EXHAUSTED_MODELS = set()
 
 
 # Longest tool result sent to the OpenAI-compatible backend, in characters (~4 per token).
@@ -339,23 +343,43 @@ def _retry_after(r: httpx.Response) -> float:
     return 20.0
 
 
+def _is_daily_limit(r: httpx.Response) -> bool:
+    """A 429 that waiting a minute or two will not clear: a per-day budget."""
+    message = str(_error_body(r).get('message', '')).lower()
+    return 'per day' in message or _retry_after(r) > RATE_LIMIT_MAX_WAIT_S
+
+
 def _chat_openai(messages: list, tools: list) -> dict:
-    payload = {'model': MODEL, 'messages': _to_openai(messages), 'tools': tools}
+    global MODEL
+    base = _to_openai(messages)
+    payload = {'model': MODEL, 'messages': base, 'tools': tools}
     effort = os.environ.get('LLM_REASONING_EFFORT', '').strip()
     if effort:
         payload['reasoning_effort'] = effort
     headers = {'Authorization': 'Bearer ' + _LLM_API_KEY}
-    base, tool_failures = payload['messages'], 0
-    for attempt in range(RATE_LIMIT_MAX_RETRIES + TOOL_USE_MAX_RETRIES + 1):
+    rate_waits = tool_failures = 0
+    while True:
+        payload['model'] = MODEL
         r = httpx.post(f'{LLM_BASE_URL}/chat/completions', json=payload,
                        headers=headers, timeout=httpx.Timeout(LLM_TIMEOUT_S, connect=30.0))
-        if r.status_code == 429:
+        if r.status_code == 429 and _is_daily_limit(r):
+            # Each model is metered separately (Groq free tier: 200K tokens/day for
+            # gpt-oss-120b, independent of gpt-oss-20b's), so a spent model is skipped for
+            # the rest of this process and the turn continues on the next one in
+            # LLM_FALLBACK_MODELS. With none left this is the quota error run_turn reports.
+            _EXHAUSTED_MODELS.add(MODEL)
+            nxt = next((m for m in [MODEL] + LLM_FALLBACK_MODELS if m not in _EXHAUSTED_MODELS), None)
+            if nxt is None:
+                raise _openai_error(r)
+            print(f'[warning] {MODEL} is out of its daily token budget; switching to {nxt}')
+            MODEL, rate_waits = nxt, 0
+            continue
+        if r.status_code == 429 and rate_waits < RATE_LIMIT_MAX_RETRIES:
+            rate_waits += 1
             wait = _retry_after(r)
-            if wait <= RATE_LIMIT_MAX_WAIT_S and attempt - tool_failures < RATE_LIMIT_MAX_RETRIES:
-                print(f'[warning] rate limited; waiting {wait:.0f}s '
-                      f'({attempt - tool_failures + 1}/{RATE_LIMIT_MAX_RETRIES})...')
-                time.sleep(wait + 1)
-                continue
+            print(f'[warning] rate limited; waiting {wait:.0f}s ({rate_waits}/{RATE_LIMIT_MAX_RETRIES})...')
+            time.sleep(wait + 1)
+            continue
         if r.status_code == 400 and tool_failures < TOOL_USE_MAX_RETRIES and _is_tool_use_failure(r):
             # The request was fine; the model's reply was not. Groq validates each
             # generated tool call against its schema and returns 400 instead of passing on
@@ -364,22 +388,28 @@ def _chat_openai(messages: list, tools: list) -> dict:
             # answers it with an error, which the model then fixes. Do the equivalent:
             # resample with the rejection shown to the model. The note is added to this
             # request only, not to `messages`, so it never reaches the saved history.
+            # Each retry is a full request against the daily token budget, hence the
+            # default of 1.
             tool_failures += 1
             err = _error_body(r)
             reason = err.get('message', 'invalid tool call')
+            failed = str(err.get('failed_generation') or '')
             print(f'[warning] model produced an invalid tool call ({reason}); '
                   f'retrying ({tool_failures}/{TOOL_USE_MAX_RETRIES})...')
+            print(f'[warning] rejected generation: {failed[:2000] or "(none returned)"}')
             payload['messages'] = base + [{'role': 'user', 'content': (
                 f'Your previous reply was rejected and not executed: {reason}. '
-                + (f'It was: {str(err["failed_generation"])[:1000]} ' if err.get('failed_generation') else '')
+                + (f'It was: {failed[:1000]} ' if failed else '')
                 + 'Make the tool call again, with arguments that are a valid JSON object '
                   'matching the tool\'s parameter schema exactly (each argument of the '
                   'type the schema gives, e.g. a string where it says string).')}]
             continue
         if r.status_code != 200:
+            if _is_tool_use_failure(r):
+                print(f'[warning] rejected generation: '
+                      f'{str(_error_body(r).get("failed_generation") or "(none returned)")[:2000]}')
             raise _openai_error(r)
         return {'message': _from_openai(r.json())}
-    raise _openai_error(r)
 
 
 def _is_tool_use_failure(r: httpx.Response) -> bool:
