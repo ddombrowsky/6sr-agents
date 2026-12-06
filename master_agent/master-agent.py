@@ -36,10 +36,33 @@ MODEL_NICKNAMES = {
     'buck': 'wonderful_buck_321/sixsr',
     'granite': 'granite4.1:8b',
 }
+# Which wire protocol the model is reached over. Unset LLM_BASE_URL (the default) means
+# Ollama's native /api/chat on the host, exactly as before. Set it to an OpenAI-compatible
+# base URL (https://api.groq.com/openai/v1) to POST /chat/completions there instead, with
+# LLM_API_KEY as the bearer token. Both protocols are spoken by _chat() below; the rest of
+# this file only ever sees Ollama-shaped messages.
+LLM_BASE_URL = os.environ.get('LLM_BASE_URL', '').strip().rstrip('/')
+
+# The same nicknames, on the OpenAI-compatible backend. A separate table because supervisor
+# pins MASTER_AGENT_MODEL=gpt for every container: with LLM_BASE_URL set, 'gpt' must still
+# name a model that backend serves. These ids are Groq's (checked against its /models
+# 2026-12-06). LLM_MODEL, a raw model id, beats both tables on either backend.
+OPENAI_MODEL_NICKNAMES = {
+    'gpt': 'openai/gpt-oss-120b',
+    'gpt20': 'openai/gpt-oss-20b',
+    'qwen': 'qwen/qwen3.8-27b',
+}
+
+
+def _nicknames() -> dict:
+    return OPENAI_MODEL_NICKNAMES if LLM_BASE_URL else MODEL_NICKNAMES
+
+
 # Pick the model with the MASTER_AGENT_MODEL env var (a nickname above) rather than
 # editing this literal: successive emperor passes kept flipping it between 'gpt' and
 # 'qwen' and overwriting each other's choice. 'gpt' is the current deliberate default.
-MODEL = MODEL_NICKNAMES.get(os.environ.get('MASTER_AGENT_MODEL', 'gpt'), MODEL_NICKNAMES['gpt'])
+MODEL = (os.environ.get('LLM_MODEL', '').strip()
+         or _nicknames().get(os.environ.get('MASTER_AGENT_MODEL', 'gpt'), _nicknames()['gpt']))
 
 
 def _is_cloud_model(model: str) -> bool:
@@ -152,7 +175,11 @@ STANDARD_CONFIG_KEYS = frozenset((
 ))
 
 _API_KEY = os.environ.get('OLLAMA_API_KEY')
-if not _API_KEY:
+_LLM_API_KEY = os.environ.get('LLM_API_KEY')
+if LLM_BASE_URL and not _LLM_API_KEY:
+    sys.exit(f'[error: LLM_BASE_URL is set ({LLM_BASE_URL}) but LLM_API_KEY is not -- '
+             'set both in /opt/env.sh, or unset LLM_BASE_URL to use Ollama]')
+if not _API_KEY and not LLM_BASE_URL:
     # Previously this line was `'Bearer ' + os.environ.get('OLLAMA_API_KEY')`, which
     # raised `TypeError: can only concatenate str (not "NoneType") to str` at import --
     # before argument parsing, before any error handling, and with a traceback that named
@@ -162,10 +189,157 @@ if not _API_KEY:
     sys.exit('[error: OLLAMA_API_KEY is not set -- source /opt/env.sh before running '
              'monitor.py or master-agent.py; every revision will fail without it]')
 
-client = Client(
+client = None if LLM_BASE_URL else Client(
     host="http://172.17.0.1:11434",
     headers={'Authorization': 'Bearer ' + _API_KEY}
 )
+
+# --- OpenAI-compatible backend (LLM_BASE_URL) -----------------------------------------
+#
+# run_turn, dispatch, the revision history files and every error branch were written
+# against Ollama's message shape, and the histories on disk are in it. So that shape stays
+# the internal one, and _to_openai/_from_openai translate at the wire:
+#   * Ollama tool calls carry no id; OpenAI requires one, matched by each tool result's
+#     tool_call_id. Ids are assigned positionally on every request (a tool result answers
+#     the next unanswered call before it), which also covers histories saved before this
+#     backend existed.
+#   * Ollama tolerates a tool result with no call before it; OpenAI rejects the request.
+#     _save_revision_history's last-5-messages cap and _truncate_messages both produce
+#     them, so an orphaned result is resent as a user message, and a call left with no
+#     result gets a stub one.
+#   * `thinking` is refused as an unknown property (Groq, 2026-12-06); it goes out as
+#     `reasoning`, which is the field the same API returns it in.
+#   * Errors are re-raised as ollama.ResponseError with the status code, so run_turn's
+#     existing branches (truncate, quota, 5xx retry) handle both backends.
+
+# Seconds; made into an httpx.Timeout per call, not here -- selftest_domain loads this file
+# with a stub httpx that has no Timeout.
+LLM_TIMEOUT_S = float(os.environ.get('LLM_TIMEOUT_S', '600'))
+# A per-minute rate limit (Groq's 429) clears on its own within seconds, unlike Ollama
+# cloud's weekly quota. Wait it out up to this many times, unless the server asks for
+# longer than RATE_LIMIT_MAX_WAIT_S -- a per-day limit -- which is reported as exhausted.
+RATE_LIMIT_MAX_RETRIES = int(os.environ.get('RATE_LIMIT_MAX_RETRIES', '6'))
+RATE_LIMIT_MAX_WAIT_S = float(os.environ.get('RATE_LIMIT_MAX_WAIT_S', '120'))
+
+
+def _to_openai(messages: list) -> list:
+    out, pending = [], []          # pending: ids of calls not yet answered, in order
+    def flush():
+        for call_id in pending:
+            out.append({'role': 'tool', 'tool_call_id': call_id,
+                        'content': 'error: no result was recorded for this call'})
+        pending.clear()
+    for n, msg in enumerate(messages):
+        role = msg.get('role')
+        if role == 'tool':
+            if pending:
+                out.append({'role': 'tool', 'tool_call_id': pending.pop(0),
+                            'content': str(msg.get('content') or '')})
+            else:
+                out.append({'role': 'user', 'content':
+                            f'[result of an earlier {msg.get("name") or "tool"} call]\n'
+                            f'{msg.get("content") or ""}'})
+            continue
+        flush()
+        if role == 'assistant':
+            m = {'role': 'assistant', 'content': msg.get('content') or ''}
+            if msg.get('thinking'):
+                m['reasoning'] = msg['thinking']
+            calls = []
+            for j, call in enumerate(msg.get('tool_calls') or []):
+                fn = call.get('function', {})
+                args = fn.get('arguments', {})
+                call_id = f'call_{n}_{j}'
+                calls.append({'id': call_id, 'type': 'function', 'function': {
+                    'name': fn.get('name', ''),
+                    'arguments': args if isinstance(args, str) else json.dumps(args)}})
+                pending.append(call_id)
+            if calls:
+                m['tool_calls'] = calls
+            out.append(m)
+        else:
+            out.append({'role': role, 'content': str(msg.get('content') or '')})
+    flush()
+    return out
+
+
+def _from_openai(body: dict) -> dict:
+    """The first choice's message, in the shape client.chat()['message'] has."""
+    msg = body['choices'][0]['message']
+    out = {'role': 'assistant', 'content': msg.get('content') or ''}
+    reasoning = msg.get('reasoning') or msg.get('reasoning_content')
+    if reasoning:
+        out['thinking'] = reasoning
+    calls = []
+    for call in msg.get('tool_calls') or []:
+        fn = call.get('function', {})
+        args = fn.get('arguments') or '{}'
+        try:
+            args = json.loads(args) if isinstance(args, str) else args
+        except json.JSONDecodeError:
+            pass                    # dispatch() turns an unparseable string into {}
+        calls.append({'function': {'name': fn.get('name', ''), 'arguments': args}})
+    if calls:
+        out['tool_calls'] = calls
+    return out
+
+
+def _openai_error(r: httpx.Response) -> ResponseError:
+    try:
+        err = r.json().get('error') or {}
+        text = err.get('message') if isinstance(err, dict) else str(err)
+        code = err.get('code', '') if isinstance(err, dict) else ''
+    except Exception:
+        text, code = r.text[:500], ''
+    text = text or r.reason_phrase
+    # run_turn's truncation branch keys on Ollama's wording; give it that.
+    if code == 'context_length_exceeded' or r.status_code == 413:
+        text = f'prompt too long: {text}'
+    return ResponseError(text, r.status_code)
+
+
+def _retry_after(r: httpx.Response) -> float:
+    for header in ('retry-after', 'x-ratelimit-reset-tokens', 'x-ratelimit-reset-requests'):
+        value = r.headers.get(header)
+        if not value:
+            continue
+        try:
+            return float(value)
+        except ValueError:          # Groq's reset headers look like '1m26.4s' or '4.455s'
+            m = re.fullmatch(r'(?:(\d+)h)?(?:(\d+)m)?(?:([\d.]+)s)?', value)
+            if m and any(m.groups()):
+                h, mi, s = m.groups()
+                return int(h or 0) * 3600 + int(mi or 0) * 60 + float(s or 0)
+    return 20.0
+
+
+def _chat_openai(messages: list, tools: list) -> dict:
+    payload = {'model': MODEL, 'messages': _to_openai(messages), 'tools': tools}
+    effort = os.environ.get('LLM_REASONING_EFFORT', '').strip()
+    if effort:
+        payload['reasoning_effort'] = effort
+    headers = {'Authorization': 'Bearer ' + _LLM_API_KEY}
+    for attempt in range(RATE_LIMIT_MAX_RETRIES + 1):
+        r = httpx.post(f'{LLM_BASE_URL}/chat/completions', json=payload,
+                       headers=headers, timeout=httpx.Timeout(LLM_TIMEOUT_S, connect=30.0))
+        if r.status_code == 429:
+            wait = _retry_after(r)
+            if wait <= RATE_LIMIT_MAX_WAIT_S and attempt < RATE_LIMIT_MAX_RETRIES:
+                print(f'[warning] rate limited; waiting {wait:.0f}s '
+                      f'({attempt + 1}/{RATE_LIMIT_MAX_RETRIES})...')
+                time.sleep(wait + 1)
+                continue
+        if r.status_code != 200:
+            raise _openai_error(r)
+        return {'message': _from_openai(r.json())}
+    raise _openai_error(r)
+
+
+def _chat(messages: list) -> dict:
+    """One model completion, on whichever backend LLM_BASE_URL selects."""
+    if LLM_BASE_URL:
+        return _chat_openai(messages, TOOL_SCHEMAS)
+    return client.chat(MODEL, messages=messages, tools=TOOL_SCHEMAS, think=_should_think())
 
 TOOLS = sr_agent_tools.TOOLS
 
@@ -384,12 +558,17 @@ def run_turn(messages: list) -> str:
         print('...')
         print(f'[info] estimated context size: ~{_estimate_context_tokens(messages)} tokens')
         try:
-            response = client.chat(MODEL, messages=messages, tools=TOOL_SCHEMAS, think=_should_think())
+            response = _chat(messages)
         except ResponseError as e:
             error_text = str(e)
             if 'prompt too long' in error_text.lower() and _truncate_messages(messages, error_text):
                 server_error_retries = 0
                 continue
+            if 'prompt too long' in error_text.lower():
+                # Nothing left to drop (or, on Groq, one request is over the per-minute
+                # token limit). Report it the way monitor.py's fallback expects.
+                print(f'[warning] prompt too long and cannot be shortened: {error_text}')
+                return f'[error: prompt too long for the model ({error_text})]'
             if e.status_code == 429:
                 # Ollama cloud's weekly quota. Nothing to retry against -- it resets on
                 # its own schedule. monitor.py already falls back to a random tweak when
@@ -462,12 +641,12 @@ def _handle_model_command(user_input: str) -> bool:
     if not parts or parts[0] != '/model':
         return False
     if len(parts) != 2:
-        print(f'usage: /model <nickname>  (available: {", ".join(MODEL_NICKNAMES)})')
+        print(f'usage: /model <nickname>  (available: {", ".join(_nicknames())})')
         return True
     nickname = parts[1]
-    model = MODEL_NICKNAMES.get(nickname)
+    model = _nicknames().get(nickname)
     if model is None:
-        print(f'[error] unknown model nickname {nickname!r} (available: {", ".join(MODEL_NICKNAMES)})')
+        print(f'[error] unknown model nickname {nickname!r} (available: {", ".join(_nicknames())})')
         return True
     MODEL = model
     print(f'[info] switched model to {nickname!r} ({MODEL})')

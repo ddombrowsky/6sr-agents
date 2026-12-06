@@ -83,7 +83,8 @@ def drop():
     os.setgroups([])
     os.setresgid(UID, UID, UID)
     os.setresuid(UID, UID, UID)
-    for k in [k for k in os.environ if _SECRET_ENV.search(k) and k != 'OLLAMA_API_KEY']:
+    for k in [k for k in os.environ
+              if _SECRET_ENV.search(k) and k not in ('OLLAMA_API_KEY', 'LLM_API_KEY')]:
         del os.environ[k]       # the revision model needs its own key and no other
     os.environ.update(HOME=f'/home/{USER}', USER=USER, LOGNAME=USER,
                       GIT_CONFIG_GLOBAL=str(GITCONFIG))
