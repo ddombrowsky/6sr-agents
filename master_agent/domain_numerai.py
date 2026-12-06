@@ -64,6 +64,7 @@ from pathlib import Path
 import domain
 
 NAME = 'numerai'
+ROOT_JOBS = True        # the evaluator holds the API key and held-out targets; see loop_user.py
 
 # Read by create.sh out of this file's source with a regex: keep the literal on this line.
 TEMPLATE_REPO = os.environ.get('NUMERAI_TEMPLATE_REPO', 'file:///opt/template_repo_numerai')
@@ -963,7 +964,6 @@ def _pid_alive():
         return False
     try:
         pid = int(eng.PID_FILE.read_text().strip())
-        os.kill(pid, 0)
         return 'numerai_engine' in Path(f'/proc/{pid}/cmdline').read_bytes().decode(
             'utf-8', 'replace')
     except Exception:

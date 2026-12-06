@@ -5,7 +5,7 @@
 # Runs forever by default, repeating this cycle:
 # 1. Run monitor.py for a bounded window (EMPEROR_RUN_HOURS, default 12h, set
 #    per-domain via env.sh -- 5m for DOMAIN=null), capturing its log,
-#    then ask it to stop by touching /opt/.monitor.py.exit (it exits at its
+#    then ask it to stop by touching /opt/run/.monitor.py.exit (it exits at its
 #    next cycle-boundary sleep); TERM its process group only if that is still
 #    not enough after another full window.
 # 2. Feed that log plus the current SYSTEM_STATE.md to the
@@ -198,8 +198,8 @@ LOG_DIR=/opt/emperor_logs
 LOG_RETENTION_CYCLES=${EMPEROR_LOG_RETENTION:-48}
 # Cooperative stop request read by monitor.py at every cycle-boundary sleep
 # (see EXIT_FILE / sleep_or_exit there). Must match that path.
-MONITOR_EXIT_FILE=/opt/.monitor.py.exit
-mkdir -p "$LOG_DIR"
+MONITOR_EXIT_FILE=/opt/run/.monitor.py.exit
+mkdir -p "$LOG_DIR" /opt/run
 
 # Converts a timeout(1)/sleep(1)-style duration ("2.5h", "90m", "45s", or a
 # bare number meaning seconds) into a plain integer number of seconds.
@@ -222,7 +222,7 @@ duration_to_seconds() {
 prune_logs() {
     for pattern in "monitor_*.log" "agent_*.log" "prompt_*.txt" "rev_*.log"; do
         # shellcheck disable=SC2086
-        ls -1t "$LOG_DIR"/$pattern 2>/dev/null | tail -n +$((LOG_RETENTION_CYCLES + 1)) | while read -r f; do
+        ls -1t "$LOG_DIR"/$pattern /opt/run/$pattern 2>/dev/null | tail -n +$((LOG_RETENTION_CYCLES + 1)) | while read -r f; do
             rm -f "$f"
         done
     done
@@ -264,7 +264,7 @@ ast.parse(open(sys.argv[1]).read())" "$path" 2>>"$AGENT_LOG"; then
 #
 # Both are no-ops on a healthy cycle, which has already burned the whole $RUN_HOURS
 # window by the time it reaches the delay. They only bind when monitor.py exits almost
-# immediately -- which it does, in well under a second, whenever /opt/.monitor.lock is
+# immediately -- which it does, in well under a second, whenever /opt/run/.monitor.lock is
 # already held by a live monitor.py.
 #
 # That is not hypothetical. On 2026-08-20 monitor.py was still running from a previous
@@ -320,7 +320,7 @@ while true; do
     (
         sleep "$RUN_SECONDS"
         echo "[emperor] window expired; requesting cooperative exit via $MONITOR_EXIT_FILE"
-        : > "$MONITOR_EXIT_FILE"
+        touch "$MONITOR_EXIT_FILE"
         sleep "$RUN_SECONDS"
         echo "[emperor] WARNING: monitor.py still running ${RUN_SECONDS}s after $MONITOR_EXIT_FILE was placed; killing its process group" >&2
         kill -TERM -"$MONITOR_PID" 2>/dev/null
@@ -341,7 +341,7 @@ while true; do
     # SyntaxError from a bad self-edit in a previous cycle) rather than
     # having genuinely finished early.
     if [ "$MONITOR_ELAPSED" -lt $((RUN_SECONDS / 10)) ]; then
-        echo "[emperor] WARNING: monitor.py exited after only ${MONITOR_ELAPSED}s (window was ${RUN_SECONDS}s) -- possible crash-on-startup or a held /opt/.monitor.lock, check $MONITOR_LOG" >&2
+        echo "[emperor] WARNING: monitor.py exited after only ${MONITOR_ELAPSED}s (window was ${RUN_SECONDS}s) -- possible crash-on-startup or a held /opt/run/.monitor.lock, check $MONITOR_LOG" >&2
         # Consecutive short cycles double the wait, so a dependency that stays stuck for
         # hours costs a handful of cycles rather than thousands.
         if [ "$BACKOFF" -eq 0 ]; then

@@ -53,8 +53,10 @@ _TIMEOUT = 15
 _TOML_TIMEOUT = 10
 _TOML_MAX_BYTES = 500_000
 
-_UNIVERSE_CACHE = Path(__file__).resolve().parent / '.asset_universe_cache.json'
-_VERIFY_CACHE = Path(__file__).resolve().parent / '.asset_verify_cache.json'
+import loop_cache
+
+_UNIVERSE_CACHE = loop_cache.DIR / '.asset_universe_cache.json'
+_VERIFY_CACHE = loop_cache.DIR / '.asset_verify_cache.json'
 _UNIVERSE_TTL = 6 * 3600
 _VERIFY_TTL = 3600
 

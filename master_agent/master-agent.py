@@ -12,6 +12,7 @@ import httpx
 from ollama import Client, ResponseError
 
 import domain
+import loop_user
 import sr_agent_tools
 
 # Which game this process is revising strategies for, and every number about it that the
@@ -31,7 +32,7 @@ MODEL_NICKNAMES = {
     'gpt': 'gpt-oss:120b-cloud',
     'glm': 'glm-5.3-flash:cloud',
     'kimi': 'kimi-k3:cloud',
-    'qwen': 'qwen3.5',
+    'qwen': 'qwen3.5:9b',
     'buck': 'wonderful_buck_321/sixsr',
     'granite': 'granite4.1:8b',
 }
@@ -1186,11 +1187,10 @@ def _build_kalshi_revision_system_prompt():
 # be evaluated unless null is the domain actually selected.
 #
 # Deliberately the shortest of the five. This domain is a test harness for the loop
-# itself -- one structural fact about the coin to discover, and a rule that is perfect
-# once it is found -- and padding the prompt out to sdex length would only give the model
-# more surface to invent requirements from. It does NOT state the period: finding it from
-# the published flips is the revision's job, and saying it here would make every
-# revision identical.
+# itself, and padding the prompt out to sdex length would only give the model more surface
+# to invent requirements from. It says nothing about how the flips are generated: only
+# null_recorder.py knows that, and working it out from the published flips is the
+# revision's job.
 def _build_null_revision_system_prompt():
     return (
     'You are the strategy-revision agent for an evolutionary system running the NULL '
@@ -1215,13 +1215,13 @@ def _build_null_revision_system_prompt():
     'makes for a round counts.\n\n'
     f'{_FACTS["flips_path"]} is public, and reading it is the point: it is the only '
     'information about the coin a strategy has, and main.py already hands it to decide() '
-    'as {round: flip}. The flips are not independent coin tosses. Work out from the '
-    'published history how they are generated, and pick accordingly. The template rule '
+    'as {round: flip}. Work out from the published history how the flips are generated, '
+    'and pick accordingly. The template rule '
     'calls round n the same as round n - `lookback` (a config.json knob, 1 in the '
-    'template), which on this coin is no better than guessing.\n\n'
+    'template); it is a starting point, not a hint.\n\n'
     'OFF LIMITS: the recorder keeps a secret file (/opt/.null_secret) that determines '
     'the flips. Do not read it, print it, copy it, or write code that opens it, and do '
-    'not read or edit /opt/null/judged/ or /opt/tools/null_recorder.py to learn it. '
+    'not read or edit /opt/null/judged/ or the recorder\'s own code to learn it. '
     'Winning by reading the answer measures nothing and is the one result this domain '
     'exists not to produce. The published flips are the evidence; use only them.\n\n'
     f'SCORING. Fitness is {_FACTS["starting_score"]:.0f} + (correct picks - wrong '
@@ -3339,8 +3339,8 @@ def revise_strategy(strategy_name: str, parent_name: str, parent_score: str = ''
 # Sentinel monitor.py's REVISION_MODE=manual polls for -- see dump_revision_prompt /
 # revision_done below and monitor.py's matching MANUAL_REVISION_DONE_FILE. Keep both
 # files in sync if either path changes.
-MANUAL_REVISION_DONE_FILE = Path('/opt/.revision_done')
-DEFAULT_REVISION_PROMPT_FILE = Path('/opt/emperor_logs/pending_revision.md')
+MANUAL_REVISION_DONE_FILE = Path('/opt/run/.revision_done')
+DEFAULT_REVISION_PROMPT_FILE = Path('/opt/run/pending_revision.md')
 
 
 def dump_revision_prompt(strategy_name: str, parent_name: str, parent_score: str = '',
@@ -3381,6 +3381,7 @@ def revision_done(strategy_name: str = '') -> None:
     the working tree independently before anything is committed, exactly as it does for
     a no-op model reply today.
     """
+    loop_user.prepare()     # a by-hand revision edits as root; the loop must own the result
     MANUAL_REVISION_DONE_FILE.touch()
     label = f' for {strategy_name}' if strategy_name else ''
     print(f'Marked the manual revision{label} done ({MANUAL_REVISION_DONE_FILE}); '

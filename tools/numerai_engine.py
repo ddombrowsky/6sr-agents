@@ -95,6 +95,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -342,18 +343,113 @@ def ready():
     return True, ''
 
 
+# ------------------------------------------------------------------- the loop's requests
+#
+# The evolutionary loop (monitor, revisions, strategies) runs as LOOP_UID and can write
+# nothing here (master_agent/loop_user.py). What it may ask for -- queue, selfcheck and
+# quick-backtest a genome -- goes to the daemon over a socket, with the genome's bytes in
+# the request, so root never opens a file the loop chose.
+LOOP_UID = 1100
+LOOP_SOCKET = DATA_DIR / 'loop.sock'
+LOOP_MAX_BYTES = 8 << 20
+
+
+def _is_loop():
+    return os.geteuid() == LOOP_UID
+
+
+def _ask_daemon(op, strategy_dir, **extra):
+    import socket
+    files = {k: v.decode() for k, v in _genome_files(strategy_dir).items()}
+    msg = json.dumps({'op': op, 'files': files, **extra}).encode() + b'\n'
+    give_up = time.time() + 45          # the daemon may be restarting
+    while True:
+        s = socket.socket(socket.AF_UNIX)
+        try:
+            s.connect(str(LOOP_SOCKET))
+            break
+        except OSError:
+            s.close()
+            if time.time() > give_up:
+                raise RuntimeError('the numerai evaluator is not answering')
+            time.sleep(2)
+    with s, s.makefile('rwb') as f:
+        f.write(msg)
+        f.flush()
+        reply = json.loads(f.readline() or b'{"error": "the evaluator closed the request"}')
+    if 'error' in reply:
+        raise RuntimeError(reply['error'])
+    return reply['result']
+
+
+def _serve_one(msg):
+    name = msg.get('name') or ''
+    files = {k: v.encode() for k, v in msg['files'].items()}
+    for k in files:
+        if k == 'main.py' or not re.fullmatch(r'\w[\w-]*\.py|config\.json', k):
+            raise ValueError(f'bad genome file name {k!r}')
+    d = GENOMES_DIR / _store_genome(files)
+    if msg['op'] == 'backtest':
+        return backtest(d)
+    if msg['op'] == 'selfcheck':
+        return selfcheck(d)
+    if msg['op'] == 'request' and re.fullmatch(r'[\w-]+', name):
+        return request(name, d, priority=bool(msg.get('priority')))
+    raise ValueError('bad request')
+
+
+def _loop_server():
+    import socket
+    import socketserver
+    import struct
+
+    class Handler(socketserver.StreamRequestHandler):
+        def handle(self):
+            cred = self.request.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+            if struct.unpack('3i', cred)[1] not in (0, LOOP_UID):
+                return
+            try:
+                out = {'result': _serve_one(json.loads(self.rfile.readline(LOOP_MAX_BYTES)))}
+            except Exception as e:
+                out = {'error': f'{type(e).__name__}: {e}'}
+            try:
+                self.wfile.write(json.dumps(out).encode() + b'\n')
+            except OSError:
+                pass            # the asker gave up
+
+    class Server(socketserver.ThreadingUnixStreamServer):
+        daemon_threads = True
+
+    LOOP_SOCKET.unlink(missing_ok=True)
+    with Server(str(LOOP_SOCKET), Handler) as srv:
+        os.chmod(LOOP_SOCKET, 0o666)
+        srv.serve_forever()
+
+
 # ------------------------------------------------------------------------ genomes
+
+def _read_nofollow(path):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as f:
+        return f.read()
+
 
 def _genome_files(strategy_dir):
     d = Path(strategy_dir)
+    if os.geteuid() == 0:
+        # Strategy directories belong to the loop, and what root reads here is republished
+        # world-readable: never through a link, never outside the genome directories.
+        roots = [os.path.realpath(p) for p in (STRATEGIES_DIR, GENOMES_DIR, TEMPLATE_DIR, '/tmp')]
+        real = os.path.realpath(d)
+        if not any(real == r or real.startswith(r + os.sep) for r in roots):
+            raise ValueError(f'{d} is not a genome directory')
     files = {}
     for p in sorted(d.iterdir()):
-        if not p.is_file() or p.name.startswith('.'):
+        if p.is_symlink() or not p.is_file() or p.name.startswith('.'):
             continue
         if p.suffix == '.py' and p.name != 'main.py':
-            files[p.name] = p.read_bytes()
+            files[p.name] = _read_nofollow(p)
     try:
-        cfg = json.loads((d / 'config.json').read_text())
+        cfg = json.loads(_read_nofollow(d / 'config.json'))
     except Exception:
         cfg = {}
     if isinstance(cfg, dict):
@@ -363,16 +459,23 @@ def _genome_files(strategy_dir):
 
 
 def genome_hash(strategy_dir):
+    return _hash_files(_genome_files(strategy_dir))
+
+
+def _hash_files(files):
     h = hashlib.sha256()
-    for name, data in sorted(_genome_files(strategy_dir).items()):
+    for name, data in sorted(files.items()):
         h.update(name.encode() + b'\0' + hashlib.sha256(data).digest())
     return h.hexdigest()[:16]
 
 
 def snapshot(strategy_dir):
     """Copy the genome to GENOMES_DIR/<hash>/, immutable and world-readable. -> hash."""
-    files = _genome_files(strategy_dir)
-    h = genome_hash(strategy_dir)
+    return _store_genome(_genome_files(strategy_dir))
+
+
+def _store_genome(files):
+    h = _hash_files(files)
     dest = GENOMES_DIR / h
     if not dest.exists():
         GENOMES_DIR.mkdir(parents=True, exist_ok=True)
@@ -414,7 +517,9 @@ def queue_entries():
 def _log_activity(name, h, res):
     """One line per (strategy, genome) evaluation in /opt/trades/<name>.log -- what
     DOMAIN.activity() counts. Deduplicated on the genome hash."""
-    if not name or name == REFERENCE_REQUESTER:
+    # Root never writes the loop's log directory; a strategy logs its own result on its
+    # next request().
+    if not name or name == REFERENCE_REQUESTER or os.geteuid() == 0:
         return
     path = TRADES_DIR / f'{name}.log'
     try:
@@ -445,12 +550,17 @@ def request(name, strategy_dir, priority=False):
     strategy ended up running. Genomes that pass the gates are queued by
     DOMAIN.replay() during provisioning, and by their own main.py once started.
     """
-    h = snapshot(strategy_dir)
+    h = genome_hash(strategy_dir) if _is_loop() else snapshot(strategy_dir)
     if name.startswith(SMOKE_PREFIX):
         return h
     res = result(h)
     if res is not None:
         _log_activity(name, h, res)
+        return h
+    if _is_loop():
+        queued = _read_json(QUEUE_DIR / f'{h}.json') or {}
+        if name not in queued.get('requesters', []) or (priority and not queued.get('priority')):
+            _ask_daemon('request', strategy_dir, name=name, priority=priority)
         return h
     QUEUE_DIR.mkdir(parents=True, exist_ok=True)
     with open(QUEUE_LOCK, 'a') as lk:
@@ -1182,6 +1292,8 @@ def _quick_twin(h, res):
 def backtest(strategy_dir):
     """Synchronous QUICK evaluation of a strategy directory, paired against the template's
     quick result -- the revision agent's fitness check. Waits for the heavy lock."""
+    if _is_loop():
+        return _ask_daemon('backtest', strategy_dir)
     ok, why = ready()
     if not ok:
         return {'error': why}
@@ -1240,10 +1352,15 @@ def selfcheck(strategy_dir):
     ok, why = ready()
     if not ok:
         return False, why
-    h = snapshot(strategy_dir)
+    h = genome_hash(strategy_dir) if _is_loop() else snapshot(strategy_dir)
     cached = _read_json(RESULTS_DIR / f'{h}.smoke.json')
     if cached is not None:
         return bool(cached['ok']), f'{cached["reason"]} (cached)'
+    if _is_loop():
+        try:
+            return tuple(_ask_daemon('selfcheck', strategy_dir))
+        except RuntimeError as e:
+            return False, str(e)
     good, detail, out = run_child(h, 'smoke')
     try:
         if not good:
@@ -1325,9 +1442,13 @@ def _napi():
 
 def key_check(max_age_s=6 * 3600):
     """(ok, reason): may this key submit, and can it NOT stake? Cached; fails closed."""
+    c = _read_json(KEY_CHECK_FILE)
+    if _is_loop():
+        # Holds no key, so it reads the daemon's verdict, at any age: calling it stale here
+        # would clear live.flag and cost a round, and the daemon re-verifies before uploading.
+        return (bool(c['ok']), c['reason']) if c else (False, 'API key not verified yet')
     if _auth() is None:
         return False, 'no Numerai API key in the environment (NUMERAI_MCP_AUTH)'
-    c = _read_json(KEY_CHECK_FILE)
     if c and time.time() - c.get('checked', 0) < max_age_s:
         return bool(c['ok']), c['reason']
     try:
@@ -2144,7 +2265,7 @@ def daemon(poll_s=15):
     PID_FILE.write_text(str(os.getpid()))
     log(f'numerai evaluator started (pid {os.getpid()})')
     protect_targets()
-    for fn in (_submission_loop, _deadline_loop):
+    for fn in (_submission_loop, _deadline_loop, _loop_server):
         threading.Thread(target=fn, name=fn.__name__, daemon=True).start()
     last_ledger = 0.0
     while True:
@@ -2165,6 +2286,8 @@ def daemon(poll_s=15):
                 time.sleep(300)
                 continue
             refresh_payout_weights()
+            if _auth():
+                key_check()     # cached; the loop reads the verdict
             ref_h = pin_reference()
             if ref_h and result(ref_h) is None:
                 request(REFERENCE_REQUESTER, GENOMES_DIR / ref_h if (GENOMES_DIR / ref_h).exists()

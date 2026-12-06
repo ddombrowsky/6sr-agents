@@ -18,7 +18,9 @@ from price_feed import get_price
 
 MAX_SAMPLES = 500
 REFRESH_INTERVAL = 120  # seconds
-CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.price_history_cache.json')
+import loop_cache
+
+CACHE_FILE = os.path.join(str(loop_cache.DIR), '.price_history_cache.json')
 
 
 def _load_cache():

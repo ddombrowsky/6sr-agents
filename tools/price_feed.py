@@ -38,7 +38,9 @@ import requests
 _TIMEOUT = 10
 
 # Shared on-disk cache; see the module docstring.
-_CACHE_PATH = Path(__file__).resolve().parent / '.xlm_price_cache.json'
+import loop_cache
+
+_CACHE_PATH = loop_cache.DIR / '.xlm_price_cache.json'
 _CACHE_TTL = 60
 _ERROR_TTL = 20
 _CACHE_KEY = 'xlm_usd'

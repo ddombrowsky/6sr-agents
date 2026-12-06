@@ -43,7 +43,9 @@ import assets
 # Shared with dex_price's cache pattern, but a separate file: this TTL is much longer
 # (a book's *width* is far more stable than its price) and mixing the two would mean
 # either re-fetching spreads every 60s or serving stale prices for 5 minutes.
-_CACHE_PATH = Path(__file__).resolve().parent / '.friction_cache.json'
+import loop_cache
+
+_CACHE_PATH = loop_cache.DIR / '.friction_cache.json'
 _CACHE_TTL = 300
 
 # Floors, used whenever the live book cannot be consulted. XLM's is the 2026-08-03

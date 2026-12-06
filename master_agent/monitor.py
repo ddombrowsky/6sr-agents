@@ -14,7 +14,7 @@ _revision_budget and domain.ROLE_*.
 If the population is below KEEP_TOP_N (e.g. after strategies were removed via
 `strat_manager.py rm`), it backfills the shortfall from the template before scoring.
 
-To stop it, touch /opt/.monitor.py.exit: it exits at its next between-cycle sleep
+To stop it, touch /opt/run/.monitor.py.exit: it exits at its next between-cycle sleep
 rather than being signalled mid-revision (see EXIT_FILE / sleep_or_exit below).
 
 THIS FILE KNOWS NOTHING ABOUT WHAT IT IS TRADING, AND MUST STAY THAT WAY.
@@ -87,6 +87,7 @@ import uuid
 from pathlib import Path
 
 import domain
+import loop_user
 
 # Resolved once, at import: a domain that cannot be imported is a total failure of the
 # run and should say so before a cycle starts. emperor.sh already notices a monitor that
@@ -340,7 +341,7 @@ MIN_CYCLE_SLEEP = int(os.environ.get('MIN_CYCLE_SLEEP', 60))
 # nothing is in flight when it fires. emperor.sh still falls back to TERM if this is
 # ignored (the wait there has to exceed CYCLE_SLEEP, since a monitor that is already
 # asleep will not notice the file until the sleep ends).
-EXIT_FILE = Path('/opt/.monitor.py.exit')
+EXIT_FILE = Path('/opt/run/.monitor.py.exit')
 
 # Guards against two `run()` loops racing on strategy_state.json, the strategy git
 # repos and .verified_assets.json -- nothing else stops it, since both once.sh and
@@ -348,7 +349,7 @@ EXIT_FILE = Path('/opt/.monitor.py.exit')
 # whose monitor.py died mid-cycle (blocked inside a revise-strategy subprocess.run
 # call that never returned) while a second once.sh was started 8 minutes later against
 # the same state. See _acquire_lock / _release_lock and _reap_orphaned_revisions below.
-LOCK_FILE = Path('/opt/.monitor.lock')
+LOCK_FILE = Path('/opt/run/.monitor.lock')
 
 # 'auto' (default) revises via master-agent.py's Ollama-backed run_turn loop, unchanged.
 # 'manual' dumps the same prompt to disk instead and blocks the entire cycle -- not just
@@ -359,8 +360,8 @@ LOCK_FILE = Path('/opt/.monitor.lock')
 # dump-revision-prompt / revision-done subcommands -- keep both files in sync if either
 # path changes.
 REVISION_MODE = os.environ.get('REVISION_MODE', 'auto')
-MANUAL_REVISION_PROMPT_FILE = Path('/opt/emperor_logs/pending_revision.md')
-MANUAL_REVISION_DONE_FILE = Path('/opt/.revision_done')
+MANUAL_REVISION_PROMPT_FILE = Path('/opt/run/pending_revision.md')
+MANUAL_REVISION_DONE_FILE = Path('/opt/run/.revision_done')
 MANUAL_REVISION_POLL_S = int(os.environ.get('MANUAL_REVISION_POLL_S', 30))
 # Deliberately NOT EXIT_FILE: EXIT_FILE's whole contract is "checked only at the
 # cycle-boundary sleeps, so nothing is in flight when it fires" (see EXIT_FILE above),
@@ -369,7 +370,7 @@ MANUAL_REVISION_POLL_S = int(os.environ.get('MANUAL_REVISION_POLL_S', 30))
 # abandon the wait almost immediately instead of giving a human time to act. This is a
 # separate signal for aborting one specific in-flight wait; touching EXIT_FILE keeps
 # meaning exactly what it always has.
-MANUAL_REVISION_ABORT_FILE = Path('/opt/.revision_abort')
+MANUAL_REVISION_ABORT_FILE = Path('/opt/run/.revision_abort')
 # Revise-session transcripts land here (one file per revision, see
 # _print_revision_transcript); emperor.sh prunes rev_*.log with the other log types.
 EMPEROR_LOG_DIR = MANUAL_REVISION_PROMPT_FILE.parent
@@ -448,6 +449,8 @@ def _restore_clone_state(strategy_dir, before_head, name, why):
 def _pid_is_alive(pid):
     try:
         os.kill(pid, 0)
+    except PermissionError:
+        return True         # alive, and somebody else's
     except OSError:
         return False
     return True
@@ -735,7 +738,7 @@ def main_py_is_sane(strategy_dir, name, obs, *, baseline_source=None):
         # DOMAIN.SMOKE_ENV makes the no-live-trading guarantee structural rather than
         # relying on having remembered to drop live.flag from the copy.
         env = dict(
-            os.environ,
+            loop_user.strategy_env(),
             **DOMAIN.SMOKE_ENV,
             PYTHONPATH=os.pathsep.join(filter(None, ['/opt/tools', os.environ.get('PYTHONPATH')]))
         )
@@ -2054,8 +2057,13 @@ def run():
         # Whatever background writer the domain's per-tick signals depend on. Nothing
         # recorded any of this before, so no strategy could condition on it and no
         # post-mortem could reconstruct the conditions a result happened under.
+        # ROOT_JOBS are not started from here: root is gone, and the keeper (__main__) does it.
         try:
-            DOMAIN.ensure_background_jobs()
+            if (loop_user.dropped() and getattr(DOMAIN, 'ROOT_JOBS', False)
+                    and not DOMAIN.background_jobs_alive()):
+                print('background jobs are not confirmed running; the root keeper restarts them')
+            else:
+                DOMAIN.ensure_background_jobs()
         except Exception as e:
             print(f'market recorder unavailable ({e})')
 
@@ -2254,6 +2262,18 @@ if __name__ == '__main__':
     # full cycle) prints usage instead of trading.
     if not args:
         _reap_orphaned_revisions()
+        if os.geteuid() == 0:
+            def _keep_jobs():
+                if not DOMAIN.background_jobs_alive():
+                    DOMAIN.ensure_background_jobs()
+            # The baseline is the operator's, so it is recorded before root is given up.
+            if DOMAIN.live_enabled()[0] and not INTEGRITY_BASELINE.exists():
+                check_boundary_integrity()
+            if getattr(DOMAIN, 'ROOT_JOBS', False):
+                _keep_jobs()
+                sys.stdout.flush()      # or the fork prints the buffer twice
+                _keeper = loop_user.start_keeper(_keep_jobs)
+            loop_user.drop()
         _acquire_lock()
         try:
             run()
@@ -2297,6 +2317,8 @@ if __name__ == '__main__':
         # Standalone supervision, for once.sh / cron / a hand check. The daemon is
         # setsid'd, so it outlives this process exiting seconds later exactly as it
         # outlives a monitor cycle.
+        if not getattr(DOMAIN, 'ROOT_JOBS', False):
+            loop_user.drop()
         try:
             DOMAIN.ensure_background_jobs()
         except Exception as e:

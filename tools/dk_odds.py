@@ -90,7 +90,9 @@ LEAGUES = {
 
 # Shared on-disk cache, same shape and same reason as kalshi_api.py's: a population of
 # strategies on a tick loop must not each fetch its own copy of the same slate.
-_CACHE_PATH = Path(__file__).resolve().parent / '.dk_odds_cache.json'
+import loop_cache
+
+_CACHE_PATH = loop_cache.DIR / '.dk_odds_cache.json'
 _SLATE_TTL = 120          # the day's board, while it is still moving
 _RESULT_TTL = 60          # in-progress scores
 _PAST_TTL = 7 * 24 * 3600  # a settled game's line and score never change again

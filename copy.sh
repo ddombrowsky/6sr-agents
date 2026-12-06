@@ -24,6 +24,11 @@ SYNCED_DIRS="master_agent tools template_repo template_repo_dknfl template_repo_
 # never the other way -- see the note in the --to branch below for why not even as a seed.
 AGENT_FILES="requirements.txt emperor-agent.py sr_agent_tools.py memory_tools.py tools.json"
 
+# Tools the evolutionary loop must not be able to read. They live in tools/ here but deploy
+# to v/private (0700), never to v/tools, which is world-readable and a git repo. The loop
+# runs as an unprivileged user (master_agent/loop_user.py).
+PRIVATE_TOOLS="null_recorder.py null_prng.py"
+
 # Count every cp that fails and refuse to exit 0 if any did.
 #
 # This script used to fail SILENTLY and half-deploy. `git init`/`git checkout` run inside
@@ -105,9 +110,20 @@ if [ "$1" = "--to" ] ; then
     for d in $SYNCED_DIRS ; do
         [ -d "./$d" ] || continue
         mkdir -p "./v/$d"
-        copy_files ./$d/* "./v/$d/"
+        for src in ./$d/* ; do
+            case " $PRIVATE_TOOLS " in *" ${src##*/} "*) continue ;; esac
+            copy_files "$src" "./v/$d/"
+        done
         [ -e "./$d/.gitignore" ] && say_cp "./$d/.gitignore" "./v/$d/"
     done
+    mkdir -p ./v/run ./v/private
+    chmod 700 ./v/private
+    for f in $PRIVATE_TOOLS ; do
+        rm -f "./v/tools/$f"
+        [ -e "./tools/$f" ] && say_cp "./tools/$f" ./v/private/
+    done
+    # Owner-only all the way down, not just the directory: cp keeps the source's 0644.
+    chmod -R go-rwx ./v/private
     rm -f ./scripts/env.sh
     copy_files ./scripts/*.{sh,py} ./v/
 
@@ -130,6 +146,7 @@ else
         copy_files ./v/$d/* "./$d/"
         [ -e "./v/$d/.gitignore" ] && say_cp "./v/$d/.gitignore" "./$d/"
     done
+    copy_files ./v/private/* ./tools/
     copy_files ./v/*.{sh,py} ./scripts/
 fi
 

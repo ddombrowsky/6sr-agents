@@ -54,7 +54,9 @@ _TIMEOUT = 10
 # Shared on-disk cache. ~40 strategies x up to 3 legs x a 30s tick would hammer public
 # Horizon into rate-limiting within minutes, so every non-XLM read goes through here.
 # Same pattern as .ohlc_cache_60.json / .price_history_cache.json.
-_CACHE_PATH = Path(__file__).resolve().parent / '.asset_price_cache.json'
+import loop_cache
+
+_CACHE_PATH = loop_cache.DIR / '.asset_price_cache.json'
 _CACHE_TTL = 60
 
 # A book wider than this is not a price, it's a suggestion.

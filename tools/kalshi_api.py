@@ -56,7 +56,9 @@ _TIMEOUT = 10
 
 # Shared on-disk cache, same shape as dex_price.py's -- a strategy population's tick
 # loop must not each fetch their own copy of the same market.
-_CACHE_PATH = Path(__file__).resolve().parent / '.kalshi_cache.json'
+import loop_cache
+
+_CACHE_PATH = loop_cache.DIR / '.kalshi_cache.json'
 _MARKET_CACHE_TTL = 30
 _SERIES_CACHE_TTL = 6 * 3600   # series come and go on the order of days, not minutes
 

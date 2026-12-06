@@ -19,27 +19,28 @@ CALLER_MODEL=$MASTER_AGENT_MODEL
 DSTR=`date +%s`
 LOG=/opt/emperor_logs/monitor-once-$DSTR.log
 
+mkdir -p /opt/run
 echo starting market recorder...
 python3 monitor.py --ensure-recorder
 
 # CYCLE_SLEEP is not set here: it lives in env.sh (sourced above), from the domain's
 # PACING dict, so once.sh and emperor.sh run the monitor at the same cadence.
-# Which Ollama cloud model master-agent.py revises with (a MODEL_NICKNAMES key in
+# Which Ollama model master-agent.py revises with (a MODEL_NICKNAMES key in
 # master-agent.py: kimi, glm, ...). Pick per run with `MASTER_AGENT_MODEL=glm ./once.sh`;
-# otherwise kimi, regardless of what env.sh says. An unknown nickname silently falls back
+# otherwise qwen (local qwen3.5:9b), regardless of what env.sh says. An unknown nickname silently falls back
 # to gpt, so check the first revision transcript if in doubt. Ignored when
 # REVISION_MODE=manual below, since that path never calls the model.
-export MASTER_AGENT_MODEL=${CALLER_MODEL:-glm}
+export MASTER_AGENT_MODEL=${CALLER_MODEL:-qwen}
 
 # Revise by hand through Claude Code instead of the local model: monitor.py dumps the
-# revision prompt to /opt/emperor_logs/pending_revision.md and blocks the whole cycle
+# revision prompt to /opt/run/pending_revision.md and blocks the whole cycle
 # until `master-agent.py revision-done <name>` is run. See v/strategies/CLAUDE.md for
 # the human-side workflow. Comment out to go back to the local Ollama model.
 #export REVISION_MODE=manual
 
 date > $LOG
 if [ -z "$RUN" ] ; then
-    touch /opt/.monitor.py.exit
+    touch /opt/run/.monitor.py.exit
 fi
 # Piped through tee rather than redirected straight to $LOG: under REVISION_MODE=manual
 # the cycle can pause and print a banner asking for action (what to read, what command

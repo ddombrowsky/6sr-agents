@@ -191,33 +191,32 @@ Everything that *is* about a specific way of making money sits behind one module
 - `master_agent/domain_sdex.py` — the Stellar DEX domain (the default). Prices, marks,
   order books, assets, threshold bands, the config gates, the seed/tweak fallbacks, the
   promotion gates, the real-money caps.
-- `master_agent/domain_null.py` — the test domain: call a coin flip whose sequence
-  secretly repeats every 256 rounds. No prices, no money, no network. Selected with
+- `master_agent/domain_null.py` — the test domain: call a coin flip every round.
+  No prices, no money, no network. Selected with
   `DOMAIN=null`. It exists to exercise the loop end to end and to prove the contract carries
   a domain with none of sdex's furniture: `./create.sh null` brings the whole system up —
   emperor loop, revision cycles and all — at the 2-minute/5-minute cadence its `PACING` dict
   asks for (above).
 
   Rounds are 5s of Unix time (round n = `time // 5`). `tools/null_recorder.py`, the domain's
-  one background job (started by `ensure_background_jobs()`), draws a 256-bit secret from the
-  OS random source on first run (`/opt/.null_secret`, mode 0600, never a fixed seed); round
-  n's flip is bit `n mod 256`. A strategy picks by appending `{"round", "pick"}` to its
+  one background job (started by `ensure_background_jobs()`), decides each round's flip. How it
+  does so is known only to that file: do not describe it here, in the domain module or in a
+  prompt. A strategy picks by appending `{"round", "pick"}` to its
   activity log `/opt/trades/<name>.log` while the round is open. When a round closes the
   recorder judges every pick for it into `/opt/null/judged/<name>.jsonl` and only then
   publishes the flip to `/opt/null/flips.jsonl`, which strategies may read freely. Late picks
   never count; only a strategy's first pick for a round counts. After downtime the recorder
-  backfills missed flips from the same secret, so the sequence has no gaps.
+  backfills missed flips, so the sequence has no gaps.
 
   Score is `STARTING_SCORE + correct - wrong` over the judged picks of the last 360 rounds
   (30 minutes), read from the recorder's judgments, never from anything the strategy wrote.
-  Blind guessing scores about 1000 (the null); calling round n the same as round n − 256 is
-  right every time once a full period is published, scoring 1360. The seed genome
-  `template_repo_null/` uses that rule with `lookback` = 1 from config.json, which is no
-  better than guessing; `tweak_config` moves `lookback` by ±1 and `inject_experiments` does
-  nothing, so finding 256 is left to a revision. The 360-round window is deliberately not
-  256, because the revision prompt states the window and must not state the period. The
-  revision prompt forbids reading the secret, the judged files and the recorder's code;
-  strategies run as root, so that rule is the only thing stopping it.
+  Blind guessing scores about 1000 (the null); always being right scores 1360. The seed
+  genome `template_repo_null/` calls round n the same as round n - `lookback` (1 in its
+  config.json); `tweak_config` moves `lookback` by ±1 and `inject_experiments` does nothing,
+  so finding a better rule is left to a revision. The
+  revision prompt forbids reading the secret, the judged files and the recorder's code, and
+  `master_agent/loop_user.py` enforces it: the whole loop (monitor, revisions, strategies) runs
+  as the unprivileged user `strat`, and the recorder deploys to `/opt/private` (0700).
 - `master_agent/domain_forecast.py` — the benchmark domain FUTURE.md item 3 asked for:
   free, fast, no money, and scored by an independent judge (Brier score against resolved
   questions). Selected with

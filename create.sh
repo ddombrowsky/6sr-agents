@@ -64,7 +64,7 @@
 #
 # killasgroup does NOT reach monitor.py: emperor.sh launches it under setsid, in its own
 # session, deliberately (see the comment at that call). Restarting this program therefore
-# leaves an orphaned monitor.py holding /opt/.monitor.lock, so stop the program, kill any
+# leaves an orphaned monitor.py holding /opt/run/.monitor.lock, so stop the program, kill any
 # surviving /opt/monitor.py, and only then start it again.
 
 # -n flag = nodaemon, required to exist as init proc

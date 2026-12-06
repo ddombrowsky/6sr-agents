@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The test domain: call a coin flip whose sequence secretly repeats every 256 rounds.
+"""The test domain: call a coin flip, round after round.
 
 This exists to exercise the evolutionary loop end to end -- score, rank, cull, clone,
 revise, gate, promote -- on a game that costs nothing, needs no network and resolves
@@ -10,24 +10,20 @@ DOMAIN=null; `./create.sh null` brings up a container for it.
 THE GAME
 ========
 Time is cut into rounds of ROUND_S seconds (round n covers [n*ROUND_S, (n+1)*ROUND_S) of
-Unix time). /opt/tools/null_recorder.py, the domain's one background job:
+Unix time). /opt/private/null_recorder.py, the domain's one background job:
 
-  * draws a 256-bit secret from the OS random source on its first run and keeps it at
-    SECRET_PATH (never a fixed seed);
-  * makes round n's flip bit (n mod 256) of that secret -- so the flips look random but
-    repeat exactly every 256 rounds;
+  * decides every round's flip, 0 or 1. HOW is known only to null_recorder.py, on purpose:
+    nothing here, in the prompts or in the docs may describe it, because discovering it
+    from the published flips is what a revision is being tested on;
   * when a round closes, judges every strategy's pick for it, THEN publishes the flip to
     FLIPS_PATH. Picks that arrive after their round closed never count.
 
 A strategy picks by appending {"round", "pick"} to its activity log while the round is
 open. It may read FLIPS_PATH freely; that is the only thing it can know about the coin.
 
-What the loop should find: a strategy that calls round n the same as round n - 256 is
-right every time once one full period has been published, while any rule that ignores
-the period gets about half right. The template ships `lookback` = 1 ("the coin repeats
-its last flip"), which is a coin flip itself. The jump to 256 is meant to come from a
-revision; mechanical mutation moves `lookback` by 1 at a time and will not get there on
-its own in any reasonable time. That makes this a test of whether the loop finds, keeps
+The template ships `lookback` = 1 ("the coin repeats its last flip"), a starting point and
+not a hint. Anything better is meant to come from a revision; mechanical mutation only
+moves `lookback` by 1 at a time. That makes this a test of whether the loop finds, keeps
 and spreads a good revision.
 
 SCORING
@@ -35,14 +31,12 @@ SCORING
 score_path() reads the recorder's judgment of a strategy's picks, never anything the
 strategy wrote about itself: points = correct - wrong over the judged picks of the last
 WINDOW_ROUNDS rounds (30 minutes). Blind guessing scores about 0, which is the null; a
-strategy that has learned the period scores up to +WINDOW_ROUNDS. A rolling window rather
-than a lifetime total, so score measures skill and not age. The window is deliberately
-NOT the period: the revision prompt states the window, and stating 256 there would hand
-over the answer.
+strategy that is always right scores +WINDOW_ROUNDS. A rolling window rather than a
+lifetime total, so score measures skill and not age.
 
-The one way to "win" without playing is to read the secret. The file is mode 0600 but
-strategies run as root, so the revision prompt's rule is what forbids it. Nothing in the
-genome may open SECRET_PATH.
+The one way to "win" without playing is to read the secret. The loop cannot: it runs as an
+unprivileged user (loop_user.py), and the secret and the recorder's code are readable only
+to their owner and root. The revision prompt forbids it as well.
 """
 import hashlib
 import json
@@ -56,6 +50,7 @@ from pathlib import Path
 import domain
 
 NAME = 'null'
+ROOT_JOBS = True        # the recorder holds the secret; see loop_user.py
 
 # Overridable because this domain is used from a scratch directory by the self-test.
 TEMPLATE_REPO = os.environ.get('NULL_TEMPLATE_REPO', 'file:///opt/template_repo_null')
@@ -69,11 +64,10 @@ NULL_DIR = Path(os.environ.get('NULL_DIR', '/opt/null'))
 FLIPS_PATH = NULL_DIR / 'flips.jsonl'
 JUDGED_DIR = NULL_DIR / 'judged'
 SECRET_PATH = Path(os.environ.get('NULL_SECRET', '/opt/.null_secret'))
-PERIOD = 256
 WINDOW_ROUNDS = 360
 MAX_LOOKBACK = 4096
 
-RECORDER_SCRIPT = Path('/opt/tools/null_recorder.py')
+RECORDER_SCRIPT = Path('/opt/private/null_recorder.py')   # unreadable to the loop
 RECORDER_PID_FILE = NULL_DIR / 'recorder.pid'
 RECORDER_LOG = NULL_DIR / 'recorder.log'
 
@@ -103,9 +97,9 @@ PACING = {
 
 # Three of this domain's own cycles, the same three cycles monitor.py's old flat
 # YOUNG_GRACE_S always meant (selftest_domain.py pins it that way). A winning newcomer
-# needs a full period of history (~21 minutes) and then a full scoring window (30 minutes)
-# before its score shows everything it can do, so this is short: rank-culling inside the first period culls on noise. Kept at
-# three cycles anyway, because this domain exists to show the population turning over.
+# needs a full scoring window (30 minutes) before its score shows everything it can do, so
+# this is short: rank-culling before then culls partly on noise. Kept at three cycles
+# anyway, because this domain exists to show the population turning over.
 RANK_GRACE_S = 3 * 120
 
 # monitor.py's historical flat default, preserved (selftest_domain.py pins every domain
@@ -305,8 +299,8 @@ def replay(strategy_dir):
     wrong = len(scored) - correct
     # `trades` is WINDOW_ROUNDS whatever the history holds: the rule picks every round
     # (calling 1 when the round it looks back to is unknown). Counting only `scored`
-    # would report a lookback longer than the published history -- the winning rule,
-    # early in a run -- as a strategy that never acts, and monitor would throw it away.
+    # would report a lookback longer than the published history as a strategy that never
+    # acts, and monitor would throw it away.
     return {'trades': WINDOW_ROUNDS,
             'beats_null': correct > wrong,
             'null_pct': 50.0,
@@ -409,9 +403,8 @@ def config_is_sane(cfg, name, obs):
 
 
 def inject_experiments(cfg_path, obs):
-    """No mechanical novelty channel. The interesting move in this game is a structural
-    one (noticing the period), and a mechanical jump that happened to land on it would
-    make the test say nothing about the revision layer."""
+    """No mechanical novelty channel. A mechanical jump that happened to land on a
+    winning rule would make the test say nothing about the revision layer."""
     return False
 
 
@@ -431,7 +424,7 @@ def seed_config(cfg_path, name, obs):
 
 def tweak_config(parent_cfg_path, new_cfg_path, new_name):
     """Move `lookback` one step either way. Deliberately a small step: see the module
-    docstring for why mutation alone should not be able to find the period."""
+    docstring for why improvement is meant to come from revisions."""
     try:
         parent = json.load(open(parent_cfg_path))
     except Exception as e:
@@ -520,7 +513,6 @@ def _recorder_alive():
     survived a container restart can name a live, unrelated process."""
     try:
         pid = int(RECORDER_PID_FILE.read_text().strip())
-        os.kill(pid, 0)
         cmdline = Path(f'/proc/{pid}/cmdline').read_bytes().decode('utf-8', 'replace')
     except Exception:
         return False
@@ -534,7 +526,8 @@ def ensure_background_jobs():
         NULL_DIR.mkdir(parents=True, exist_ok=True)
         log = open(RECORDER_LOG, 'a')
         proc = subprocess.Popen(
-            [_strategy_python(), '-u', str(RECORDER_SCRIPT), '--daemon',
+            # -B: no bytecode, which would be a second copy of the private code.
+            [_strategy_python(), '-B', '-u', str(RECORDER_SCRIPT), '--daemon',
              '--dir', str(NULL_DIR), '--trades', str(domain.TRADES_DIR),
              '--secret', str(SECRET_PATH)],
             stdout=log, stderr=subprocess.STDOUT,

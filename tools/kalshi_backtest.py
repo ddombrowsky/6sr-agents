@@ -54,7 +54,9 @@ import time
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 import kalshi_api
 
-BACKTEST_SET_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+import loop_cache
+
+BACKTEST_SET_PATH = os.path.join(str(loop_cache.DIR),
                                   '.kalshi_backtest_set.json')
 SET_TTL = 24 * 3600     # see module docstring's FIXED SET section
 N_MARKETS = 300

@@ -27,7 +27,9 @@ import time
 import requests
 
 _TIMEOUT = 15
-CACHE_DIR = os.path.dirname(os.path.abspath(__file__))
+import loop_cache
+
+CACHE_DIR = str(loop_cache.DIR)
 REFRESH_INTERVAL = 300  # seconds; candles only close every `interval` minutes anyway
 
 # Kraken returns its own asset-pair naming (XXLMZUSD) rather than the pair you asked

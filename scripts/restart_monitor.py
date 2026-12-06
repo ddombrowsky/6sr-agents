@@ -11,7 +11,7 @@ process, so a deploy does not take effect until the process is replaced.
 WHY NOT JUST KILL IT, and why not the cooperative stop either. Three ways to stop a
 monitor, and on a normal deploy all three of the obvious ones are wrong:
 
-  1. `touch /opt/.monitor.py.exit` (the cooperative stop) is the gentlest, and it is what
+  1. `touch /opt/run/.monitor.py.exit` (the cooperative stop) is the gentlest, and it is what
      emperor.sh uses at window expiry. But sleep_or_exit() only reads that file BEFORE it
      sleeps, so a monitor already inside `time.sleep(CYCLE_SLEEP)` -- 8h in this
      container -- finishes its whole nap AND runs one more full cycle on the stale
@@ -27,7 +27,7 @@ monitor, and on a normal deploy all three of the obvious ones are wrong:
 
   3. `supervisorctl restart emperor` alone does NOT stop the monitor. emperor.sh launches
      it with setsid, into its own session, so supervisor's killasgroup never reaches it --
-     this is the documented 2026-08-20 incident: the orphan kept /opt/.monitor.lock, every
+     this is the documented 2026-08-20 incident: the orphan kept /opt/run/.monitor.lock, every
      fresh monitor exited instantly on the held lock, and emperor.sh ran 48 complete cycles
      in 48 seconds, whose log pruning deleted every log from the run that had been working.
 
@@ -46,7 +46,7 @@ by any of this -- they keep quoting and keep writing fills to /opt/trades/<name>
 throughout, which is what makes a restart cheap. A restart costs the remainder of one
 cycle's sleep, nothing else.
 
-Nor does it clear /opt/.monitor.lock. A stale lock is reclaimed by _acquire_lock() on the
+Nor does it clear /opt/run/.monitor.lock. A stale lock is reclaimed by _acquire_lock() on the
 next start (it checks whether the recorded pid is a LIVE monitor.py), and removing a lock
 by hand is the one thing that lets two monitors run against the same state.
 """
@@ -58,8 +58,8 @@ import time
 from pathlib import Path
 
 # Must match monitor.LOCK_FILE / monitor.EXIT_FILE and emperor.conf's [program:...] name.
-LOCK_FILE = Path('/opt/.monitor.lock')
-EXIT_FILE = Path('/opt/.monitor.py.exit')
+LOCK_FILE = Path('/opt/run/.monitor.lock')
+EXIT_FILE = Path('/opt/run/.monitor.py.exit')
 SUPERVISOR_PROGRAM = os.environ.get('EMPEROR_PROGRAM', 'emperor')
 
 # How long to wait for a TERMed monitor to go. It dies in about a second from a

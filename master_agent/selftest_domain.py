@@ -35,7 +35,7 @@ Two assertions are not differential and are the most important ones anyway:
     (FUTURE.md item 3's real benchmark). domain_null has no prices, no assets, no order
     book and no money; domain_forecast has all of that too, but is a REAL game (an
     independently-judged Brier score against resolved questions) and null is a test game
-    (call a coin whose flips repeat every 256 rounds, judged by a recorder rather than by
+    (call a coin flip every round, judged by a recorder rather than by
     anything the strategy writes). This is the evidence that the boundary generalizes,
     not just that it can be typed to.
   * driving monitor's real smoke-test harness with DOMAIN=null. Reading the loop is not
@@ -1327,12 +1327,14 @@ finally:
 
 # The null game itself: the recorder judges before it publishes, refuses late picks, and
 # the domain scores from its judgments alone. Driven against a scratch directory with the
-# real recorder module (from /opt/tools in the container, ../tools beside a checkout).
-_rec_path = next((p for p in (Path('/opt/tools/null_recorder.py'),
+# real recorder module (from /opt/private in the container, ../tools beside a checkout).
+# Deliberately blind to HOW flips are generated: that is null_recorder.py's secret, so
+# these checks use only what it publishes and judges, and survive a change of algorithm.
+_rec_path = next((p for p in (Path('/opt/private/null_recorder.py'),
                               Path(__file__).resolve().parent.parent / 'tools' / 'null_recorder.py')
                   if p.exists()), None)
 if _rec_path is None:
-    check('null game: null_recorder.py is deployed', False, 'not in /opt/tools or ../tools')
+    check('null game: null_recorder.py is deployed', False, 'not in /opt/private or ../tools')
 else:
     _spec = importlib.util.spec_from_file_location('null_recorder_selftest', _rec_path)
     _rec_mod = importlib.util.module_from_spec(_spec)
@@ -1341,23 +1343,19 @@ else:
     _saved = (NULL.NULL_DIR, NULL.FLIPS_PATH, NULL.JUDGED_DIR)
     try:
         rec = _rec_mod.Recorder(_g / 'null', _g / 'trades', _g / 'secret')
-        check('null game: the secret is 256 bits from the OS, stored 0600',
-              oct((_g / 'secret').stat().st_mode & 0o777) == '0o600'
-              and len((_g / 'secret').read_text().strip()) == 64)
-        check('null game: flips repeat every 256 rounds',
-              all(_rec_mod.flip_for(rec.secret, r) == _rec_mod.flip_for(rec.secret, r + 256)
-                  for r in range(512)))
+        check('null game: a secret file, if the recorder keeps one, is 0600',
+              not (_g / 'secret').exists()
+              or oct((_g / 'secret').stat().st_mode & 0o777) == '0o600')
         first = rec.next_round
-        right = _rec_mod.flip_for(rec.secret, first)
         log = _g / 'trades' / 'gametest.log'
-        log.write_text(json.dumps({'round': first, 'pick': right}) + '\n'
-                       + json.dumps({'round': first, 'pick': 1 - right}) + '\n')
+        log.write_text(json.dumps({'round': first, 'pick': 1}) + '\n'
+                       + json.dumps({'round': first, 'pick': 0}) + '\n')
         rec.close_rounds(now=(first + 1) * _rec_mod.ROUND_S + 0.5)
         judged = [json.loads(x) for x in open(_g / 'null' / 'judged' / 'gametest.jsonl')]
         check('null game: only the first pick for a round counts, and it is judged',
-              len(judged) == 1 and judged[0]['correct'] is True, judged)
+              len(judged) == 1 and judged[0]['pick'] == 1, judged)
         with log.open('a') as f:
-            f.write(json.dumps({'round': first, 'pick': right}) + '\n')
+            f.write(json.dumps({'round': first, 'pick': 1}) + '\n')
         rec.close_rounds(now=(first + 2) * _rec_mod.ROUND_S + 0.5)
         judged = [json.loads(x) for x in open(_g / 'null' / 'judged' / 'gametest.jsonl')]
         check('null game: a pick for a closed round is refused as late',
@@ -1365,6 +1363,9 @@ else:
         flips = [json.loads(x) for x in open(_g / 'null' / 'flips.jsonl')]
         check('null game: closed rounds are published in order',
               [f['round'] for f in flips] == [first, first + 1], flips)
+        _won = flips[0]['flip'] == 1
+        check('null game: the judgment agrees with the published flip',
+              judged[0]['correct'] is _won, (judged, flips))
         NULL.NULL_DIR, NULL.FLIPS_PATH, NULL.JUDGED_DIR = (
             _g / 'null', _g / 'null' / 'flips.jsonl', _g / 'null' / 'judged')
         sd = _scratch({'name': 'gametest', 'lookback': 1})
@@ -1372,7 +1373,7 @@ else:
             (sd / 'state.json').write_text(json.dumps({'picks': 999999, 'points': 999999}))
             got = NULL.judged_tally('gametest', now=(first + 3) * _rec_mod.ROUND_S)
             check('null game: the score comes from the judgments, not state.json',
-                  got == (1, 0) and NULL.score_path(sd, None) is not None, got)
+                  got == ((1, 0) if _won else (0, 1)) and NULL.score_path(sd, None) is not None, got)
         finally:
             shutil.rmtree(sd, ignore_errors=True)
     finally:

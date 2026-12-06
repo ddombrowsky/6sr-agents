@@ -7,6 +7,8 @@ import sys
 import time
 from pathlib import Path
 
+import loop_user
+
 STATE_FILE = Path('/opt/strategy_state.json')
 STRATEGIES_DIR = Path('/opt/strategies')
 STRATEGIES_DIR.mkdir(parents=True, exist_ok=True)
@@ -330,7 +332,7 @@ def start_strategy(name, command=None):
     log_path = TRADES_DIR / f'{name}.run.log'
     log_file = open(log_path, 'a')
     env = dict(
-        os.environ,
+        loop_user.strategy_env(),
         PYTHONPATH=os.pathsep.join(filter(None, ['/opt/tools', os.environ.get('PYTHONPATH')]))
     )
     proc = subprocess.Popen(cmd, cwd=str(strategy_path),
@@ -427,6 +429,7 @@ if __name__ == '__main__':
     if len(sys.argv) < 2:
         usage()
         sys.exit(1)
+    loop_user.drop()
     cmd = sys.argv[1]
     if cmd == 'clone' and len(sys.argv) == 4:
         _, _, name, repo = sys.argv
