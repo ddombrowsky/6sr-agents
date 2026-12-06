@@ -220,6 +220,29 @@ LLM_TIMEOUT_S = float(os.environ.get('LLM_TIMEOUT_S', '600'))
 # longer than RATE_LIMIT_MAX_WAIT_S -- a per-day limit -- which is reported as exhausted.
 RATE_LIMIT_MAX_RETRIES = int(os.environ.get('RATE_LIMIT_MAX_RETRIES', '6'))
 RATE_LIMIT_MAX_WAIT_S = float(os.environ.get('RATE_LIMIT_MAX_WAIT_S', '120'))
+# How many times one completion is resampled after the server rejects the model's own tool
+# call (see _chat_openai).
+TOOL_USE_MAX_RETRIES = int(os.environ.get('TOOL_USE_MAX_RETRIES', '3'))
+
+
+# Longest tool result sent to the OpenAI-compatible backend, in characters (~4 per token).
+# On a small per-minute token budget (Groq free tier: 8000) one big read -- 200 lines of
+# flips.jsonl, 2026-12-06 -- pushed a request over the limit, and run_turn's truncation
+# then dropped whole earlier messages instead. Cutting the oversized result keeps the rest
+# of the conversation. Applied on the wire only: `messages` and the saved history keep the
+# full text. 0 disables.
+LLM_TOOL_RESULT_MAX_CHARS = int(os.environ.get('LLM_TOOL_RESULT_MAX_CHARS', '6000'))
+
+
+def _cap_tool_result(text: str) -> str:
+    cap = LLM_TOOL_RESULT_MAX_CHARS
+    if cap <= 0 or len(text) <= cap:
+        return text
+    head, tail = text[:cap * 2 // 3], text[-(cap // 3):]
+    return (f'{head}\n... [{len(text) - len(head) - len(tail)} characters omitted: the '
+            f'result was {len(text)} characters, over the {cap}-character limit. Ask for a '
+            f'narrower slice (line_start/line_end, head, tail, grep) if you need the middle] '
+            f'...\n{tail}')
 
 
 def _to_openai(messages: list) -> list:
@@ -234,11 +257,11 @@ def _to_openai(messages: list) -> list:
         if role == 'tool':
             if pending:
                 out.append({'role': 'tool', 'tool_call_id': pending.pop(0),
-                            'content': str(msg.get('content') or '')})
+                            'content': _cap_tool_result(str(msg.get('content') or ''))})
             else:
                 out.append({'role': 'user', 'content':
                             f'[result of an earlier {msg.get("name") or "tool"} call]\n'
-                            f'{msg.get("content") or ""}'})
+                            f'{_cap_tool_result(str(msg.get("content") or ""))}'})
             continue
         flush()
         if role == 'assistant':
@@ -284,14 +307,17 @@ def _from_openai(body: dict) -> dict:
     return out
 
 
-def _openai_error(r: httpx.Response) -> ResponseError:
+def _error_body(r: httpx.Response) -> dict:
     try:
         err = r.json().get('error') or {}
-        text = err.get('message') if isinstance(err, dict) else str(err)
-        code = err.get('code', '') if isinstance(err, dict) else ''
+        return err if isinstance(err, dict) else {'message': str(err)}
     except Exception:
-        text, code = r.text[:500], ''
-    text = text or r.reason_phrase
+        return {'message': r.text[:500]}
+
+
+def _openai_error(r: httpx.Response) -> ResponseError:
+    err = _error_body(r)
+    text, code = err.get('message') or r.reason_phrase, err.get('code', '')
     # run_turn's truncation branch keys on Ollama's wording; give it that.
     if code == 'context_length_exceeded' or r.status_code == 413:
         text = f'prompt too long: {text}'
@@ -319,20 +345,47 @@ def _chat_openai(messages: list, tools: list) -> dict:
     if effort:
         payload['reasoning_effort'] = effort
     headers = {'Authorization': 'Bearer ' + _LLM_API_KEY}
-    for attempt in range(RATE_LIMIT_MAX_RETRIES + 1):
+    base, tool_failures = payload['messages'], 0
+    for attempt in range(RATE_LIMIT_MAX_RETRIES + TOOL_USE_MAX_RETRIES + 1):
         r = httpx.post(f'{LLM_BASE_URL}/chat/completions', json=payload,
                        headers=headers, timeout=httpx.Timeout(LLM_TIMEOUT_S, connect=30.0))
         if r.status_code == 429:
             wait = _retry_after(r)
-            if wait <= RATE_LIMIT_MAX_WAIT_S and attempt < RATE_LIMIT_MAX_RETRIES:
+            if wait <= RATE_LIMIT_MAX_WAIT_S and attempt - tool_failures < RATE_LIMIT_MAX_RETRIES:
                 print(f'[warning] rate limited; waiting {wait:.0f}s '
-                      f'({attempt + 1}/{RATE_LIMIT_MAX_RETRIES})...')
+                      f'({attempt - tool_failures + 1}/{RATE_LIMIT_MAX_RETRIES})...')
                 time.sleep(wait + 1)
                 continue
+        if r.status_code == 400 and tool_failures < TOOL_USE_MAX_RETRIES and _is_tool_use_failure(r):
+            # The request was fine; the model's reply was not. Groq validates each
+            # generated tool call against its schema and returns 400 instead of passing on
+            # bad JSON or a wrong-typed argument (seen 2026-12-06 from gpt-oss-120b:
+            # `cmd` sent as an array). Ollama hands such a call through and dispatch()
+            # answers it with an error, which the model then fixes. Do the equivalent:
+            # resample with the rejection shown to the model. The note is added to this
+            # request only, not to `messages`, so it never reaches the saved history.
+            tool_failures += 1
+            err = _error_body(r)
+            reason = err.get('message', 'invalid tool call')
+            print(f'[warning] model produced an invalid tool call ({reason}); '
+                  f'retrying ({tool_failures}/{TOOL_USE_MAX_RETRIES})...')
+            payload['messages'] = base + [{'role': 'user', 'content': (
+                f'Your previous reply was rejected and not executed: {reason}. '
+                + (f'It was: {str(err["failed_generation"])[:1000]} ' if err.get('failed_generation') else '')
+                + 'Make the tool call again, with arguments that are a valid JSON object '
+                  'matching the tool\'s parameter schema exactly (each argument of the '
+                  'type the schema gives, e.g. a string where it says string).')}]
+            continue
         if r.status_code != 200:
             raise _openai_error(r)
         return {'message': _from_openai(r.json())}
     raise _openai_error(r)
+
+
+def _is_tool_use_failure(r: httpx.Response) -> bool:
+    err = _error_body(r)
+    message = str(err.get('message', '')).lower()
+    return err.get('code') == 'tool_use_failed' or 'tool call' in message
 
 
 def _chat(messages: list) -> dict:
@@ -576,6 +629,13 @@ def run_turn(messages: list) -> str:
                 # 25-line traceback per clone per cycle fill the monitor log.
                 print(f'[warning] model quota/rate limit hit: {error_text}')
                 return f'[error: model quota exhausted ({error_text})]'
+            if 400 <= e.status_code < 500:
+                # A rejected request (bad request, auth, unknown model, a tool call the
+                # server still would not accept after retries). Retrying will not change
+                # it; end the turn with the '[error: ...]' reply monitor.py's fallback
+                # expects instead of a traceback.
+                print(f'[warning] model request rejected: {error_text}')
+                return f'[error: model request rejected ({error_text})]'
             if e.status_code >= 500:
                 server_error_retries += 1
                 if server_error_retries > SERVER_ERROR_MAX_RETRIES:
