@@ -63,6 +63,8 @@ def _nicknames() -> dict:
 # 'qwen' and overwriting each other's choice. 'gpt' is the current deliberate default.
 MODEL = (os.environ.get('LLM_MODEL', '').strip()
          or _nicknames().get(os.environ.get('MASTER_AGENT_MODEL', 'gpt'), _nicknames()['gpt']))
+# The model the daily-limit fallback returns to as soon as it can (see _chat_openai).
+_PRIMARY_MODEL = MODEL
 
 
 def _is_cloud_model(model: str) -> bool:
@@ -226,7 +228,14 @@ TOOL_USE_MAX_RETRIES = int(os.environ.get('TOOL_USE_MAX_RETRIES', '1'))
 # Models to continue on, in order, once a model's per-day token budget is spent. Comma-
 # separated raw model ids, e.g. openai/gpt-oss-20b,qwen/qwen3.8-27b. Empty: no fallback.
 LLM_FALLBACK_MODELS = [m.strip() for m in os.environ.get('LLM_FALLBACK_MODELS', '').split(',') if m.strip()]
-_EXHAUSTED_MODELS = set()
+# Once every model's daily budget is spent: how long one turn may sleep in all, waiting
+# for the soonest to admit the request again, before giving up with the quota error. The
+# budgets are rolling (Groq free tier: 200K tokens over the last 24h per model, so about
+# 8K tokens an hour come back), which makes a slow revision possible where a fast one is
+# not. 0 (the default) never waits: an hours-long sleep stalls the monitor cycle that
+# started the revision, which only an operator can decide is acceptable.
+LLM_DAILY_WAIT_MAX_S = float(os.environ.get('LLM_DAILY_WAIT_MAX_S', '0'))
+_MODEL_READY_AT = {}    # model -> when its daily budget should admit a request again
 
 
 # Longest tool result sent to the OpenAI-compatible backend, in characters (~4 per token).
@@ -377,6 +386,13 @@ def _openai_error(r: httpx.Response) -> ResponseError:
 
 
 def _retry_after(r: httpx.Response) -> float:
+    # The message first: Groq's says "Please try again in 27m14.68s" for whichever limit
+    # was hit, while its x-ratelimit-reset-* headers describe the per-minute windows even
+    # on a per-day refusal -- read first, they made a daily wait look like seconds.
+    m = re.search(r'try again in ((?:\d+h)?(?:\d+m)?(?:[\d.]+s)?)', str(_error_body(r).get('message', '')))
+    seconds = _duration(m.group(1)) if m else None
+    if seconds is not None:
+        return seconds
     for header in ('retry-after', 'x-ratelimit-reset-tokens', 'x-ratelimit-reset-requests'):
         value = r.headers.get(header)
         if not value:
@@ -384,11 +400,19 @@ def _retry_after(r: httpx.Response) -> float:
         try:
             return float(value)
         except ValueError:          # Groq's reset headers look like '1m26.4s' or '4.455s'
-            m = re.fullmatch(r'(?:(\d+)h)?(?:(\d+)m)?(?:([\d.]+)s)?', value)
-            if m and any(m.groups()):
-                h, mi, s = m.groups()
-                return int(h or 0) * 3600 + int(mi or 0) * 60 + float(s or 0)
+            seconds = _duration(value)
+            if seconds is not None:
+                return seconds
     return 20.0
+
+
+def _duration(value: str):
+    """'1h2m3.5s' / '27m14.6s' / '4.4s' -> seconds, or None."""
+    m = re.fullmatch(r'(?:(\d+)h)?(?:(\d+)m)?(?:([\d.]+)s)?', value)
+    if not m or not any(m.groups()):
+        return None
+    h, mi, s = m.groups()
+    return int(h or 0) * 3600 + int(mi or 0) * 60 + float(s or 0)
 
 
 def _is_daily_limit(r: httpx.Response) -> bool:
@@ -406,21 +430,36 @@ def _chat_openai(messages: list, tools: list) -> dict:
         payload['reasoning_effort'] = effort
     headers = {'Authorization': 'Bearer ' + _LLM_API_KEY}
     rate_waits = tool_failures = 0
+    daily_waited = 0.0
     while True:
         payload['model'] = MODEL
         r = httpx.post(f'{LLM_BASE_URL}/chat/completions', json=payload,
                        headers=headers, timeout=httpx.Timeout(LLM_TIMEOUT_S, connect=30.0))
         if r.status_code == 429 and _is_daily_limit(r):
             # Each model is metered separately (Groq free tier: 200K tokens/day for
-            # gpt-oss-120b, independent of gpt-oss-20b's), so a spent model is skipped for
-            # the rest of this process and the turn continues on the next one in
-            # LLM_FALLBACK_MODELS. With none left this is the quota error run_turn reports.
-            _EXHAUSTED_MODELS.add(MODEL)
-            nxt = next((m for m in [MODEL] + LLM_FALLBACK_MODELS if m not in _EXHAUSTED_MODELS), None)
-            if nxt is None:
+            # gpt-oss-120b, independent of gpt-oss-20b's), so a spent model is set aside
+            # until its budget should admit the request again, and the turn continues on
+            # the first model of the chain that is ready -- the primary first, so it is
+            # used again as soon as it can be. With none ready, wait for the soonest if
+            # LLM_DAILY_WAIT_MAX_S allows, else this is the quota error run_turn reports.
+            now = time.time()
+            _MODEL_READY_AT[MODEL] = now + _retry_after(r)
+            chain = list(dict.fromkeys([_PRIMARY_MODEL] + LLM_FALLBACK_MODELS))
+            ready = [m for m in chain if _MODEL_READY_AT.get(m, 0) <= now]
+            if ready:
+                print(f'[warning] {MODEL} is out of its daily token budget; switching to {ready[0]}')
+                MODEL, rate_waits = ready[0], 0
+                continue
+            soonest = min(chain, key=lambda m: _MODEL_READY_AT[m])
+            wait = _MODEL_READY_AT[soonest] - now
+            if daily_waited + wait > LLM_DAILY_WAIT_MAX_S:
                 raise _openai_error(r)
-            print(f'[warning] {MODEL} is out of its daily token budget; switching to {nxt}')
-            MODEL, rate_waits = nxt, 0
+            print(f'[warning] every model is out of its daily token budget; waiting '
+                  f'{wait / 60:.0f}m for {soonest} ({(daily_waited + wait) / 60:.0f}m of '
+                  f'{LLM_DAILY_WAIT_MAX_S / 60:.0f}m allowed this turn)...')
+            time.sleep(wait + 5)
+            daily_waited += wait
+            MODEL, rate_waits = soonest, 0
             continue
         if r.status_code == 429 and rate_waits < RATE_LIMIT_MAX_RETRIES:
             rate_waits += 1
