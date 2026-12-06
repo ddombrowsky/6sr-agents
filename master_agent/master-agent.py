@@ -249,6 +249,48 @@ def _cap_tool_result(text: str) -> str:
             f'...\n{tail}')
 
 
+# Every request re-sends the whole conversation, so on a per-day token budget the cost of
+# a revision grows with the square of its length: on 2026-12-06 three revisions spent
+# three models' 200K-token days. What the model needs in full is the recent past; the old
+# tool results and old call arguments (a write_file carries the whole file) it has already
+# acted on. So, on the wire only: the last LLM_KEEP_RECENT tool results and assistant
+# calls go as they are (results still under LLM_TOOL_RESULT_MAX_CHARS), older ones are
+# shortened to LLM_OLD_MAX_CHARS, and only the latest assistant message keeps its
+# reasoning. `messages` and the saved history are untouched.
+LLM_KEEP_RECENT = int(os.environ.get('LLM_KEEP_RECENT', '3'))
+LLM_OLD_MAX_CHARS = int(os.environ.get('LLM_OLD_MAX_CHARS', '400'))
+
+
+def _shorten(text: str, cap: int, what: str) -> str:
+    if len(text) <= cap:
+        return text
+    return f'{text[:cap]}... [{what} shortened from {len(text)} characters; re-run the call if you need it again]'
+
+
+def _compact(out: list) -> list:
+    results = [i for i, m in enumerate(out) if m['role'] == 'tool']
+    callers = [i for i, m in enumerate(out) if m['role'] == 'assistant' and m.get('tool_calls')]
+    assistants = [i for i, m in enumerate(out) if m['role'] == 'assistant']
+    old_results = set(results[:-LLM_KEEP_RECENT]) if LLM_KEEP_RECENT else set(results)
+    old_callers = set(callers[:-LLM_KEEP_RECENT]) if LLM_KEEP_RECENT else set(callers)
+    for i in assistants[:-1]:
+        out[i].pop('reasoning', None)
+    for i in old_results:
+        out[i]['content'] = _shorten(out[i]['content'], LLM_OLD_MAX_CHARS, 'old tool result')
+    for i in old_callers:
+        for call in out[i]['tool_calls']:
+            fn = call['function']
+            try:
+                args = json.loads(fn['arguments'])
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if isinstance(args, dict):
+                args = {k: _shorten(v, LLM_OLD_MAX_CHARS, 'old argument') if isinstance(v, str) else v
+                        for k, v in args.items()}
+                fn['arguments'] = json.dumps(args)
+    return out
+
+
 def _to_openai(messages: list) -> list:
     out, pending = [], []          # pending: ids of calls not yet answered, in order
     def flush():
@@ -287,7 +329,7 @@ def _to_openai(messages: list) -> list:
         else:
             out.append({'role': role, 'content': str(msg.get('content') or '')})
     flush()
-    return out
+    return _compact(out)
 
 
 def _from_openai(body: dict) -> dict:
@@ -421,7 +463,11 @@ def _chat_openai(messages: list, tools: list) -> dict:
                 print(f'[warning] rejected generation: '
                       f'{str(_error_body(r).get("failed_generation") or "(none returned)")[:2000]}')
             raise _openai_error(r)
-        return {'message': _from_openai(r.json())}
+        body = r.json()
+        usage = body.get('usage') or {}
+        print(f'[info] {MODEL}: prompt {usage.get("prompt_tokens", "?")} + completion '
+              f'{usage.get("completion_tokens", "?")} tokens')
+        return {'message': _from_openai(body)}
 
 
 def _repair_tool_call(failed: str):
@@ -588,7 +634,12 @@ def _message_chars(msg) -> int:
     not harmless for _truncate_messages: under-counting there drops too few messages and
     spends another round trip discovering the prompt is still too long.
     """
-    return sum(len(str(msg.get(key) or '')) for key in ('content', 'thinking'))
+    # Tool-call arguments too: a write_file call carries the whole file. Leaving them out
+    # read a 9100-token request (Groq's count) as ~3200 tokens on 2026-12-06, and
+    # _truncate_messages then dropped 25 messages to cover an overshoot it mismeasured.
+    calls = msg.get('tool_calls') or []
+    return (sum(len(str(msg.get(key) or '')) for key in ('content', 'thinking'))
+            + sum(len(json.dumps(c.get('function', {}), default=str)) for c in calls))
 
 
 _OVERFLOW_RE = re.compile(r'exceeded max context length by (\d+) tokens')
@@ -597,13 +648,21 @@ _OVERFLOW_RE = re.compile(r'exceeded max context length by (\d+) tokens')
 def _truncate_messages(messages: list, error_text: str) -> bool:
     """Drop the oldest non-system messages to shrink the prompt.
 
-    Keeps the system message (if any) and the most recent message (the one
-    that triggered this turn) intact. Returns False if there's nothing left
-    to drop.
+    Keeps the system message (if any), the most recent message, and the most recent
+    user message intact. The last is the task: in a revision it is the one user message
+    of this turn, followed by every tool call made since, so dropping strictly oldest-
+    first removes it as soon as a turn's own tool traffic outgrows the overshoot -- on
+    2026-12-06 that left a revision with no instructions, calling exec(cmd=['refine']).
+    Returns False if there's nothing left to drop.
     """
-    keep_from = 1 if messages and messages[0].get('role') == 'system' else 0
-    droppable = len(messages) - 1 - keep_from  # never drop the last message
-    if droppable <= 0:
+    protected = {len(messages) - 1}
+    if messages and messages[0].get('role') == 'system':
+        protected.add(0)
+    last_user = max((i for i, m in enumerate(messages) if m.get('role') == 'user'), default=None)
+    if last_user is not None:
+        protected.add(last_user)
+    droppable = [i for i in range(len(messages)) if i not in protected]
+    if not droppable:
         return False
 
     match = _OVERFLOW_RE.search(error_text)
@@ -611,17 +670,18 @@ def _truncate_messages(messages: list, error_text: str) -> bool:
         # ~4 chars/token, with a margin since this is a rough estimate.
         target_chars = int(match.group(1)) * 4 * 1.2
         removed_chars = 0
-        removed = 0
-        for msg in messages[keep_from:keep_from + droppable]:
-            removed_chars += _message_chars(msg)
-            removed += 1
+        drop = []
+        for i in droppable:
+            removed_chars += _message_chars(messages[i])
+            drop.append(i)
             if removed_chars >= target_chars:
                 break
     else:
-        removed = max(1, droppable // 2)
+        drop = droppable[:max(1, len(droppable) // 2)]
 
-    del messages[keep_from:keep_from + removed]
-    print(f'[warning] prompt too long; dropped {removed} older message(s) and retrying')
+    for i in reversed(drop):
+        del messages[i]
+    print(f'[warning] prompt too long; dropped {len(drop)} older message(s) and retrying')
     return True
 
 
