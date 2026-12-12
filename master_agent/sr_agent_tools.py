@@ -35,6 +35,24 @@ def get_uptime() -> str:
     return result.stdout.strip()
 
 
+# Most characters one read_file call returns. Above the largest main.py in any population
+# (~29k), far below a data log: on 2026-12-10 a whole-file read of a 490KB jsonl overflowed
+# a local model's context and killed the revision.
+READ_FILE_MAX_CHARS = 32000
+
+
+def _cap_read(text: str) -> str:
+    """Cut `text` at a line boundary if it is over READ_FILE_MAX_CHARS, and say so."""
+    if len(text) <= READ_FILE_MAX_CHARS:
+        return text
+    cut = text.rfind('\n', 0, READ_FILE_MAX_CHARS)
+    if cut <= 0:
+        cut = READ_FILE_MAX_CHARS
+    return (text[:cut] + f'\n... (truncated: showing {cut} of {len(text)} characters. Use '
+            f'line_start/line_end to page through the rest, or exec to process a large '
+            f'file with a script instead of reading it)')
+
+
 def read_file(path: str = '', depth=None, line_start=None, line_end=None,
               lines_start=None, lines_end=None, start=None, end=None) -> str:
     # Accept line_start/line_end and lines_start/lines_end as aliases (the model
@@ -69,7 +87,7 @@ def read_file(path: str = '', depth=None, line_start=None, line_end=None,
                 chunk = f'... ({s} lines before line {s + 1})\n' + chunk
             if e < len(lines):
                 chunk += f'\n... ({len(lines) - e} more lines after line {e})'
-            return chunk
+            return _cap_read(chunk)
         # Some models pass depth=N expecting the first N lines (a parameter they
         # know from other agent environments). Honour it: it saves response
         # tokens and gives the model what it asked for. Found in the wild
@@ -94,7 +112,7 @@ def read_file(path: str = '', depth=None, line_start=None, line_end=None,
                     pass  # small file: return full content, ignore depth
                 elif len(file_lines) > depth:
                     content = '\n'.join(file_lines[:depth]) + f'\n... ({len(file_lines) - depth} more lines)'
-        return content
+        return _cap_read(content)
     except Exception as e:
         return f'error: {e}'
 

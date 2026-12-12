@@ -282,7 +282,7 @@
     "type": "function",
     "function": {
       "name": "read_file",
-      "description": "Read and return the contents of a file at the given path. Use depth=N to read only the first N lines, or line_start/line_end (or their aliases start/end) to page through a range of lines (1-indexed). If neither is given, reads the whole file.",
+      "description": "Read and return the contents of a file at the given path. Use depth=N to read only the first N lines, or line_start/line_end (or their aliases start/end) to page through a range of lines (1-indexed). If neither is given, reads the whole file. One call returns at most 32000 characters; for a large data file, use exec to run a script over it instead.",
       "parameters": {
         "type": "object",
         "properties": {

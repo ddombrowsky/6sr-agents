@@ -27,7 +27,7 @@ python3 monitor.py --ensure-recorder
 # PACING dict, so once.sh and emperor.sh run the monitor at the same cadence.
 # Which Ollama model master-agent.py revises with (a MODEL_NICKNAMES key in
 # master-agent.py: kimi, glm, ...). Pick per run with `MASTER_AGENT_MODEL=glm ./once.sh`;
-# otherwise qwen (local qwen3.5:9b), regardless of what env.sh says. An unknown nickname silently falls back
+# otherwise qwen (local qwen4), regardless of what env.sh says. An unknown nickname silently falls back
 # to gpt, so check the first revision transcript if in doubt. Ignored when
 # REVISION_MODE=manual below, since that path never calls the model.
 export MASTER_AGENT_MODEL=${CALLER_MODEL:-qwen}

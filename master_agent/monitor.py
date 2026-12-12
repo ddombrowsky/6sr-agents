@@ -319,7 +319,11 @@ TEMPLATE_SPAWNS_PER_CYCLE = 2
 # The ~25% of cycles that revise nothing are not a failure mode -- every newcomer still
 # gets DOMAIN.tweak_config or DOMAIN.seed_config, the same exploration the fallback path
 # has always done.
-REVISIONS_PER_CYCLE = 3
+#
+# Lowered from 3 to 1 on 2026-12-11 for local models: one qwen4 revision takes ~4.5h on
+# this host. The other newcomers get the mechanical tweak/seed described above. Explores
+# are first in line for the one slot (see `ordered` in run()).
+REVISIONS_PER_CYCLE = 1
 REVISION_CHANCE = 0.75
 
 OBSERVE_FAILURE_SLEEP = 300   # seconds to wait before retrying a cycle that got no obs
@@ -2188,7 +2192,6 @@ def run():
         # scoring, culling or spawning. A failed newcomer is skipped instead: it is not
         # started, so it stays a checked-out-but-never-started clone and the next cycle's
         # `strat_manager.py prune` drops it.
-        provisioned = []
         for spec in specs:
             try:
                 provision_strategy(**spec, leaderboard=leaderboard, obs=obs,
@@ -2197,13 +2200,13 @@ def run():
                 traceback.print_exc()
                 print(f'Provisioning {spec["name"]} failed ({e}); skipping it this cycle')
                 continue
-            provisioned.append(spec)
-
-        # Start the newcomers, plus any top-N strategy that's currently stopped
-        # (reload state first since strat_manager.py clone/stop wrote to disk)
-        for spec in provisioned:
+            # Started here, not after the whole batch: a never-started clone is pruned by
+            # the next cycle, so a cycle that died during a later revision used to lose the
+            # finished ones too (2026-12-10: a passing 4.5h revision went that way).
             subprocess.run(['/opt/strat_manager.py', 'start', spec['name']])
 
+        # Start any top-N strategy that's currently stopped (reload state first since
+        # strat_manager.py clone/stop/start wrote to disk)
         fresh_state = load_state()
         restarted = set()
         for name, _ in performances[:KEEP_TOP_N]:

@@ -32,7 +32,7 @@ MODEL_NICKNAMES = {
     'gpt': 'gpt-oss:120b-cloud',
     'glm': 'glm-5.3-flash:cloud',
     'kimi': 'kimi-k3:cloud',
-    'qwen': 'qwen3.5:9b',
+    'qwen': 'qwen4',
     'buck': 'wonderful_buck_321/sixsr',
     'granite': 'granite4.1:8b',
 }
@@ -262,6 +262,16 @@ def _message_chars(msg) -> int:
 
 _OVERFLOW_RE = re.compile(r'exceeded max context length by (\d+) tokens')
 
+# How a backend says the prompt does not fit: Ollama cloud's wording, then local Ollama's
+# ("the prompt is longer than the context length currently available to the model"), which
+# used to escape run_turn as a traceback and cost the revision (2026-12-10).
+_TOO_LONG_MARKERS = ('prompt too long', 'prompt is longer than the context length')
+
+
+def _is_prompt_too_long(error_text: str) -> bool:
+    lowered = error_text.lower()
+    return any(marker in lowered for marker in _TOO_LONG_MARKERS)
+
 
 def _truncate_messages(messages: list, error_text: str) -> bool:
     """Drop the oldest non-system messages to shrink the prompt.
@@ -401,7 +411,7 @@ def run_turn(messages: list) -> str:
             response = client.chat(MODEL, messages=messages, tools=TOOL_SCHEMAS, think=_should_think())
         except ResponseError as e:
             error_text = str(e)
-            if 'prompt too long' in error_text.lower() and _truncate_messages(messages, error_text):
+            if _is_prompt_too_long(error_text) and _truncate_messages(messages, error_text):
                 server_error_retries = 0
                 continue
             if e.status_code == 429:
