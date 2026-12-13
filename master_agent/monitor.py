@@ -8,7 +8,7 @@ clones of the best distinct performers plus TEMPLATE_SPAWNS_PER_CYCLE pulled fre
 the domain's template repo, all with slightly tweaked/revised parameters. It then makes
 sure those plus the rest of the top N are running -- so the rank-based cull stops three per
 cycle simply because three are added. Up to REVISIONS_PER_CYCLE of the newcomers are handed
-to the LLM (and only on REVISION_CHANCE of cycles) -- currently all of them -- each with a
+to the LLM (and only on REVISION_CHANCE of cycles) -- currently one, drawn at random -- with a
 prompt matching its role, ROLE_REFINE for a clone or ROLE_EXPLORE for a template spawn; see
 _revision_budget and domain.ROLE_*.
 If the population is below KEEP_TOP_N (e.g. after strategies were removed via
@@ -316,15 +316,18 @@ TEMPLATE_SPAWNS_PER_CYCLE = 2
 # an accepted trade, and it only binds if the model hangs -- REVISION_TIMEOUT reads from
 # the environment, so it can be lowered without a code edit if cycles run long.
 #
-# The ~25% of cycles that revise nothing are not a failure mode -- every newcomer still
+# REVISION_CHANCE is 1.0 since 2026-12-13 (operator's call): every cycle revises one
+# newcomer. The two it does not revise are the mechanical control group. Below 1.0, the
+# cycles that revise nothing are not a failure mode -- every newcomer still
 # gets DOMAIN.tweak_config or DOMAIN.seed_config, the same exploration the fallback path
 # has always done.
 #
 # Lowered from 3 to 1 on 2026-12-11 for local models: one qwen4 revision takes ~4.5h on
-# this host. The other newcomers get the mechanical tweak/seed described above. Explores
-# are first in line for the one slot (see `ordered` in run()).
+# this host. The other newcomers get the mechanical tweak/seed described above. The one
+# slot goes to a uniformly random newcomer (2026-12-13; see `revising` in run()): with one
+# clone and two template spawns, the clone gets it on 1/3 of cycles.
 REVISIONS_PER_CYCLE = 1
-REVISION_CHANCE = 0.75
+REVISION_CHANCE = 1.0
 
 OBSERVE_FAILURE_SLEEP = 300   # seconds to wait before retrying a cycle that got no obs
 # Override with the CYCLE_SLEEP env var rather than editing this literal.
@@ -956,8 +959,8 @@ def _revision_budget():
     alike), so the REVISIONS_PER_CYCLE ceiling holds even on a backfill cycle that seeds
     eight strategies at once. That used to be eight back-to-back REVISION_TIMEOUT waits.
 
-    All-or-nothing, not a per-candidate coin flip: the ~25% of cycles that return 0 are
-    the control arm, a whole batch built by DOMAIN.tweak_config / DOMAIN.seed_config
+    All-or-nothing, not a per-candidate coin flip: any cycles that return 0 (none at
+    REVISION_CHANCE 1.0) are a control arm, a whole batch built by DOMAIN.tweak_config / DOMAIN.seed_config
     alone, which is what the revised batches are compared against.
 
     When in 'manual' mode, there is effectively no revision budget limit.
@@ -2174,14 +2177,12 @@ def run():
                 role=ROLE_EXPLORE,
             ))
 
-        # Every newcomer gets revised now, so there is no target draw. When the budget is
-        # short of the batch (a backfill cycle already spent some of it, or
-        # REVISIONS_PER_CYCLE was lowered), explore goes first: it is the scarce role and
-        # the only one that can introduce logic the population does not already run.
+        # When the budget is short of the batch, which newcomers get it is a uniform draw.
+        # Explores used to go first, so at a budget of 1 a clone was never revised and the
+        # best strategy's child only ever got the mechanical tweak (see REVISIONS_PER_CYCLE).
         # Everything not revised falls back to DOMAIN.tweak_config / DOMAIN.seed_config,
         # exactly as it always has when the model was unavailable.
-        ordered = sorted(specs, key=lambda s: s['role'] != ROLE_EXPLORE)
-        revising = {s['name'] for s in ordered[:budget]}
+        revising = {s['name'] for s in random.sample(specs, min(budget, len(specs)))}
         print(f'Revision budget {budget}/{len(specs)}; revising '
               f'{", ".join(sorted(revising)) or "nothing"} this cycle '
               f'({", ".join(s["name"] + "/" + s["role"] for s in specs)})')
