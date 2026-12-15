@@ -374,6 +374,175 @@ def _estimate_context_tokens(messages: list) -> int:
     return sum(_message_chars(msg) for msg in messages) // 4
 
 
+# --- Context budget for local models ------------------------------------------------------
+#
+# Local Ollama never tells us a prompt is too long. Past the window it silently drops the
+# oldest messages itself (keeping the system prompt), so _truncate_messages above -- which
+# waits for an error -- never runs. Found in the wild 2026-12-14 (seed_9d273ce698ce, qwen4
+# on CPU): once the conversation reached ~62k of the 65,536 window, every request had a
+# different prefix after Ollama's trim, so the prompt cache missed and each request
+# reprocessed all ~65k tokens at ~8 tok/s -- four requests of 2h05m-2h13m, against 1-10
+# minutes while the cache held. Two of those left ~100 tokens to answer in and were cut off
+# at the limit (`truncated = 1` in the Ollama log). The revision took 14.6 hours.
+#
+# So for local models this file keeps the prompt under budget itself, before sending:
+#   * the size is measured, not guessed: Ollama's prompt_eval_count counts the whole
+#     prompt even when most of it came from the cache (checked 2026-12-14: 1,070 tokens
+#     reported for a request that took 5.6s against 99s uncached), so each reply calibrates
+#     the chars-per-token ratio. The old ~4 chars/token read that run as ~35k tokens while
+#     Ollama held ~65k; the 35 KB of tool schemas sent with every request were not counted
+#     at all.
+#   * it compacts rarely and deeply: each compaction changes the prefix and so costs one
+#     full uncached reprocess, so when the prompt would pass CONTEXT_COMPACT_AT it is cut
+#     to CONTEXT_COMPACT_TO in one go, leaving room for many more turns before the next.
+#   * it shortens before it deletes: old tool results (mostly exec output) are replaced by
+#     a one-line note, old reasoning is dropped and big tool-call arguments (a write_file
+#     carries the whole file) are stubbed, so the model still sees which calls it made.
+#     Whole old exchanges are dropped only if that is not enough. The system prompt, every
+#     user message (the task and any corrections) and the last CONTEXT_KEEP_RECENT
+#     messages are never touched.
+#   * num_ctx and num_predict are sent explicitly, so the arithmetic matches the server
+#     and a reply always has CONTEXT_REPLY_RESERVE tokens to land in.
+#
+# Cloud models are left alone: their windows are larger, and they do report overflow,
+# which _truncate_messages handles.
+#
+# CONTEXT_WINDOW must equal the server's OLLAMA_CONTEXT_LENGTH (65536 on this host): a
+# different num_ctx makes Ollama reload the model, which on this host takes minutes.
+CONTEXT_WINDOW = int(os.environ.get('MASTER_AGENT_NUM_CTX', '65536'))
+CONTEXT_REPLY_RESERVE = int(os.environ.get('MASTER_AGENT_NUM_PREDICT', '8192'))
+CONTEXT_COMPACT_AT = CONTEXT_WINDOW - CONTEXT_REPLY_RESERVE - 2048
+CONTEXT_COMPACT_TO = CONTEXT_WINDOW // 2
+CONTEXT_KEEP_RECENT = 6
+_ELIDE_MIN_CHARS = 400          # results shorter than this are not worth a stub
+_ELIDE_ARG_MIN_CHARS = 1000     # tool-call string arguments longer than this get stubbed
+
+# Characters per token, recalibrated from prompt_eval_count after every reply. Starts
+# conservative: code, JSON and numbers run well under the usual 4 (the 2026-12-14 test
+# above measured ~2.3).
+_chars_per_token = 2.5
+
+
+def _local_context_managed() -> bool:
+    return not _is_cloud_model(MODEL)
+
+
+def _chat_options():
+    if not _local_context_managed():
+        return None
+    return {'num_ctx': CONTEXT_WINDOW, 'num_predict': CONTEXT_REPLY_RESERVE}
+
+
+def _prompt_chars(messages: list) -> int:
+    # TOOL_SCHEMAS read at call time: it is filtered per domain further down this file.
+    return sum(_message_chars(m) for m in messages) + len(json.dumps(TOOL_SCHEMAS))
+
+
+def _prompt_tokens(messages: list) -> int:
+    return int(_prompt_chars(messages) / _chars_per_token)
+
+
+def _calibrate(messages_sent_chars: int, response) -> None:
+    """Update _chars_per_token from the size Ollama actually measured."""
+    global _chars_per_token
+    try:
+        prompt_tokens = int(response.get('prompt_eval_count') or 0)
+    except (AttributeError, TypeError, ValueError):
+        return
+    if prompt_tokens < 500:      # too small to say much about the ratio
+        return
+    # Clamped so one odd reading (an image, a template change) cannot swing the budget
+    # far; 1.5 is denser than anything this prompt contains.
+    _chars_per_token = min(4.0, max(1.5, messages_sent_chars / prompt_tokens))
+
+
+def _elide_message(msg: dict) -> bool:
+    """Shorten one old message in place. True if it got smaller."""
+    before = _message_chars(msg)
+    role = msg.get('role')
+    if role == 'tool':
+        content = str(msg.get('content') or '')
+        if len(content) >= _ELIDE_MIN_CHARS and not content.startswith('[elided'):
+            first = content.strip().splitlines()[0][:120] if content.strip() else ''
+            msg['content'] = (f'[elided to save context: {msg.get("name", "tool")} result, '
+                              f'{len(content)} chars, began: {first!r}. Run the call again '
+                              f'if you still need it.]')
+    elif role == 'assistant':
+        if msg.get('thinking'):
+            msg.pop('thinking', None)
+        content = str(msg.get('content') or '')
+        if len(content) > 2 * _ELIDE_ARG_MIN_CHARS:
+            msg['content'] = (content[:_ELIDE_ARG_MIN_CHARS]
+                              + f'\n[... {len(content) - _ELIDE_ARG_MIN_CHARS} more chars '
+                              f'elided to save context]')
+        for call in msg.get('tool_calls') or []:
+            fn = call.get('function') or {}
+            args = fn.get('arguments')
+            if not isinstance(args, dict):
+                continue
+            for key, value in list(args.items()):
+                if isinstance(value, str) and len(value) > _ELIDE_ARG_MIN_CHARS:
+                    args[key] = f'[elided to save context: {len(value)} chars]'
+    return _message_chars(msg) < before
+
+
+def _compact_messages(messages: list) -> bool:
+    """Bring the prompt down to CONTEXT_COMPACT_TO, in place. True if anything changed.
+
+    Oldest first. Protected: a leading system message, every user message, and the last
+    CONTEXT_KEEP_RECENT messages.
+    """
+    target = CONTEXT_COMPACT_TO
+    tail_start = max(0, len(messages) - CONTEXT_KEEP_RECENT)
+
+    def protected(i):
+        return (i >= tail_start or messages[i].get('role') == 'user'
+                or (i == 0 and messages[0].get('role') == 'system'))
+
+    changed = False
+    for i in range(tail_start):
+        if _prompt_tokens(messages) <= target:
+            return changed
+        if not protected(i) and _elide_message(messages[i]):
+            changed = True
+
+    # Still over: drop whole old exchanges -- an assistant message together with the tool
+    # results that answer it, so no tool result is left without its call.
+    i = 0
+    while _prompt_tokens(messages) > target:
+        tail_start = max(0, len(messages) - CONTEXT_KEEP_RECENT)
+        while i < tail_start and (protected(i) or messages[i].get('role') != 'assistant'):
+            i += 1
+        if i >= tail_start:
+            break
+        j = i + 1
+        while j < len(messages) and messages[j].get('role') == 'tool':
+            j += 1
+        if j > tail_start:
+            break       # its results reach into the protected tail; keep the pair whole
+        del messages[i:j]
+        changed = True
+    return changed
+
+
+def _fit_context(messages: list) -> None:
+    """Compact before sending if this request would pass CONTEXT_COMPACT_AT."""
+    if not _local_context_managed():
+        return
+    before = _prompt_tokens(messages)
+    if before <= CONTEXT_COMPACT_AT:
+        return
+    count_before = len(messages)
+    _compact_messages(messages)
+    after = _prompt_tokens(messages)
+    print(f'[info] context ~{before} tokens is over the {CONTEXT_COMPACT_AT} budget; '
+          f'compacted to ~{after} ({count_before - len(messages)} message(s) dropped, '
+          f'older tool output elided). The next request reprocesses the whole prompt.')
+    if after > CONTEXT_COMPACT_AT:
+        print(f'[warning] still ~{after} tokens after compaction: the protected messages '
+              f'alone are over budget, so Ollama may trim the prompt itself')
+
+
 def _call_signature(tool_call) -> str:
     """Stable key for 'the model just made this exact call again'."""
     fn = tool_call['function']
@@ -406,9 +575,12 @@ def run_turn(messages: list) -> str:
     repeats = 0
     while True:
         print('...')
-        print(f'[info] estimated context size: ~{_estimate_context_tokens(messages)} tokens')
+        _fit_context(messages)
+        sent_chars = _prompt_chars(messages)
+        print(f'[info] estimated context size: ~{_prompt_tokens(messages)} tokens')
         try:
-            response = client.chat(MODEL, messages=messages, tools=TOOL_SCHEMAS, think=_should_think())
+            response = client.chat(MODEL, messages=messages, tools=TOOL_SCHEMAS,
+                                   think=_should_think(), options=_chat_options())
         except ResponseError as e:
             error_text = str(e)
             if _is_prompt_too_long(error_text) and _truncate_messages(messages, error_text):
@@ -456,6 +628,9 @@ def run_turn(messages: list) -> str:
             time.sleep(SERVER_ERROR_RETRY_DELAY)
             continue
         server_error_retries = 0
+        _calibrate(sent_chars, response)
+        if response.get('done_reason') == 'length':
+            print(f'[warning] reply hit the {CONTEXT_REPLY_RESERVE}-token cap and was cut off')
         message = response['message']
         if hasattr(message, 'model_dump'):
             message = message.model_dump(exclude_none=True)
