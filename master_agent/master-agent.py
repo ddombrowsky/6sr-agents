@@ -117,7 +117,7 @@ REVISION_MAX_ATTEMPTS = int(os.environ.get('REVISION_MAX_ATTEMPTS', '3'))
 REQUIREMENTS_PATH = os.environ.get('REQUIREMENTS_PATH', '/opt/agents/requirements.txt')
 
 # The two jobs a newcomer can be handed, passed by monitor.py as the 6th argv of
-# `revise-strategy`. `refine` is a clone of a leader: improve on a parent with a real
+# `revise-strategy`. `refine` is a clone of a leader: outscore a parent with a real
 # record. `explore` is a fresh template spawn with no meaningful parent, asked for
 # something structurally different from what the population already runs.
 #
@@ -690,7 +690,7 @@ def _build_sdex_revision_system_prompt():
     'Each cycle monitor.py creates a small batch of new strategies -- clones of the best '
     'current performers, plus one pulled fresh from the template -- and hands each of '
     'them to you before it starts trading. The user message tells you which job you have '
-    'for this one: `refine` (improve on a parent with a real track record) or `explore` '
+    'for this one: `refine` (outscore a parent with a real track record) or `explore` '
     '(a fresh template strategy with no meaningful parent, where the job is to try '
     'something the population is not already doing). Everything below applies to both. '
     "You have full read/write/exec access to the strategy's directory and may change "
@@ -1109,7 +1109,7 @@ def _build_forecast_revision_system_prompt():
     'system). Each cycle monitor.py creates a small batch of new strategies -- clones of '
     'the best current performers, plus one pulled fresh from the template -- and hands '
     'each of them to you before it starts. The user message tells you which job you have '
-    'for this one: `refine` (improve on a parent with a real track record) or `explore` '
+    'for this one: `refine` (outscore a parent with a real track record) or `explore` '
     '(a fresh template strategy with no meaningful parent, where the job is to try '
     'something the population is not already doing). Everything below applies to both. '
     "You have full read/write/exec access to the strategy's directory and may change "
@@ -1210,7 +1210,7 @@ def _build_maker_revision_system_prompt():
     'Stellar DEX (MAKER.md). Each cycle monitor.py creates a small batch of new '
     'strategies -- clones of the best current performers, plus one pulled fresh from the '
     'template -- and hands each of them to you before it starts. The user message tells '
-    'you which job you have for this one: `refine` (improve on a parent with a real track '
+    'you which job you have for this one: `refine` (outscore a parent with a real track '
     'record) or `explore` (a fresh template strategy with no meaningful parent, where the '
     'job is to try something the population is not already doing). You have full '
     "read/write/exec access to the strategy's directory.\n\n"
@@ -1341,7 +1341,7 @@ def _build_kalshi_revision_system_prompt():
     'Each cycle monitor.py creates a small batch of new strategies -- clones of the '
     'best current performers, plus one pulled fresh from the template -- and hands each '
     'to you before it starts forecasting. The user message tells you which job you have: '
-    '`refine` (improve on a parent with a real track record) or `explore` (a fresh '
+    '`refine` (outscore a parent with a real track record) or `explore` (a fresh '
     'template strategy with no meaningful parent, where the job is to try something the '
     'population is not already doing).\n\n'
     'THE GAME: main.py\'s decide(market, history, state, config) is handed ONE currently '
@@ -1398,7 +1398,7 @@ def _build_null_revision_system_prompt():
     'promote -- on a game that costs nothing and resolves instantly. Each cycle '
     'monitor.py creates a small batch of new strategies (clones of the best current '
     'performers, plus one pulled fresh from the template) and hands each to you before '
-    'it starts. The user message says which job you have: `refine` (improve on a parent '
+    'it starts. The user message says which job you have: `refine` (outscore a parent '
     'with a track record) or `explore` (a fresh template spawn, where the job is to try '
     'something the population is not already doing). You have full read/write/exec '
     "access to the strategy's directory.\n\n"
@@ -1427,8 +1427,8 @@ def _build_null_revision_system_prompt():
     f'picks) over the strategy\'s judged picks in the last {_FACTS["window_rounds"]} '
     'rounds, as recorded by the recorder. Nothing in state.json is scored. The window is '
     'rolling, so a strategy cannot climb by being old; a skipped round scores nothing. '
-    f'The null baseline is {_FACTS["null_baseline"]}. Beating it is the entire '
-    'objective.\n\n'
+    f'The null baseline is {_FACTS["null_baseline"]}. Beating it is the floor '
+    'for every strategy; a `refine` must also beat its parent\'s score.\n\n'
     'There is no backtester tool, but you have the history: an `exec` that loads '
     f'{_FACTS["flips_path"]} and measures how often a candidate rule would have been '
     'right over the published rounds is real evidence and worth doing before you commit. '
@@ -1498,7 +1498,7 @@ def _build_yield_revision_system_prompt():
     'to, and earns what that reserve pays for as long as it holds it. Each cycle '
     'monitor.py creates a small batch of new strategies (clones of the best current '
     'performers, plus one pulled fresh from the template) and hands each to you before it '
-    'starts. The user message says which job you have: `refine` (improve on a parent with '
+    'starts. The user message says which job you have: `refine` (outscore a parent with '
     'a track record) or `explore` (a fresh template spawn, where the job is to try '
     'something the population is not already doing). You have full read/write/exec access '
     "to the strategy's directory.\n\n"
@@ -1656,7 +1656,7 @@ def _build_draftkings_revision_system_prompt():
     'domain_draftkings.py). Each cycle monitor.py creates a small batch of new '
     'strategies -- clones of the best current performers, plus one pulled fresh from the '
     'template -- and hands each to you before it starts betting. The user message tells '
-    'you which job you have: `refine` (improve on a parent with a real track record) or '
+    'you which job you have: `refine` (outscore a parent with a real track record) or '
     '`explore` (a fresh template strategy with no meaningful parent, where the job is to '
     'try something the population is not already doing).\n\n'
     'THE GAME: main.py\'s decide(game, record, state, config) is handed ONE '
@@ -1737,7 +1737,7 @@ def _build_dknfl_revision_system_prompt():
     'by hand; see domain_dknfl.py). Each cycle monitor.py creates a small batch of new '
     'strategies -- clones of the best current performers, plus one pulled fresh from the '
     'template -- and hands each to you before it builds anything. The user message tells '
-    'you which job you have: `refine` (improve on a parent with a real track record) or '
+    'you which job you have: `refine` (outscore a parent with a real track record) or '
     '`explore` (a fresh template strategy with no meaningful parent, where the job is to '
     'try something the population is not already doing).\n\n'
     'THE GAME: every NFL Classic slate (a DraftKings draft group: one player pool, one '
@@ -1805,7 +1805,7 @@ def _build_numerai_revision_system_prompt():
     'and no money here; a strategy is a MODEL. Each cycle monitor.py creates a few new '
     'strategies (clones of the best performers, plus one fresh from the template) and '
     'hands each to you before it starts. The user message says which job you have: '
-    '`refine` (improve on a parent with a score) or `explore` (a fresh template spawn: '
+    '`refine` (outscore a parent with a score) or `explore` (a fresh template spawn: '
     'try something the population is not already doing). You have full read/write/exec '
     "access to the strategy's directory.\n\n"
     'THE GENOME IS model.py, not main.py. It defines `fit(X, y, eras, config, data=None)` '
@@ -1964,8 +1964,8 @@ def _refine_prompt_numerai(strategy_name, parent_name, strategy_path, parent_sco
         f"The clone's model.py (the genome -- edit this, not only config.json):\n"
         f'```python\n{model_py}\n```\n\n'
         f'Current leaderboard (strategy name -> score): {json.dumps(leaderboard)}\n\n'
-        f'Revise the clone at `{strategy_path}` however you think will improve on its '
-        f'parent, check it with `backtest_numerai_strategy`, then commit your changes to '
+        f'Revise the clone at `{strategy_path}` so that it beats its '
+        f'parent\'s score (see THE GOAL below), check it with `backtest_numerai_strategy`, then commit your changes to '
         f'a new git branch inside that directory.'
     )
 
@@ -2564,6 +2564,78 @@ def _save_revision_history(strategy_path: Path, messages: list) -> None:
         json.dump(trimmed, f)
 
 
+# How a refine checks that it beat its parent, per domain. Every refine prompt ends with
+# _refine_goal's text, so the goal is stated once for all domains and cannot drift apart
+# the way the per-domain prompts did.
+_REFINE_EVIDENCE = {
+    'null': "use `exec` to replay the parent's unchanged rule and yours over the same "
+            "published flips",
+    'numerai': "run `backtest_numerai_strategy` on the parent's unchanged model.py and "
+               "on yours",
+    'forecast': "run `backtest_forecast_strategy` on the parent's unchanged code and on "
+                "yours",
+    'kalshi': "run `backtest_kalshi_strategy` on the parent's unchanged code and on yours",
+    'yield': "run `backtest_yield_strategy` on the parent's unchanged code and on yours",
+    'sdex_maker': "run `backtest_maker_strategy` (or `sweep_maker_config`) on the "
+                  "parent's unchanged code and on yours",
+    'draftkings': "run `backtest_draftkings_strategy` on the parent's unchanged code and "
+                  "on yours",
+    'dknfl': "run `backtest_dknfl_strategy` on the parent's unchanged code and on yours",
+}
+_REFINE_EVIDENCE_DEFAULT = ("run `backtest_strategy` on the parent's unchanged code and "
+                            "on yours")
+
+
+def _fmt_score(value) -> str:
+    try:
+        return f'{float(value):g}'
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _refine_goal(parent_name, parent_score, leaderboard) -> str:
+    """The goal every refine prompt ends with: beat the top score, not a good-enough one.
+
+    Added 2026-12-15. Before it, each domain's refine prompt said only "revise the clone
+    however you think will improve on its parent", and a null refine of the leader spent
+    the whole slot on an incremental file reader that made pick-for-pick the same calls
+    as its parent (clone_4a7e5318491c: 8557 of 8557 identical).
+    """
+    top_name, top_score = None, None
+    try:
+        scored = [(float(v), k) for k, v in (leaderboard or {}).items()]
+        if scored:
+            top_score, top_name = max(scored)
+    except (TypeError, ValueError):
+        pass
+    try:
+        parent_is_top = top_score is None or float(parent_score) >= top_score
+    except (TypeError, ValueError):
+        parent_is_top = top_name in (None, parent_name)
+    if parent_is_top:
+        target = (f'`{parent_name}` holds the top score on the leaderboard '
+                  f'({_fmt_score(parent_score)}). Your clone has to score higher than '
+                  f'that.')
+    else:
+        target = (f'`{parent_name}` scored {_fmt_score(parent_score)} this cycle; the top '
+                  f'of the leaderboard is `{top_name}` at {_fmt_score(top_score)}. Your '
+                  f'clone has to score higher than its parent, and the real target is the '
+                  f'top score.')
+    evidence = _REFINE_EVIDENCE.get(_DOMAIN.NAME, _REFINE_EVIDENCE_DEFAULT)
+    return (
+        f'THE GOAL. This system is trying to beat the top score, not to reach a '
+        f'good-enough one. {target} Matching the parent is not success.\n\n'
+        f'A clone that ends up making the same decisions as its parent adds nothing to '
+        f'the population, however much cleaner, faster or sturdier its code is. '
+        f'Refactoring, speed-ups and error handling may come along with your change but '
+        f'do not count as the improvement: change what the strategy decides.\n\n'
+        f'Before committing, {evidence}, and give both results in your final message. '
+        f'If nothing you try beats the parent on that evidence, commit the most promising '
+        f'change you found anyway and say plainly that it did not beat the parent. Do not '
+        f'leave the clone deciding exactly as its parent does.'
+    )
+
+
 def _refine_prompt(strategy_name, parent_name, strategy_path, parent_score,
                    leaderboard, price_line) -> str:
     """The clone case: a parent with a real track record to improve on.
@@ -2588,8 +2660,8 @@ def _refine_prompt(strategy_name, parent_name, strategy_path, parent_score,
         f"edit to change trading logic, not just config.json):\n```python\n{clone_main_py}\n```\n\n"
         f'Current leaderboard (strategy name -> score, all strategies currently '
         f'running, including any you revised in previous cycles): {json.dumps(leaderboard)}\n\n'
-        f'Revise the clone at `{strategy_path}` however you think will improve on its '
-        f'parent, then commit your changes to a new git branch inside that directory. '
+        f'Revise the clone at `{strategy_path}` so that it beats its '
+        f'parent\'s score (see THE GOAL below), then commit your changes to a new git branch inside that directory. '
         f'Any buy_below/sell_above you set must be anchored to the current price above, '
         f'not to an assumed or remembered price level.'
     )
@@ -2681,8 +2753,8 @@ def _refine_prompt_forecast(strategy_name, parent_name, strategy_path, parent_sc
         f"```python\n{clone_main_py}\n```\n\n"
         f'Current leaderboard (strategy name -> score, all strategies currently '
         f'running, including any you revised in previous cycles): {json.dumps(leaderboard)}\n\n'
-        f'Revise the clone at `{strategy_path}` however you think will improve on its '
-        f'parent, then commit your changes to a new git branch inside that directory.'
+        f'Revise the clone at `{strategy_path}` so that it beats its '
+        f'parent\'s score (see THE GOAL below), then commit your changes to a new git branch inside that directory.'
     )
 
 
@@ -2717,8 +2789,8 @@ def _refine_prompt_null(strategy_name, parent_name, strategy_path, parent_score,
         f"```python\n{clone_main_py}\n```\n\n"
         f'Current leaderboard (strategy name -> score, all strategies currently '
         f'running, including any you revised in previous cycles): {json.dumps(leaderboard)}\n\n'
-        f'Revise the clone at `{strategy_path}` however you think will improve on its '
-        f'parent, then commit your changes to a new git branch inside that directory.'
+        f'Revise the clone at `{strategy_path}` so that it beats its '
+        f'parent\'s score (see THE GOAL below), then commit your changes to a new git branch inside that directory.'
     )
 
 
@@ -2801,8 +2873,8 @@ def _refine_prompt_yield(strategy_name, parent_name, strategy_path, parent_score
         f'{json.dumps(leaderboard)}\n\n'
         f'Scores near {_FACTS["starting_score"]:.0f} mean the strategy is tracking the '
         f'null; well below it means it either paid for rotations that did not pay off or '
-        f'spent time out of the market. Revise the clone at `{strategy_path}` however you '
-        f'think will improve on its parent, then commit your changes to a new git branch '
+        f'spent time out of the market. Revise the clone at `{strategy_path}` so that it beats its '
+        f'parent\'s score (see THE GOAL below), then commit your changes to a new git branch '
         f'inside that directory.'
     )
 
@@ -2945,8 +3017,8 @@ def _refine_prompt_kalshi(strategy_name, parent_name, strategy_path, parent_scor
         f"```python\n{clone_main_py}\n```\n\n"
         f'Current leaderboard (strategy name -> score, all strategies currently '
         f'running, including any you revised in previous cycles): {json.dumps(leaderboard)}\n\n'
-        f'Revise the clone at `{strategy_path}` however you think will improve on its '
-        f'parent, then run backtest_kalshi_strategy to check your change before '
+        f'Revise the clone at `{strategy_path}` so that it beats its '
+        f'parent\'s score (see THE GOAL below), then run backtest_kalshi_strategy to check your change before '
         f'committing, and commit to a new git branch inside that directory when done.'
     )
 
@@ -3065,8 +3137,8 @@ def _refine_prompt_maker(strategy_name, parent_name, strategy_path, parent_score
         f'Current leaderboard (strategy name -> score, all strategies currently '
         f'running, including any you revised in previous cycles): {json.dumps(leaderboard)}\n\n'
         f'{_MAKER_BASIS_BRIEF}'
-        f'Revise the clone at `{strategy_path}` however you think will improve on its '
-        f'parent, then commit your changes to a new git branch inside that directory. '
+        f'Revise the clone at `{strategy_path}` so that it beats its '
+        f'parent\'s score (see THE GOAL below), then commit your changes to a new git branch inside that directory. '
         f'The entry point is `quote(book, state, config)` -- test your revision with '
         f'`backtest_maker_strategy` and check that `decide_source` is '
         f'"main.py:quote" and `beats_null` is true before committing.\n\n'
@@ -3173,8 +3245,8 @@ def _refine_prompt_draftkings(strategy_name, parent_name, strategy_path, parent_
         f'Scores near {_FACTS["starting_score"]:.0f} mean the strategy has not settled '
         f'enough bets to have separated from the null yet -- expect that for the first '
         f'few cycles after any change, since a bet struck this morning may not settle '
-        f'until tonight. Revise the clone at `{strategy_path}` however you think will '
-        f'improve on its parent, run backtest_draftkings_strategy to check the change '
+        f'until tonight. Revise the clone at `{strategy_path}` so that it beats its '
+        f'parent\'s score (see THE GOAL below), run backtest_draftkings_strategy to check the change '
         f'before committing, and commit to a new git branch inside that directory.'
     )
 
@@ -3275,8 +3347,8 @@ def _refine_prompt_dknfl(strategy_name, parent_name, strategy_path, parent_score
         f'running): {json.dumps(leaderboard)}\n\n'
         f'Scores near {_FACTS["starting_score"]:.0f} mean too few slates have been scored '
         f'to separate from the null -- expect that for a week or more after any change. '
-        f'Revise the clone at `{strategy_path}` however you think will improve on its '
-        f'parent, run backtest_dknfl_strategy to check the change before committing, and '
+        f'Revise the clone at `{strategy_path}` so that it beats its '
+        f'parent\'s score (see THE GOAL below), run backtest_dknfl_strategy to check the change before committing, and '
         f'commit to a new git branch inside that directory.'
     )
 
@@ -3324,7 +3396,7 @@ def _compose_revision_messages(strategy_name: str, parent_name: str, parent_scor
     Claude Code instead) -- both must ask for identically the same revision.
 
     `role` picks the user prompt: `refine` for a clone of a leader (parent config, state,
-    trade tail and score -- improve on it), `explore` for a fresh template spawn (a
+    trade tail and score -- beat its score), `explore` for a fresh template spawn (a
     census of what the population already runs, and an instruction to differ).
 
     `observation` is whatever the domain knew at the top of the cycle, encoded as one argv
@@ -3417,6 +3489,10 @@ def _compose_revision_messages(strategy_name: str, parent_name: str, parent_scor
     else:
         prompt = _refine_prompt(strategy_name, parent_name, strategy_path, parent_score,
                                 leaderboard, price_line)
+
+    if role == ROLE_REFINE:
+        prompt = prompt.rstrip() + '\n\n' + _refine_goal(parent_name, parent_score,
+                                                         leaderboard)
 
     messages = _load_revision_history(strategy_path)
     messages.append({'role': 'user', 'content': prompt})
