@@ -203,6 +203,105 @@ def score_path(strategy_path, obs):
     return s
 
 
+# ------------------------------------------------------------- signal (selection only)
+#
+# monitor.py's anti-signal channel (see ANTI_SIGNAL_T there). score_path() ranks a genome
+# on its paired lcb against the template; this is the cruder question "does it know
+# anything at all": the t of its own per-era CORR against zero over the full SELECT split
+# (never HOLDOUT). A genome at t = -4 ranks eras backwards, and negating its predictions
+# is worth as much as a genome at +4.
+ANTI_SIGNAL_T = 4.0
+
+
+def signal(name, strategy_path=None, obs=None):
+    """(t, eras) of the genome's per-era CORR against zero, from its full result, with
+    the engine's autocorrelation-adjusted SE. None until it has an ok full result."""
+    eng = _engine()
+    if eng is None or strategy_path is None:
+        return None
+    try:
+        res = eng.result(eng.genome_hash(strategy_path))
+        if not res or res.get('status') != 'ok':
+            return None
+        import numpy as np
+        corr = np.array([c for c in res.get('corr') or [] if c is not None], dtype=float)
+        if len(corr) < 20:
+            return None
+        _n_eff, se = eng._neff_se(corr)
+        if not se:
+            return None
+        return float(corr.mean() / se), len(corr)
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------------------- inversion
+
+INVERTED_MODULE = 'inverted_parent'
+INVERT_MARKER = '# 6sr-inversion-shim'
+
+_INVERT_SHIM = '''%(marker)s
+"""Mechanical inversion of `%(parent)s`, written by the loop, not by a revision.
+
+`%(parent)s` ranked eras consistently BACKWARDS (per-era CORR t = %(t)s over %(n)s eras).
+That is as much information as ranking them right, so this genome trains the parent's
+model unchanged -- its code is in %(module)s.py -- and predicts the NEGATION of what it
+predicts. Only the order within an era is scored, so negation reverses every era's
+ranking. Revise freely; the loop only wrote this as a starting point.
+"""
+import inspect
+
+import %(module)s as parent
+
+
+def _call(fn, args, data):
+    try:
+        takes_data = 'data' in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        takes_data = False
+    return fn(*args, data=data) if takes_data else fn(*args)
+
+
+def fit(X, y, eras, config, data=None):
+    return _call(parent.fit, (X, y, eras, config), data)
+
+
+def predict(model, X, eras, config, data=None):
+    import numpy as np
+    return -np.asarray(_call(parent.predict, (model, X, eras, config), data), dtype=float)
+'''
+
+
+def invert_strategy(strategy_dir, name, parent_name, t=None, n=None):
+    """Turn a fresh clone of an anti-signal genome into its mirror: same fit(), negated
+    predict(). -> (ok, why). Inverting an inversion restores the original model.py."""
+    d = Path(strategy_dir)
+    model_py, inner_py = d / 'model.py', d / f'{INVERTED_MODULE}.py'
+    try:
+        source = model_py.read_text()
+    except Exception as e:
+        return False, f'cannot read model.py ({e})'
+    if INVERT_MARKER in source and inner_py.exists():
+        model_py.write_text(inner_py.read_text())
+        inner_py.unlink()
+        return True, 'un-inverted an inversion: restored the original model.py'
+    if inner_py.exists():
+        return False, f'{inner_py.name} already exists'
+    import ast
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as e:
+        return False, f'model.py does not parse ({e})'
+    defs = {node.name for node in tree.body if isinstance(node, ast.FunctionDef)}
+    if not {'fit', 'predict'} <= defs:
+        return False, 'model.py has no module-level fit() and predict()'
+    inner_py.write_text(source)
+    model_py.write_text(_INVERT_SHIM % {
+        'marker': INVERT_MARKER, 'parent': parent_name, 'module': INVERTED_MODULE,
+        't': 'unknown' if t is None else f'{t:+.1f}', 'n': 'unknown' if n is None else n})
+    return True, f'model.py now negates {parent_name}\'s predictions ({INVERTED_MODULE}.py)'
+
+
 # ------------------------------------------------------------------- duplicates
 #
 # genome_hash() is identity of code, so a revision that adds a mechanism and ships it

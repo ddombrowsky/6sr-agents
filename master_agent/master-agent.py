@@ -2593,6 +2593,34 @@ def _fmt_score(value) -> str:
         return str(value)
 
 
+def _anti_signal_note(parent_name):
+    """The refine target when the parent is ANTI-SIGNAL (monitor.py's ANTI_SIGNAL_T):
+    reliably wrong, which is evidence, not failure. '' when it is not, or the domain has
+    no signal(). Reads DOMAIN.signal itself so monitor's argv seam stays as it is."""
+    fn = getattr(_DOMAIN, 'signal', None)
+    try:
+        threshold = float(os.environ.get('ANTI_SIGNAL_T', getattr(_DOMAIN, 'ANTI_SIGNAL_T', 0.0)))
+    except ValueError:
+        threshold = 0.0
+    if threshold <= 0 or not callable(fn):
+        return ''
+    try:
+        sig = fn(parent_name, str(domain.STRATEGIES_DIR / parent_name), None)
+    except Exception:
+        sig = None
+    if not sig or sig[0] > -threshold:
+        return ''
+    t, n = sig
+    return (f'`{parent_name}` is CONSISTENTLY WRONG: its decisions measure t = {t:+.1f} '
+            f'against the no-skill baseline over {n} samples. Being reliably wrong is as '
+            f'strong a signal as being reliably right -- the parent has found something '
+            f'real and is using it backwards, which is why it was chosen as your parent '
+            f'despite its low score. Work out what it is detecting and why it lands on the '
+            f'wrong side. Simply inverting its decisions is the floor (the loop builds '
+            f'that mirror image mechanically), not the goal: your clone has to score '
+            f'higher than the parent inverted would.')
+
+
 def _refine_goal(parent_name, parent_score, leaderboard) -> str:
     """The goal every refine prompt ends with: beat the top score, not a good-enough one.
 
@@ -2622,6 +2650,9 @@ def _refine_goal(parent_name, parent_score, leaderboard) -> str:
                   f'clone has to score higher than its parent, and the real target is the '
                   f'top score.')
     evidence = _REFINE_EVIDENCE.get(_DOMAIN.NAME, _REFINE_EVIDENCE_DEFAULT)
+    anti = _anti_signal_note(parent_name)
+    if anti:
+        target = anti
     return (
         f'THE GOAL. This system is trying to beat the top score, not to reach a '
         f'good-enough one. {target} Matching the parent is not success.\n\n'

@@ -205,6 +205,46 @@ def points(name, now=None):
     return float(correct - wrong)
 
 
+# ------------------------------------------------------------- signal (selection only)
+#
+# monitor.py's anti-signal channel (see ANTI_SIGNAL_T there): a strategy that is wrong
+# far more often than chance knows as much about the coin as one that is right, and the
+# loop must not cull it as the worst. score_path() stays the fitness; this is evidence.
+#
+# Measured over a longer window than the score: WINDOW_ROUNDS (360) is a 30-minute
+# scoreboard whose noise (+/-19 points at 1 SD) is the same size as the gaps it ranks on.
+# 2048 rounds is ~2.8h, enough that t = -4 is not luck.
+SIGNAL_ROUNDS = 2048
+SIGNAL_MIN_PICKS = 200
+ANTI_SIGNAL_T = 4.0
+
+
+SIGNAL_MAX_AGE_ROUNDS = 24 * 3600 // ROUND_S
+
+
+def signal(name, strategy_path=None, obs=None):
+    """(t, n): z of correct picks against the 50% a blind guess gets, over the strategy's
+    last SIGNAL_ROUNDS judged picks. None below SIGNAL_MIN_PICKS of them, or when its
+    newest pick is over a day old.
+
+    Its LAST picks, not the last rounds: a strategy the cull already stopped keeps its
+    evidence until monitor can act on it (a cycle with a local-model revision runs ~4h,
+    longer than the window), instead of decaying to None while nobody was looking."""
+    rows = []
+    for row in _read_jsonl(JUDGED_DIR / f'{name}.jsonl', limit=SIGNAL_ROUNDS):
+        try:
+            rows.append((int(row['round']), bool(row.get('correct'))))
+        except Exception:
+            continue
+    if not rows or rows[-1][0] < current_round() - SIGNAL_MAX_AGE_ROUNDS:
+        return None
+    n = len(rows)
+    correct = sum(1 for _, c in rows if c)
+    if n < SIGNAL_MIN_PICKS:
+        return None
+    return (correct - n / 2) / (n ** 0.5 / 2), n
+
+
 def score(state_dict, obs):
     """Only ever called by tests (monitor scores through score_path). state.json is not
     evidence of anything here, so all it contributes is which strategy to look up."""
@@ -266,7 +306,12 @@ def config_signature(state_entry):
     except Exception:
         return None
     try:
-        code = hashlib.sha1((path / 'main.py').read_bytes()).hexdigest()[:12]
+        # Every .py, not just main.py: an inverted clone's main.py is the same shim for
+        # every parent, and its decisions live in inverted_parent.py.
+        h = hashlib.sha1()
+        for p in sorted(path.glob('*.py')):
+            h.update(p.name.encode() + b'\0' + p.read_bytes())
+        code = h.hexdigest()[:12]
     except Exception:
         code = None
     return (cfg.get('lookback'), code)
@@ -438,6 +483,100 @@ def tweak_config(parent_cfg_path, new_cfg_path, new_name):
     new_cfg.update({'name': new_name, 'lookback': min(MAX_LOOKBACK, max(1, lookback))})
     json.dump(new_cfg, open(new_cfg_path, 'w'), indent=2)
     return True
+
+
+# ---------------------------------------------------------------------------- inversion
+
+INVERTED_MODULE = 'inverted_parent'
+INVERT_MARKER = '# 6sr-inversion-shim'
+
+_INVERT_SHIM = '''#!/usr/bin/env python3
+%(marker)s
+"""Mechanical inversion of `%(parent)s`, written by the loop, not by a revision.
+
+`%(parent)s` called the coin consistently WRONG (t = %(t)s over %(n)s judged picks).
+Being wrong that reliably is as much information as being right, so this strategy runs
+the parent's code unchanged -- it lives in %(module)s.py -- and submits the opposite of
+every pick it makes. Revise freely: rewriting this file (or folding the parent's code
+back in) is fine; the loop only wrote it as a starting point.
+"""
+import %(module)s as parent
+
+_HOOK = None
+
+
+def _flip(pick):
+    return None if pick is None else 1 - int(bool(pick))
+
+
+def _install():
+    """Invert at the parent's submission point if it has one, else at its decision."""
+    global _HOOK
+    if callable(getattr(parent, 'log_pick', None)):
+        inner = parent.log_pick
+
+        def log_pick(agent_name, entry, *args, **kwargs):
+            if isinstance(entry, dict) and 'pick' in entry:
+                entry = dict(entry, pick=_flip(entry['pick']))
+            return inner(agent_name, entry, *args, **kwargs)
+        parent.log_pick = log_pick
+        _HOOK = 'log_pick'
+    elif callable(getattr(parent, 'decide', None)):
+        inner = parent.decide
+
+        def decide(*args, **kwargs):
+            return _flip(inner(*args, **kwargs))
+        parent.decide = decide
+        _HOOK = 'decide'
+    else:
+        raise SystemExit('inversion shim: parent has neither log_pick nor decide')
+
+
+def main():
+    _install()
+    print(f'inverting {%(module)r}.{_HOOK}')
+    parent.main()
+
+
+if __name__ == '__main__':
+    main()
+'''
+
+
+def invert_strategy(strategy_dir, name, parent_name, t=None, n=None):
+    """Turn a fresh clone of an anti-signal parent into its mirror image: every pick the
+    parent would make, flipped. -> (ok, why). Works on the clone's own directory only.
+
+    Inverting an inversion restores the original instead of stacking shims.
+    Refuses (ok False) when the parent's main.py has neither log_pick() nor decide() at
+    module level, since the shim has nowhere to hook; monitor then falls back to the
+    ordinary tweak.
+    """
+    d = Path(strategy_dir)
+    main_py, inner_py = d / 'main.py', d / f'{INVERTED_MODULE}.py'
+    try:
+        source = main_py.read_text()
+    except Exception as e:
+        return False, f'cannot read main.py ({e})'
+    if INVERT_MARKER in source and inner_py.exists():
+        main_py.write_text(inner_py.read_text())
+        inner_py.unlink()
+        return True, 'un-inverted an inversion: restored the original main.py'
+    if inner_py.exists():
+        return False, f'{inner_py.name} already exists'
+    import ast
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as e:
+        return False, f'main.py does not parse ({e})'
+    defs = {node.name for node in tree.body if isinstance(node, ast.FunctionDef)}
+    if 'main' not in defs or not defs & {'log_pick', 'decide'}:
+        return False, 'main.py has no main() plus log_pick() or decide() to hook'
+    inner_py.write_text(source)
+    main_py.write_text(_INVERT_SHIM % {
+        'marker': INVERT_MARKER, 'parent': parent_name, 'module': INVERTED_MODULE,
+        't': 'unknown' if t is None else f'{t:+.1f}', 'n': 'unknown' if n is None else n})
+    return True, f'main.py now flips every pick of {parent_name} (hooked in {INVERTED_MODULE}.py)'
 
 
 def check_replayable(source, baseline_source, name):

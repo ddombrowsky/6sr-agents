@@ -329,6 +329,86 @@ TEMPLATE_SPAWNS_PER_CYCLE = 2
 REVISIONS_PER_CYCLE = 1
 REVISION_CHANCE = 1.0
 
+# The anti-signal channel. Added 2026-12-18 after a null cycle stopped its two most
+# informative strategies: they called the coin right 33% of the time over 2076 rounds
+# (z = -15), so flipping their picks scored 67% and correcting their errors ~96%, while
+# the best "right" strategy was at z = +6. They had the lowest score, and score is all the
+# cull and select_parents looked at.
+#
+# Being consistently wrong is as much a signal as being right. DOMAIN.signal(name, path,
+# obs) -> (t, n) | None is a SIGNED t-statistic against the domain's no-skill baseline;
+# it is evidence for selection only and never touches score, max_score or promotion. A
+# strategy with t <= -ANTI_SIGNAL_T is ANTI-SIGNAL, and while its |t| beats the best
+# positive t in the population (nothing "right" has captured as much yet) it is
+# UNSETTLED, and the loop:
+#   * spares up to ANTI_KEEP_N of them from the rank cull,
+#   * puts them first in line as the refine parent (select_parents),
+#   * tells the refine revision its parent is wrong on purpose (master-agent.py's
+#     _refine_goal reads DOMAIN.signal itself), and
+#   * when that clone gets no revision, builds its mirror image mechanically with
+#     DOMAIN.invert_strategy instead of the usual tweak -- once per parent, recorded in
+#     INVERSIONS_FILE.
+# Off (0) for any domain that does not declare ANTI_SIGNAL_T, or that has no signal():
+# in a trading domain losing money is usually fees, not an invertible signal.
+ANTI_SIGNAL_T = float(os.environ.get('ANTI_SIGNAL_T', getattr(DOMAIN, 'ANTI_SIGNAL_T', 0.0)))
+ANTI_KEEP_N = int(getattr(DOMAIN, 'ANTI_KEEP_N', 2))
+INVERSIONS_FILE = Path('/opt/run/inversions.json')
+
+
+def _signals(state, obs):
+    """{name: (t, n)} from DOMAIN.signal, or {} when the channel is off. Swallowed per
+    name: one unreadable strategy must not switch the channel off for everyone."""
+    fn = getattr(DOMAIN, 'signal', None)
+    if ANTI_SIGNAL_T <= 0 or not callable(fn):
+        return {}
+    out = {}
+    for name, info in state.items():
+        try:
+            sig = fn(name, info.get('path'), obs)
+        except Exception:
+            sig = None
+        if sig is not None:
+            out[name] = (float(sig[0]), int(sig[1]))
+    return out
+
+
+def _unsettled_anti(signals):
+    """[(name, t, n)] of anti-signal strategies whose |t| no positive strategy matches
+    yet, strongest first."""
+    if not signals:
+        return []
+    best_pos = max([t for t, _ in signals.values() if t > 0], default=0.0)
+    anti = [(name, t, n) for name, (t, n) in signals.items()
+            if t <= -ANTI_SIGNAL_T and -t > best_pos]
+    return sorted(anti, key=lambda x: x[1])
+
+
+def _load_inversions():
+    try:
+        data = json.loads(INVERSIONS_FILE.read_text())
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _record_inversion(child, parent, t, n):
+    data = _load_inversions()
+    data[child] = {'parent': parent, 't': t, 'n': n, 'ts': time.time()}
+    try:
+        INVERSIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        INVERSIONS_FILE.write_text(json.dumps(data, indent=1))
+    except Exception as e:
+        print(f'could not record inversion of {parent} ({e})')
+
+
+def _anti_first(performances, anti):
+    """performances with the unsettled anti-signal strategies moved to the front, in
+    `anti` order; everything else keeps its rank order."""
+    names = [a[0] for a in anti]
+    by_name = dict(performances)
+    front = [(n, by_name[n]) for n in names if n in by_name]
+    return front + [e for e in performances if e[0] not in names]
+
 OBSERVE_FAILURE_SLEEP = 300   # seconds to wait before retrying a cycle that got no obs
 # Override with the CYCLE_SLEEP env var rather than editing this literal.
 # It is the cycle *period*, not a gap: the sleep after a cycle is CYCLE_SLEEP minus the
@@ -1252,7 +1332,7 @@ def _run_revision_manual(name, parent_name, score, leaderboard, obs, role):
     return True
 
 def provision_strategy(name, source_repo, *, parent_name, parent_cfg, score, leaderboard,
-                       obs, revise, inject, seed_fallback, role=None):
+                       obs, revise, inject, seed_fallback, role=None, invert=None):
     """Create one strategy: clone -> optional revision -> gates -> fallback -> commit.
 
     The one path every new strategy takes, whether it is a clone of a winner or a fresh
@@ -1406,7 +1486,31 @@ def provision_strategy(name, source_repo, *, parent_name, parent_cfg, score, lea
             print(f'Re-applied mechanical experiments to {name} after the restore')
 
     fallback = None
-    if not revised and cfg_path.exists():
+    # An unrevised clone of an UNSETTLED anti-signal parent becomes its mirror image (see
+    # ANTI_SIGNAL_T) instead of a tweak: a tweak of a strategy that is reliably wrong is
+    # still reliably wrong. Same smoke gate a revision faces; on any failure the clone is
+    # restored and takes the ordinary tweak below.
+    if not revised and invert and cfg_path.exists() and callable(getattr(DOMAIN, 'invert_strategy', None)):
+        try:
+            ok, why = DOMAIN.invert_strategy(strategy_dir, name, parent_name, *invert)
+        except Exception as e:
+            ok, why = False, f'invert_strategy raised {type(e).__name__}: {e}'
+        if ok:
+            ok, reason = main_py_is_sane(strategy_dir, name, obs,
+                                         baseline_source=_main_py_at(strategy_dir, before_head))
+            print(f'main.py check for inverted {name}: {"passed" if ok else "FAILED"} -- {reason}')
+            if not ok:
+                why = f'smoke check failed ({reason})'
+        if ok:
+            fallback = 'inversion'
+            print(f'Inverted {name} from anti-signal parent {parent_name} '
+                  f'(t={invert[0]:+.1f}): {why}')
+            _record_inversion(name, parent_name, invert[0], invert[1])
+        else:
+            print(f'Could not invert {name} from {parent_name}: {why}; tweaking instead')
+            if revision_changed_anything(strategy_dir, before_head):
+                _restore_clone_state(strategy_dir, before_head, name, 'inversion failed')
+    if not revised and fallback is None and cfg_path.exists():
         if seed_fallback:
             # The template ships parameters that never act and cannot be nudged by
             # tweak_config (0.0 * anything is still 0.0).
@@ -2035,12 +2139,20 @@ def run():
         # lifetime one while ordering on the recent one is the same trap the score digits
         # above fix: a board whose visible numbers do not explain its own order gets
         # "corrected" by the next reader.
+        signals = _signals(state, obs)
+        anti = _unsettled_anti(signals)
         for name, score in performances:
             tag = '  [idle: never traded]' if name in idle_names else ''
             counts = f'{trade_counts.get(name, 0)} trades'
             if recent_counts:
                 counts += f', {recent_counts.get(name, 0)} in {TIEBREAK_WINDOW_H:g}h'
+            if name in signals:
+                counts += f', t={signals[name][0]:+.1f}'
             print(f'  {name}: {score:.{digits}f} ({counts}){tag}')
+        if anti:
+            print(f'Anti-signal (t <= -{ANTI_SIGNAL_T:g}, stronger than any positive t): '
+                  + ', '.join(f'{n} t={t:+.1f} over {k}' for n, t, k in anti))
+        anti_keep = {n for n, _, _ in anti[:ANTI_KEEP_N]}
 
         # Fully swallowed, like the live/paper report below: a reporting bug must never
         # cost a monitoring cycle.
@@ -2111,6 +2223,10 @@ def run():
                 if name == live_name:
                     print(f'Skipping cull for {name}: currently the live pubnet strategy')
                     continue
+                if name in anti_keep:
+                    print(f'Skipping cull for {name}: anti-signal (t={signals[name][0]:+.1f}), '
+                          f'consistently wrong is evidence, not failure')
+                    continue
                 age = strategy_age_s(info)
                 if age is not None and age < YOUNG_GRACE_S and name not in idle_names:
                     print(f'Skipping cull for {name}: only {age / 3600:.1f}h old, below '
@@ -2158,8 +2274,14 @@ def run():
         # depends on the whole batch and has to be known before the first one is created.
         leaderboard = json.dumps({n: score for n, score in performances})
         specs = []
-        for name, score in select_parents(performances, state, CLONES_PER_CYCLE):
+        inverted_parents = {v.get('parent') for v in _load_inversions().values()}
+        anti_by_name = {n: (t, k) for n, t, k in anti}
+        for name, score in select_parents(_anti_first(performances, anti), state,
+                                          CLONES_PER_CYCLE):
             parent_repo = state[name]['path']
+            invert = None
+            if name in anti_by_name and name not in inverted_parents:
+                invert = anti_by_name[name]
             specs.append(dict(
                 # Only the name is intentionally not derived from the parent (so it
                 # doesn't keep growing across generations of clones-of-clones); the
@@ -2167,6 +2289,7 @@ def run():
                 name=f'clone_{uuid.uuid4().hex[:12]}', source_repo=parent_repo,
                 parent_name=name, parent_cfg=Path(parent_repo) / 'config.json',
                 score=score, inject=False, seed_fallback=False, role=ROLE_REFINE,
+                invert=invert,
             ))
         for _ in range(TEMPLATE_SPAWNS_PER_CYCLE):
             fresh = f'seed_{uuid.uuid4().hex[:12]}'
@@ -2226,6 +2349,14 @@ def run():
         # Safe to blanket-start: the halt path only clears live.flag and leaves
         # positions and processes alone, and strat_manager.py start no-ops on an
         # already-running pid, so this costs nothing when live is healthy.
+        # The anti-signal strategies the cull spared, likewise: an earlier cycle (or the
+        # cull before the channel existed) may already have stopped them.
+        for name in sorted(anti_keep):
+            info = fresh_state.get(name)
+            if info and info.get('status') == 'stopped' and name not in restarted:
+                print(f'Restarting anti-signal strategy that was stopped: {name}')
+                subprocess.run(['/opt/strat_manager.py', 'start', name])
+                restarted.add(name)
         if live_name:
             live_info = fresh_state.get(live_name)
             if live_info and live_info.get('status') == 'stopped' and live_name not in restarted:

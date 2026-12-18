@@ -52,6 +52,16 @@ sixth is one the list omits.
    open to False) for strategies whose signatures differ but which behave almost alike;
    select_parents skips those too. Not in CONTRACT: equal signatures are the bar.
 
+   OPTIONAL, the anti-signal channel (monitor.py's ANTI_SIGNAL_T has the story):
+     signal(name, path, obs)       -> (t, n) | None  SIGNED t against no skill
+     ANTI_SIGNAL_T                 float          t at or below -this is anti-signal
+     ANTI_KEEP_N                   int            how many the cull spares (default 2)
+     invert_strategy(dir, name, parent, t, n) -> (ok, why)  mirror a fresh clone
+   A domain declares these only where being reliably wrong can be turned around --
+   a binary call, a ranking. Where losing is mostly costs (fees, spread), leave them
+   out and the channel stays off. signal() is selection evidence only: score stays the
+   fitness, and nothing here may change it.
+
    `obs` is whatever the domain wants -- the loop only ever tests `obs is None` and hands
    it back. Do not make the loop read an attribute of it.
 
