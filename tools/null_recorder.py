@@ -8,9 +8,9 @@ The game (see master_agent/domain_null.py's docstring for why it is shaped this 
     agrees on which round it is without asking anyone.
   * On its very first run this recorder draws a 256-bit secret from the operating
     system's random source (`secrets`, i.e. os.urandom -- never a fixed seed) and stores
-    it at SECRET_PATH. That secret seeds the generator in null_prng.py, and the flip for
-    round n is the generator's output number (n mod PERIOD). So the sequence of flips
-    repeats exactly every PERIOD rounds: 2880 of them, which is 4 hours.
+    it at SECRET_PATH. The flip for round n is a function of that secret and n; which
+    function is the coin in play, chosen from the set in null_coins.py. Changing it
+    archives the old history and publishes a fresh one (switch_coin).
   * A strategy picks a round's flip (0 or 1) by appending a line to its own activity log,
     /opt/trades/<name>.log, while that round is still open.
   * When a round closes, this recorder FIRST judges every pick made for it, and only THEN
@@ -40,6 +40,7 @@ import hashlib
 import json
 import os
 import secrets
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -47,11 +48,10 @@ from pathlib import Path
 # null_prng.py is deployed beside this file. The self-test loads this module by path, which
 # does not put its directory on sys.path the way running it as a script does.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import null_prng  # noqa: E402
+import null_coins  # noqa: E402
 
 ROUND_S = 5
 SECRET_BITS = 256
-PERIOD = 4 * 3600 // ROUND_S # rounds before the flips repeat: 2880, i.e. 4 hours
 MAX_AHEAD = 256              # keep picks for at most this many rounds into the future
 STATUS_PICKS = 360           # judged picks --status summarises: the scoring window
 SETTLE_S = 0.25              # wait this long past a boundary before closing the round
@@ -74,10 +74,6 @@ def seed_from(secret_int):
     secret down to 64 bits rather than silently using only its low quarter."""
     digest = hashlib.sha256(secret_int.to_bytes(SECRET_BITS // 8, 'big')).digest()
     return int.from_bytes(digest[:8], 'big')
-
-
-def flip_for(seed, round_no):
-    return null_prng.below(seed, round_no % PERIOD, 2)
 
 
 def load_or_create_secret(path):
@@ -141,15 +137,26 @@ def _trim(path, keep):
 
 
 class Recorder:
-    def __init__(self, base_dir, trades_dir, secret_path):
+    def __init__(self, base_dir, trades_dir, secret_path,
+                 coin_path=None, archive_dir=None):
         self.base = Path(base_dir)
+        # Beside the secret, so a recorder on a scratch secret (the self-test) can neither
+        # read nor switch the real coin. For the real one these are null_coins' defaults.
+        beside = Path(secret_path).parent
+        self.coin_path = Path(coin_path or beside / null_coins.COIN_FILE.name)
+        self.archive_dir = Path(archive_dir or beside / null_coins.ARCHIVE_DIR.name)
+        self.coin_error = None
         self.trades = Path(trades_dir)
         self.judged_dir = self.base / 'judged'
         self.flips_path = self.base / 'flips.jsonl'
         self.base.mkdir(parents=True, exist_ok=True)
         self.judged_dir.mkdir(parents=True, exist_ok=True)
         self.trades.mkdir(parents=True, exist_ok=True)
-        self.seed = seed_from(load_or_create_secret(secret_path))
+        self.secret = load_or_create_secret(secret_path)
+        self.seed = seed_from(self.secret)
+        # An unreadable coin file must stop a START: guessing would publish one coin's
+        # flips onto another's history.
+        _want, self.coin = null_coins.load(self.coin_path)
 
         last = _last_line(self.flips_path)
         now_round = current_round()
@@ -172,6 +179,42 @@ class Recorder:
 
     def _pick_logs(self):
         return [p for p in self.trades.glob('*.log') if p.is_file()]
+
+    def check_coin(self):
+        """Switch if null_coins.py was asked for a different coin. While running, a bad
+        coin file keeps the coin in play. Never prints a coin's name: recorder.log is
+        world-readable."""
+        try:
+            want, _active = null_coins.load(self.coin_path)
+        except ValueError as e:
+            if str(e) != self.coin_error:
+                self.coin_error = str(e)
+                print(f'[null_recorder] coin setting {e}; keeping the current one', flush=True)
+            return
+        self.coin_error = None
+        if want != self.coin:
+            self.switch_coin(want)
+
+    def switch_coin(self, want):
+        """Archive this coin's flips and judgments where the loop cannot read them, then
+        start `want` with MAX_BACKFILL rounds of history, as after a long downtime. Pending
+        picks go too: they were calls about the old coin."""
+        self.archive_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.archive_dir, 0o700)
+        dest = self.archive_dir / f'{time.strftime("%Y%m%d-%H%M%S")}-{time.time_ns() % 10**6:06d}-{self.coin}'
+        dest.mkdir()
+        for path in (self.flips_path, self.judged_dir):
+            if path.exists():
+                shutil.move(str(path), str(dest / path.name))
+        self.judged_dir.mkdir()
+        self.ingest()               # move every log offset past the old coin's picks
+        self.pending = {}
+        # Last: until this is written, a crash leaves `active` naming the old coin, and
+        # the restart simply switches again.
+        null_coins.save(want, want, self.coin_path)
+        self.coin = want
+        self.next_round = current_round() - MAX_BACKFILL
+        print('[null_recorder] history restarted', flush=True)
 
     def ingest(self):
         """Read every new line in every strategy's activity log into `pending`."""
@@ -210,6 +253,7 @@ class Recorder:
 
     def close_rounds(self, now=None):
         """Judge, then publish, every round that has closed. Returns how many closed."""
+        self.check_coin()
         last_closed = current_round(now) - 1
         if last_closed < self.next_round:
             return 0
@@ -217,7 +261,7 @@ class Recorder:
         flips = []
         judged = {}
         for round_no in range(self.next_round, last_closed + 1):
-            flip = flip_for(self.seed, round_no)
+            flip = null_coins.flip(self.coin, self.secret, self.seed, round_no)
             ts = round((round_no + 1) * ROUND_S, 3)
             for name, picks in self.pending.items():
                 if round_no in picks:

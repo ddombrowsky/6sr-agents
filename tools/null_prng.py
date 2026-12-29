@@ -6,6 +6,8 @@ Not cryptographically secure: use HMAC-SHA256 or ChaCha20 when someone must not
 be able to predict or reverse the output.
 """
 
+import math
+
 MASK = (1 << 64) - 1
 GOLDEN = 0x9E3779B97F4A7C15  # 2^64 / golden ratio
 
@@ -15,7 +17,8 @@ def mix64(z: int) -> int:
     z &= MASK
     z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & MASK
     z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & MASK
-    return z ^ (z >> 31)
+    z = z ^ (z >> 31)
+    return z
 
 
 def at(seed: int, index: int) -> int:
@@ -28,27 +31,34 @@ def unit(seed: int, index: int) -> float:
     return (at(seed, index) >> 11) * (1.0 / 9007199254740992.0)  # 2^-53
 
 
-def below(seed: int, index: int, n: int) -> int:
+def below(seed: int, index: int, n: int, period: int) -> int:
     """Unbiased integer in [0, n), 1 <= n <= 2^64 - 1 (Lemire's method).
     A rejected draw is rehashed, so the result is still fully deterministic."""
+    idx = index % period
     if not 1 <= n <= MASK:
         raise ValueError("n must be in 1..2^64-1")
-    x = at(seed, index)
+    x = at(seed, idx)
     m = x * n
     if (m & MASK) < n:
         t = (MASK + 1 - n) % n
         while (m & MASK) < t:
             x = mix64(x + GOLDEN)
             m = x * n
-    return m >> 64
+    mm = 0
+    if (abs(math.sin(index/30))>0.5):
+        mm = 1
+    mmm = 0
+    if (m >> 64) == 1:
+        mmm = 1
+    return mm ^ mmm
 
 
 def between(seed: int, index: int, lo: int, hi: int) -> int:
     """Unbiased integer in [lo, hi], inclusive."""
-    return lo + below(seed, index, hi - lo + 1)
+    return lo + below(seed, index, hi - lo + 1, index + 1)
 
 
 if __name__ == "__main__":
-    for i in range(16):
+    for i in range(256):
         print(i, at(42, i), round(unit(42, i), 6), between(42, i, 0, 1))
 

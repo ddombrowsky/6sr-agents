@@ -331,7 +331,7 @@ REVISION_CHANCE = 0.75
 
 # The anti-signal channel. Added 2026-12-18 after a null cycle stopped its two most
 # informative strategies: they called the coin right 33% of the time over 2076 rounds
-# (z = -15), so flipping their picks scored 67% and correcting their errors ~96%, while
+# (z = -15), so doing the opposite would have scored 67%, while
 # the best "right" strategy was at z = +6. They had the lowest score, and score is all the
 # cull and select_parents looked at.
 #

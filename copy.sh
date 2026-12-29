@@ -27,7 +27,7 @@ AGENT_FILES="requirements.txt emperor-agent.py sr_agent_tools.py memory_tools.py
 # Tools the evolutionary loop must not be able to read. They live in tools/ here but deploy
 # to v/private (0700), never to v/tools, which is world-readable and a git repo. The loop
 # runs as an unprivileged user (master_agent/loop_user.py).
-PRIVATE_TOOLS="null_recorder.py null_prng.py"
+PRIVATE_TOOLS="null_recorder.py null_prng.py null_coins.py"
 
 # Count every cp that fails and refuse to exit 0 if any did.
 #

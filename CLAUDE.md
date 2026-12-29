@@ -200,8 +200,10 @@ Everything that *is* about a specific way of making money sits behind one module
 
   Rounds are 5s of Unix time (round n = `time // 5`). `tools/null_recorder.py`, the domain's
   one background job (started by `ensure_background_jobs()`), decides each round's flip. How it
-  does so is known only to that file: do not describe it here, in the domain module or in a
-  prompt. A strategy picks by appending `{"round", "pick"}` to its
+  does so is known only to that file and the ones beside it: do not describe it here, in the
+  domain module or in a prompt. There is a set of coins, and one is in play at a time; which,
+  and how to change it, is in the docstring of `tools/null_coins.py` (private, like the
+  recorder). Never write the coin's name anywhere `strat` can read. A strategy picks by appending `{"round", "pick"}` to its
   activity log `/opt/trades/<name>.log` while the round is open. When a round closes the
   recorder judges every pick for it into `/opt/null/judged/<name>.jsonl` and only then
   publishes the flip to `/opt/null/flips.jsonl`, which strategies may read freely. Late picks
