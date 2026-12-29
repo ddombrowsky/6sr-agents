@@ -83,6 +83,15 @@ RUN stellar network add pubnet \
         --network-passphrase "Test SDF Network ; September 2023" \
  && stellar network use pubnet
 
+# The evolutionary loop's unprivileged user. Name and uid must match USER and UID in
+# master_agent/loop_user.py, which drops to it and still creates it on images without it.
+# No sudo, no password, no stellar identity: only the public network setting, so price
+# tools can read the chain. loop_user.py skips that step when the user already exists.
+RUN useradd -m -u 1100 -s /bin/bash strat \
+ && runuser -u strat -- env HOME=/home/strat stellar network add pubnet \
+        --rpc-url https://mainnet.sorobanrpc.com \
+        --network-passphrase "Public Global Stellar Network ; September 2015"
+
 COPY supervisord.conf /etc/supervisor/supervisord.conf
 COPY emperor.conf /etc/supervisor/conf.d/emperor.conf
 COPY login.sh /root/login.sh

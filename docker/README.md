@@ -40,6 +40,7 @@ it anywhere shared.
 
 ## Files
 
-* `Dockerfile`: packages, stellar-cli .deb, `agent` user, timezone, stellar networks
+* `Dockerfile`: packages, stellar-cli .deb, `agent` user, `strat` user (uid 1100, the loop's
+  unprivileged user; see `master_agent/loop_user.py`), timezone, stellar networks
 * `supervisord.conf`, `emperor.conf`: copied verbatim from the original image
 * `login.sh`: root's `~/login.sh`, which sources `/opt/agents/env.sh` and the venv
