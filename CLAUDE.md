@@ -101,15 +101,17 @@ directory skeleton, a `./copy.sh --to` deploy, `v/env.sh` (with the key and `DOM
 `template_repo*` (not just the selected domain's — `st.sh` walks them all, and switching
 `DOMAIN` in `v/env.sh` later would otherwise land on a template that cannot be cloned),
 the `domain-baseline` branch `selftest.sh` needs, and `/opt/agents/venv` built by the
-*container's* interpreter. The container is left **stopped**; the emperor is held inert
-during setup by `v/emperor.sh.UNMANAGED`, which is removed only after the stop.
+*container's* interpreter. The container is left **stopped**, with the emperor **off**
+(`v/emperor.sh.UNMANAGED` in place): its loop revises this system's own code, unreviewed, so
+it is never on by default. Run cycles with `once.sh` or the web UI. Deleting the file turns
+the emperor on.
 
 `UNMANAGED` blocks the emperor's cycles, not the domain's processes. At every startup,
 before it checks `UNMANAGED`, `emperor.sh` runs `monitor.py --ensure-recorder` (the
 domain's background daemons) and then `strat_manager.py revive`. `revive` restarts every
 strategy recorded as `running` whose process died with the container; strategies marked
-`stopped` stay stopped. So `touch v/emperor.sh.UNMANAGED && docker start ...` brings up a
-live population with no evolution. `v/emperor.sh.NOJOBS` skips the hook too: `create.sh`
+`stopped` stay stopped. So a plain `docker start` brings up a live population with no
+evolution. `v/emperor.sh.NOJOBS` skips the hook too: `create.sh`
 holds it for the whole bootstrap, and an operator can use it to keep a container's jobs
 down across a restart (numerai's evaluator daemon submits to the live tournament).
 

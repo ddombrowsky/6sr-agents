@@ -35,7 +35,11 @@
 # The container is created STOPPED. It is brought up once, with the emperor kill switch
 # (/opt/emperor.sh.UNMANAGED) already in place so supervisor's emperor sits inert, only
 # so the venv can be built by the container's own interpreter -- building it on the host
-# would pin the host's Python, not the image's. Then it is stopped and the switch removed.
+# would pin the host's Python, not the image's. Then it is stopped.
+#
+# The switch STAYS. The emperor's loop revises this system's own code, unreviewed and with
+# no spending cap, so no container starts it by default. Cycles are run with once.sh or the
+# web UI. Deleting v/emperor.sh.UNMANAGED turns the emperor on.
 #
 # this relies on this file being in the image:
 #
@@ -596,10 +600,11 @@ else
         || { echo "ERROR: the venv cannot import requests and stellar_sdk" >&2 ; false ; }
     echo "    venv can import requests and stellar_sdk"
 
-    # The signing identity is baked into the image (/root/.config/stellar), not built
-    # here. `keys address` proves it is present without ever printing the secret.
+    # The signing identity (/root/.config/stellar) is not built here, and only the old
+    # image agenttest:v1 has one: see docker/README.md. `keys address` proves it is
+    # present without ever printing the secret.
     address=$(docker exec "$name" stellar keys address claudio) \
-        || { echo "ERROR: the image has no 'claudio' stellar identity" >&2 ; false ; }
+        || { echo "ERROR: the image has no 'claudio' stellar identity (docker/README.md)" >&2 ; false ; }
     echo "    signing identity claudio -> $address"
 
 fi
@@ -720,15 +725,15 @@ if [ "$STANDALONE" -eq 1 ] ; then
     exit 0
 fi
 
-echo "--- stopped container (the emperor kill switch is removed after the stop, so"
-echo "    it never gets a chance to run a cycle before you ask for one)"
-rm -f v/emperor.sh.UNMANAGED v/emperor.sh.NOJOBS
+echo "--- stopped container (the emperor stays off: v/emperor.sh.UNMANAGED)"
+rm -f v/emperor.sh.NOJOBS
 
 echo ""
 echo "$name is ready. Start it with:"
 echo "    docker start $name"
 echo "    docker exec $name /opt/ui.sh url      # the link to its web UI"
 echo ""
-echo "To bring it up inert instead (emperor runs no cycle until you 'rm' the file;"
-echo "the domain's background jobs still start -- touch v/emperor.sh.NOJOBS to stop that):"
-echo "    touch v/emperor.sh.UNMANAGED && docker start $name"
+echo "That starts the domain's background jobs but no cycles. For one cycle, or continuous:"
+echo "    docker exec -it $name /opt/once.sh"
+echo "    docker exec -it $name /opt/once.sh --run"
+echo "(touch v/emperor.sh.NOJOBS before starting to keep the background jobs down too.)"

@@ -194,9 +194,9 @@ else
 fi
 
 if [ -f "$OPT/emperor.sh.UNMANAGED" ]; then
-    say "note     $OPT/emperor.sh.UNMANAGED exists, so emperor.sh is parked and no cycle is"
-    say "         running. The population will be empty and the real-population"
-    say "         differential below will skip."
+    say "note     $OPT/emperor.sh.UNMANAGED exists, so emperor.sh is parked (the default)."
+    say "         Until a first cycle has been run the population is empty and the"
+    say "         real-population differential below will skip."
 fi
 say ""
 

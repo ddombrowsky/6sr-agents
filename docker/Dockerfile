@@ -11,8 +11,7 @@
 # Build:
 #   docker build -t agenttest:latest docker/
 #
-# Then add the identities create.sh expects. create.sh checks `stellar keys address
-# claudio` for stable domains. See docker/README.md.
+# The domains that sign transactions need an identity at run time: see docker/README.md.
 #
 # /opt is empty here on purpose. create.sh bind-mounts the domain's v/ tree there and
 # builds /opt/agents/venv with this image's interpreter.

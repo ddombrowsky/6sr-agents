@@ -13,6 +13,7 @@ are involved.
 
 ```
 ./create.sh dknfl && docker start $(cat .containername)      # once
+docker exec -it $(cat .containername) /opt/once.sh           # a cycle; none run by themselves
 
 docker exec $(cat .containername) /opt/picks.sh --slates      # what's on, free contests
 docker exec $(cat .containername) /opt/picks.sh               # top-3 lineups, next slate
