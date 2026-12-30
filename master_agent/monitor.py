@@ -83,11 +83,13 @@ import time
 import traceback
 import datetime
 import random
+import shlex
 import uuid
 from pathlib import Path
 
 import domain
 import loop_user
+import prompt_file
 
 # Resolved once, at import: a domain that cannot be imported is a total failure of the
 # run and should say so before a cycle starts. emperor.sh already notices a monitor that
@@ -102,6 +104,7 @@ TRADES_DIR = domain.TRADES_DIR
 LIVE_STRATEGY_FILE = domain.LIVE_STRATEGY_FILE   # which single strategy trades real money
 ROLE_REFINE = domain.ROLE_REFINE
 ROLE_EXPLORE = domain.ROLE_EXPLORE
+ROLE_INPLACE = domain.ROLE_INPLACE
 
 MASTER_AGENT_SCRIPT = Path('/opt/master_agent/master-agent.py')
 # Override with the REVISION_TIMEOUT env var rather than editing this literal -- it has
@@ -458,6 +461,9 @@ MANUAL_REVISION_POLL_S = int(os.environ.get('MANUAL_REVISION_POLL_S', 30))
 # separate signal for aborting one specific in-flight wait; touching EXIT_FILE keeps
 # meaning exactly what it always has.
 MANUAL_REVISION_ABORT_FILE = Path('/opt/run/.revision_abort')
+# The prompt of an in-place revision (revise_in_place), for the operator to read or edit.
+INPLACE_PROMPT_FILE = Path('/opt/run/inplace_revision.md')
+INPLACE_SETTLE_S = 10       # how long a restarted strategy must stay up to count as running
 # Revise-session transcripts land here (one file per revision, see
 # _print_revision_transcript); emperor.sh prunes rev_*.log with the other log types.
 EMPEROR_LOG_DIR = MANUAL_REVISION_PROMPT_FILE.parent
@@ -696,6 +702,9 @@ def strategy_age_s(state_entry):
     """
     from strat_manager import BIRTH_FILE
     path = state_entry['path']
+    # An in-place revision is new code under an old name: its grace starts over.
+    if state_entry.get('revised_at'):
+        return max(0.0, time.time() - state_entry['revised_at'])
     try:
         birth = json.load(open(os.path.join(path, BIRTH_FILE)))
         return max(0.0, time.time() - birth['created_s'])
@@ -1140,7 +1149,8 @@ def _print_revision_transcript(name, what, stdout, role='', tail=TRANSCRIPT_INLI
         print(footer)
 
 
-def _run_revision(name, parent_name, score, leaderboard, obs, role=ROLE_REFINE):
+def _run_revision(name, parent_name, score, leaderboard, obs, role=ROLE_REFINE,
+                  prompt_path=''):
     """Hand one strategy to `master-agent.py revise-strategy`. True only on a clean exit.
 
     The single call site for the revision subprocess. master-agent.py already turns a
@@ -1171,7 +1181,7 @@ def _run_revision(name, parent_name, score, leaderboard, obs, role=ROLE_REFINE):
             # silently loses access to every dependency monitor was started with.
             [sys.executable, str(MASTER_AGENT_SCRIPT), 'revise-strategy',
              name, parent_name, str(score), leaderboard,
-             DOMAIN.encode_observation(obs), role],
+             DOMAIN.encode_observation(obs), role, str(prompt_path)],
             capture_output=True, text=True, timeout=REVISION_TIMEOUT,
         )
         if result.returncode == 0:
@@ -1330,6 +1340,104 @@ def _run_revision_manual(name, parent_name, score, leaderboard, obs, role):
     print(f'Resuming: manual revision of {name} ({role}) marked done')
     return True
 
+def _gate_strategy(strategy_dir, name, obs, before_head, revised, smoke):
+    """Every check a strategy faces before it starts. Returns `revised`, or False if a gate
+    demoted the revision.
+
+    Shared by provision_strategy (a newcomer) and revise_in_place (an operator's revision of
+    an existing strategy). `smoke` is whether main.py has to be run at all.
+    """
+    cfg_path = strategy_dir / 'config.json'
+
+    # Supply any required key the config is missing before the gate asks for them. Here
+    # rather than before the revision, deliberately: this writes config.json, and
+    # `touched` above is a dirty-tree check -- normalizing any earlier would mark every
+    # clone as touched and force the SMOKE_TEST_SECONDS smoke run on clones nothing had
+    # actually changed. Same reason sanitize_config sits here.
+    if cfg_path.exists():
+        DOMAIN.normalize_config(cfg_path, name)
+
+    # Always re-verify whatever the domain admits, revised or not: config.json is
+    # committed to git and inherited by every future clone of this lineage,
+    # DOMAIN.tweak_config copies it forward verbatim, and something that was fine when
+    # admitted can go bad later. Before the smoke test, so the smoke run exercises the
+    # config the strategy will actually start with.
+    if cfg_path.exists():
+        DOMAIN.sanitize_config(cfg_path, obs)
+
+    # Repair what the domain can derive itself, before the gate decides whether to throw
+    # the whole revision away. Here and not inside the `revised` branch below, and for the
+    # same reason sanitize_config is unconditional: a bad knob is committed to git and
+    # inherited by the whole lineage, and both fallbacks copy the existing config forward
+    # rather than rebuilding it, so a value the gate rejects otherwise survives the
+    # rejection. See DOMAIN.repair_config for the case that proved it.
+    if cfg_path.exists():
+        DOMAIN.repair_config(cfg_path, name, obs)
+
+    # Runs whenever the model touched the repo, even if `revised` is already False: both
+    # fallbacks only rewrite config.json, so a gutted main.py would otherwise survive a
+    # failed config check and get started anyway (seed_0_1785619070).
+    # `or injected`: a failed revision that changed nothing leaves `touched` False, which is
+    # the common case on a template spawn -- but injection still changes runtime behavior,
+    # so it has to face the same gate.
+    if smoke:
+        ok, reason = main_py_is_sane(strategy_dir, name, obs,
+                                     baseline_source=_main_py_at(strategy_dir, before_head))
+        print(f'main.py check for {name}: {"passed" if ok else "FAILED"} -- {reason}')
+        # Only worth a retry when a revision actually produced this main.py: the
+        # mechanical fallbacks never touch it, so a failure here with `revised` already
+        # False is either injection-only or a pre-existing broken file, and there is no
+        # revision conversation for the model to react to either way.
+        if not ok and revised:
+            if _run_smoke_retry(name, reason, before_head):
+                ok, reason = main_py_is_sane(
+                    strategy_dir, name, obs,
+                    baseline_source=_main_py_at(strategy_dir, before_head))
+                print(f'main.py check for {name} (after smoke-failure retry): '
+                      f'{"passed" if ok else "FAILED"} -- {reason}')
+        if not ok:
+            revert_main_py(strategy_dir, before_head, name)
+            revised = False
+
+    # Unparseable is a sanity failure, not a crash. normalize_config and sanitize_config
+    # both already swallow a bad parse and return early on the stated assumption that
+    # "config_is_sane will fail it and the fallback rebuilds the file from scratch" -- but
+    # this load was bare, so a revision that wrote invalid JSON took the whole monitor
+    # process down here instead, killing the cycle and every strategy's evolution until
+    # the next emperor window. Also rejects a parseable non-object: the required-keys
+    # check calls cfg.get and would raise on a list.
+    if revised and cfg_path.exists():
+        cfg = None
+        try:
+            cfg = json.load(open(cfg_path))
+        except Exception as e:
+            print(f'Revised config for {name} is unreadable ({e}); treating as unrevised')
+            revised = False
+        if revised and not isinstance(cfg, dict):
+            print(f'Revised config for {name} is a {type(cfg).__name__}, not an object; '
+                  f'treating as unrevised')
+            revised = False
+        if revised and not DOMAIN.config_is_sane(cfg, name, obs):
+            print(f'Revised config for {name} failed sanity check ({cfg}); treating as unrevised')
+            revised = False
+
+    # Would this thing ever act? Last of the gates, because it is the only one that needs
+    # the finished article: config and main.py all settled. A revision that replays zero
+    # actions over the domain's whole replay window has not written a strategy, and the
+    # model has repeatedly shipped exactly that while quoting `beats_buy_hold: true` as
+    # its justification -- see DOMAIN.replay. Demoting it to "unrevised" routes it through
+    # the fallback below, which rebuilds parameters that do fire.
+    if revised:
+        result = DOMAIN.replay(strategy_dir)
+        fired = result['trades'] if result else None
+        if fired == 0:
+            print(f'Revised {name} replays 0 trades over {DOMAIN.REPLAY_WINDOW}; '
+                  f'treating as unrevised')
+            revised = False
+
+    return revised
+
+
 def provision_strategy(name, source_repo, *, parent_name, parent_cfg, score, leaderboard,
                        obs, revise, inject, seed_fallback, role=None, invert=None):
     """Create one strategy: clone -> optional revision -> gates -> fallback -> commit.
@@ -1386,91 +1494,8 @@ def provision_strategy(name, source_repo, *, parent_name, parent_cfg, score, lea
     if inject and cfg_path.exists():
         injected = DOMAIN.inject_experiments(cfg_path, obs)
 
-    # Supply any required key the config is missing before the gate asks for them. Here
-    # rather than before the revision, deliberately: this writes config.json, and
-    # `touched` above is a dirty-tree check -- normalizing any earlier would mark every
-    # clone as touched and force the SMOKE_TEST_SECONDS smoke run on clones nothing had
-    # actually changed. Same reason sanitize_config sits here.
-    if cfg_path.exists():
-        DOMAIN.normalize_config(cfg_path, name)
-
-    # Always re-verify whatever the domain admits, revised or not: config.json is
-    # committed to git and inherited by every future clone of this lineage,
-    # DOMAIN.tweak_config copies it forward verbatim, and something that was fine when
-    # admitted can go bad later. Before the smoke test, so the smoke run exercises the
-    # config the strategy will actually start with.
-    if cfg_path.exists():
-        DOMAIN.sanitize_config(cfg_path, obs)
-
-    # Repair what the domain can derive itself, before the gate decides whether to throw
-    # the whole revision away. Here and not inside the `revised` branch below, and for the
-    # same reason sanitize_config is unconditional: a bad knob is committed to git and
-    # inherited by the whole lineage, and both fallbacks copy the existing config forward
-    # rather than rebuilding it, so a value the gate rejects otherwise survives the
-    # rejection. See DOMAIN.repair_config for the case that proved it.
-    if cfg_path.exists():
-        DOMAIN.repair_config(cfg_path, name, obs)
-
-    # Runs whenever the model touched the repo, even if `revised` is already False: both
-    # fallbacks only rewrite config.json, so a gutted main.py would otherwise survive a
-    # failed config check and get started anyway (seed_0_1785619070).
-    # `or injected`: a failed revision that changed nothing leaves `touched` False, which is
-    # the common case on a template spawn -- but injection still changes runtime behavior,
-    # so it has to face the same gate.
-    if touched or injected:
-        ok, reason = main_py_is_sane(strategy_dir, name, obs,
-                                     baseline_source=_main_py_at(strategy_dir, before_head))
-        print(f'main.py check for {name}: {"passed" if ok else "FAILED"} -- {reason}')
-        # Only worth a retry when a revision actually produced this main.py: the
-        # mechanical fallbacks never touch it, so a failure here with `revised` already
-        # False is either injection-only or a pre-existing broken file, and there is no
-        # revision conversation for the model to react to either way.
-        if not ok and revised:
-            if _run_smoke_retry(name, reason, before_head):
-                ok, reason = main_py_is_sane(
-                    strategy_dir, name, obs,
-                    baseline_source=_main_py_at(strategy_dir, before_head))
-                print(f'main.py check for {name} (after smoke-failure retry): '
-                      f'{"passed" if ok else "FAILED"} -- {reason}')
-        if not ok:
-            revert_main_py(strategy_dir, before_head, name)
-            revised = False
-
-    # Unparseable is a sanity failure, not a crash. normalize_config and sanitize_config
-    # both already swallow a bad parse and return early on the stated assumption that
-    # "config_is_sane will fail it and the fallback rebuilds the file from scratch" -- but
-    # this load was bare, so a revision that wrote invalid JSON took the whole monitor
-    # process down here instead, killing the cycle and every strategy's evolution until
-    # the next emperor window. Also rejects a parseable non-object: the required-keys
-    # check calls cfg.get and would raise on a list.
-    if revised and cfg_path.exists():
-        cfg = None
-        try:
-            cfg = json.load(open(cfg_path))
-        except Exception as e:
-            print(f'Revised config for {name} is unreadable ({e}); treating as unrevised')
-            revised = False
-        if revised and not isinstance(cfg, dict):
-            print(f'Revised config for {name} is a {type(cfg).__name__}, not an object; '
-                  f'treating as unrevised')
-            revised = False
-        if revised and not DOMAIN.config_is_sane(cfg, name, obs):
-            print(f'Revised config for {name} failed sanity check ({cfg}); treating as unrevised')
-            revised = False
-
-    # Would this thing ever act? Last of the gates, because it is the only one that needs
-    # the finished article: config and main.py all settled. A revision that replays zero
-    # actions over the domain's whole replay window has not written a strategy, and the
-    # model has repeatedly shipped exactly that while quoting `beats_buy_hold: true` as
-    # its justification -- see DOMAIN.replay. Demoting it to "unrevised" routes it through
-    # the fallback below, which rebuilds parameters that do fire.
-    if revised:
-        result = DOMAIN.replay(strategy_dir)
-        fired = result['trades'] if result else None
-        if fired == 0:
-            print(f'Revised {name} replays 0 trades over {DOMAIN.REPLAY_WINDOW}; '
-                  f'treating as unrevised')
-            revised = False
+    revised = _gate_strategy(strategy_dir, name, obs, before_head, revised,
+                             smoke=touched or injected)
 
     # A gate demotion (main.py check, config sanity, replay-0) leaves the same trap from
     # the other side: the session ended exit-0 but was judged unrevised, revert_main_py
@@ -1575,6 +1600,255 @@ def provision_strategy(name, source_repo, *, parent_name, parent_cfg, score, lea
             state_json.unlink()
         except OSError as e:
             print(f'Warning: could not delete state.json for {name}: {e}')
+
+
+def _ask_about_prompt(show, edit, yes):
+    """Let the operator read or edit INPLACE_PROMPT_FILE. True to go ahead.
+
+    Talks to /dev/tty, not stdin/stdout: once.sh pipes stdout through tee, which an editor
+    cannot draw on. Without a terminal there is nobody to ask, so --yes is required.
+    """
+    def problem():
+        try:
+            prompt_file.read(INPLACE_PROMPT_FILE)
+        except (OSError, ValueError) as e:
+            return str(e)
+
+    if show:
+        print(INPLACE_PROMPT_FILE.read_text())
+    if yes and not edit:
+        return True
+    try:
+        tty = open('/dev/tty', 'r+b', buffering=0)
+    except OSError:
+        print('No terminal to ask on: use `docker exec -it`, or pass --yes (without --edit).')
+        return False
+
+    def run(cmd):
+        sys.stdout.flush()
+        # Ctrl-C inside less or vim reaches this process too, and is not meant for it.
+        before = signal.signal(signal.SIGINT, lambda *_: None)
+        try:
+            subprocess.run([*cmd, str(INPLACE_PROMPT_FILE)], stdin=tty, stdout=tty, stderr=tty)
+        except OSError as e:
+            print(f'could not run {cmd[0]}: {e}')
+        finally:
+            signal.signal(signal.SIGINT, before)
+
+    editor = shlex.split(os.environ.get('VISUAL') or os.environ.get('EDITOR') or 'vim')
+    with tty:
+        if edit:
+            run(editor)
+            if yes:
+                bad = problem()
+                if bad:
+                    print(f'The edited prompt cannot be used: {bad}')
+                return not bad
+        while True:
+            tty.write(b'\nPrompt: [v]iew, [e]dit, [g]o (stop and revise), [a]bort? ')
+            line = tty.readline()
+            answer = line.strip().lower()
+            if not line:                    # EOF: the terminal is gone, or Ctrl-D
+                return False
+            if answer in (b'v', b'view'):
+                run(['less'])
+            elif answer in (b'e', b'edit'):
+                run(editor)
+            elif answer in (b'a', b'abort', b'q', b'quit'):
+                return False
+            elif answer in (b'g', b'go'):
+                bad = problem()
+                if not bad:
+                    return True
+                tty.write(f'The prompt cannot be used: {bad}\n'.encode())
+
+
+def _strategy_is_running(name, settle_s=0):
+    """Is `name`'s process alive, and still alive `settle_s` later?"""
+    from strat_manager import _is_alive
+    deadline = time.time() + settle_s
+    while True:
+        info = load_state().get(name, {})
+        if info.get('status') != 'running' or not _is_alive(info.get('pid')):
+            return False
+        if time.time() >= deadline:
+            return True
+        time.sleep(1)
+
+
+def _restore_in_place(strategy_dir, branch, head, name, why):
+    """Put a strategy back on the branch and commit it was on before a failed revision."""
+    # -f and -B: the model may have moved, left or committed to the original branch.
+    where = ['-B', branch, head] if branch else ['--detach', head]
+    for args in (['checkout', '-f', *where], ['reset', '--hard', head], ['clean', '-fd']):
+        r = _git(strategy_dir, *args)
+        if r.returncode != 0:
+            print(f'Warning: git {args[0]} failed restoring {name}: {r.stderr.strip()}')
+    print(f'Restored {name} to its version before the revision ({why})')
+
+
+def _attempt_in_place(name, strategy_dir, head, score, leaderboard, obs):
+    """Revise and gate. (ok, why not). Leaves the tree committed on success."""
+    if not _run_revision(name, name, score, leaderboard, obs, ROLE_INPLACE,
+                         INPLACE_PROMPT_FILE):
+        return False, 'the revision failed'
+    if not revision_changed_anything(strategy_dir, head):
+        return False, 'the revision changed nothing'
+    # The name keys the activity log, so a rename would cut the strategy off from its own
+    # record. An unreadable config is left for the gate to reject.
+    cfg_path = strategy_dir / 'config.json'
+    old = _git(strategy_dir, 'show', f'{head}:config.json')
+    try:
+        old_name = json.loads(old.stdout)['name']
+        cfg = json.loads(cfg_path.read_text())
+        if cfg.get('name') != old_name:
+            cfg['name'] = old_name
+            cfg_path.write_text(json.dumps(cfg, indent=2))
+    except Exception:
+        pass
+    if not _gate_strategy(strategy_dir, name, obs, head, True, smoke=True):
+        return False, 'the revision failed its checks'
+    if not commit_revision(strategy_dir, name, f'operator: revise {name} in place (llm)'):
+        return False, 'the revision could not be committed'
+    return True, ''
+
+
+def revise_in_place(name, show=False, edit=False, yes=False):
+    """Stop `name`, have the model revise it where it stands, gate it, restart it.
+
+    The operator's command (`once.sh --strategy NAME`). Returns an exit status: 0 only if
+    revised code is running. Everything that can be refused is refused before the strategy is
+    stopped, and from the stop onwards every way out ends in either the gated revision or the
+    old version, with state.json as it was. There is no mechanical fallback here: a random
+    tweak is a fair filler for a newcomer, not something to do to a strategy with a record.
+
+    Records two times in the strategy's state entry. `revision_started_at` is when the old
+    code stopped, the line qualifies_for_live draws through the activity log. `revised_at` is
+    when the new code started, which its grace period counts from; a revision can take hours.
+    """
+    if REVISION_MODE == 'manual':
+        print('REVISION_MODE=manual does not apply to an in-place revision; unset it.')
+        return 1
+    subprocess.run(['/opt/strat_manager.py', 'reconcile'])
+    state = load_state()
+    if name not in state:
+        print(f'Unknown strategy {name!r}. Known: {", ".join(sorted(state)) or "none"}')
+        return 1
+    strategy_dir = Path(state[name]['path'])
+
+    def is_live():
+        return ((load_live_strategy() or {}).get('name') == name
+                or (strategy_dir / 'live.flag').exists())
+
+    if is_live():
+        print(f'{name} is the live strategy; refusing to revise it. Promote another first.')
+        return 1
+    if not _git_head(strategy_dir):
+        print(f'{strategy_dir} is not a usable git repo, so it could not be restored; refusing.')
+        return 1
+
+    obs = DOMAIN.observe()
+    if obs is None:
+        print(DOMAIN.OBSERVE_FAILURE_NOTE)
+        return 1
+    obs = DOMAIN.observe_population(obs, state)
+    scores = {n: compute_strategy_score(n, info, obs) for n, info in state.items()}
+    leaderboard = json.dumps(dict(sorted(scores.items(), key=lambda kv: -kv[1])))
+
+    r = subprocess.run([sys.executable, str(MASTER_AGENT_SCRIPT), 'dump-revision-prompt',
+                        name, name, str(scores[name]), leaderboard,
+                        DOMAIN.encode_observation(obs), ROLE_INPLACE, str(INPLACE_PROMPT_FILE)],
+                       capture_output=True, text=True)
+    print((r.stdout if r.returncode == 0 else r.stderr).strip())
+    if r.returncode != 0:
+        return 1
+    print(f'Revising {name} in place (score {scores[name]:.2f}). Prompt: {INPLACE_PROMPT_FILE}')
+    if not _ask_about_prompt(show, edit, yes):
+        print(f'Aborted; {name} was not touched.')
+        return 1
+    if is_live():       # the question may have been open for a long time
+        print(f'{name} became the live strategy meanwhile; refusing.')
+        return 1
+
+    # So that a closed terminal or a `kill` also goes through the restore below.
+    def interrupted(signum, frame):
+        raise KeyboardInterrupt
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, interrupted)
+
+    was_running = _strategy_is_running(name)
+    state_json = strategy_dir / 'state.json'
+    kept_state = branch = head = None
+    ok, why = False, 'interrupted'
+    stopped_at = time.time()
+    try:
+        if was_running:
+            subprocess.run(['/opt/strat_manager.py', 'stop', name])
+            stopped_at = time.time()
+        kept_state = state_json.read_bytes() if state_json.exists() else None
+        # The old version has to be a commit before anything can be restored to it.
+        if _git_is_dirty(strategy_dir) and not commit_revision(
+                strategy_dir, name, f'operator: {name} before in-place revision'):
+            why = 'its uncommitted changes could not be saved'
+        else:
+            branch = _git(strategy_dir, 'branch', '--show-current').stdout.strip()
+            head = _git_head(strategy_dir)
+            print(f'Before the revision: {head} on {branch or "a detached HEAD"}')
+            sys.stdout.flush()
+            ok, why = _attempt_in_place(name, strategy_dir, head, scores[name], leaderboard, obs)
+    except KeyboardInterrupt:
+        ok, why = False, 'interrupted'
+    except Exception as e:
+        traceback.print_exc()
+        ok, why = False, f'{type(e).__name__}: {e}'
+
+    # No further interruptions: what is left takes seconds and must finish. A handler, not
+    # SIG_IGN, because an ignored signal is inherited by the strategy started below, which
+    # would then ignore the SIGTERM it is culled with.
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda *_: None)
+
+    def settle(revised, reason=''):
+        """Put state.json back and start the strategy, on the old version if not revised."""
+        if not revised:     # an interrupted stop, or revised code that is failing
+            subprocess.run(['/opt/strat_manager.py', 'stop', name])
+        if not revised and head:
+            _restore_in_place(strategy_dir, branch, head, name, reason)
+        if head:
+            if kept_state is None:
+                state_json.unlink(missing_ok=True)
+            else:
+                state_json.write_bytes(kept_state)
+        if revised:
+            entries = load_state()
+            entries[name].update(revision_started_at=stopped_at, revised_at=time.time())
+            save_state(entries)
+        if revised or was_running:
+            subprocess.run(['/opt/strat_manager.py', 'start', name])
+            return _strategy_is_running(name, settle_s=INPLACE_SETTLE_S)
+        print(f'{name} was not running before, so it is left stopped')
+        return True
+
+    marks = {k: state[name].get(k) for k in ('revision_started_at', 'revised_at')}
+    if ok:
+        if settle(True):
+            print(f'{name} revised in place and restarted. To undo: {head} is the version before.')
+            return 0
+        # The smoke test runs without the strategy's own state.json, so this is where code
+        # that cannot load it shows up.
+        why = (f'it died within {INPLACE_SETTLE_S}s of restarting; '
+               f'see {TRADES_DIR / name}.run.log')
+        entries = load_state()
+        for key, value in marks.items():
+            entries[name].pop(key, None)
+            if value is not None:
+                entries[name][key] = value
+        save_state(entries)
+    print(f'{name} was NOT revised: {why}')
+    if not settle(False, why):
+        print(f'WARNING: {name} is not running; see {TRADES_DIR / name}.run.log')
+    return 1
+
 
 def bootstrap_initial_strategies(obs, count=2, budget=0):
     # Either the first run (strategy_state.json doesn't exist yet, so there's nothing to
@@ -1748,6 +2022,27 @@ def check_boundary_integrity():
     return (not reasons), reasons
 
 
+def _activity_since(name, since):
+    """DOMAIN.activity's (count, first_ts, last_ts), counting only entries at or after
+    `since`. Never more than DOMAIN.activity itself counts, so a domain that excludes some
+    log rows from its count is not overruled. An unreadable log counts as nothing."""
+    stamps = []
+    try:
+        with open(DOMAIN.activity_log_path(name)) as f:
+            for line in f:
+                try:
+                    ts = float(json.loads(line).get('timestamp') or 0.0)
+                except Exception:
+                    continue
+                if ts >= since:
+                    stamps.append(ts)
+    except OSError:
+        pass
+    if not stamps:
+        return 0, 0.0, 0.0
+    return min(len(stamps), DOMAIN.activity(name)[0]), stamps[0], stamps[-1]
+
+
 def qualifies_for_live(name, score):
     """Whether `name` has earned the right to trade real money. (ok, reason)
 
@@ -1772,9 +2067,14 @@ def qualifies_for_live(name, score):
     can_execute, why_not = DOMAIN.can_execute_live(name)
     if not can_execute:
         return False, why_not
-    count, first, last = DOMAIN.activity(name)
+    # Code revised in place has to earn its own record: what the old code logged under the
+    # same name is not evidence about it. Counted from when the old code was stopped.
+    since = load_state().get(name, {}).get('revision_started_at')
+    count, first, last = _activity_since(name, since) if since else DOMAIN.activity(name)
     if count < MIN_LIVE_TRADES:
-        return False, f'only {count} trades logged (need {MIN_LIVE_TRADES})'
+        return False, (f'only {count} trades logged'
+                       f'{" since its in-place revision" if since else ""} '
+                       f'(need {MIN_LIVE_TRADES})')
     age = last - first
     if age < MIN_LIVE_AGE_S:
         return False, f'trade history spans only {age / 3600:.1f}h (need {MIN_LIVE_AGE_S / 3600:.1f}h)'
@@ -2365,7 +2665,8 @@ def run():
         # Sleep out the rest of the period before the next cycle (or exit here if asked to stop)
         cycle_sleep(cycle_start)
 
-USAGE = """usage: monitor.py [--ensure-recorder | --live-status | --promote NAME [--force]]
+USAGE = """usage: monitor.py [--ensure-recorder | --live-status | --promote NAME [--force]
+                   | --revise NAME [--show | --edit] [--yes]]
 
   (no arguments)        run the evolutionary loop forever, one cycle per hour
   --ensure-recorder     start the domain's background jobs if they are not already
@@ -2382,6 +2683,11 @@ USAGE = """usage: monitor.py [--ensure-recorder | --live-status | --promote NAME
                         fully flatten it. Also refuses if NAME hasn't earned the same
                         track record an automatic promotion requires, unless --force is
                         given.
+  --revise NAME         stop NAME, have the revision model revise it in place, check the
+                        result and restart it (once.sh --strategy NAME). A revision that
+                        fails is discarded and the old version restarted. Refuses the live
+                        strategy. The prompt can be read or edited before NAME is stopped:
+                        --show prints it, --edit opens $EDITOR, --yes skips the question.
   --force               with --promote, skip only the track-record check above.
 
 To switch real money off:   touch /opt/.live_disabled     (or LIVE_TRADING=off in the
@@ -2460,6 +2766,20 @@ if __name__ == '__main__':
         alive = DOMAIN.background_jobs_alive()
         print(f'recorder running: {alive}')
         sys.exit(0 if alive else 1)
+    elif len(args) >= 2 and args[0] == '--revise' and not args[1].startswith('-') and \
+            set(args[2:]) <= {'--show', '--edit', '--yes'}:
+        _check_revision_interpreter()
+        loop_user.drop()
+        _acquire_lock()
+        try:
+            rc = revise_in_place(args[1], show='--show' in args, edit='--edit' in args,
+                                 yes='--yes' in args)
+        except KeyboardInterrupt:       # only possible before anything was stopped
+            print('\nInterrupted; nothing was touched.')
+            rc = 130
+        finally:
+            _release_lock()
+        sys.exit(rc)
     elif args and args[0] == '--promote' and len(args) in (2, 3) and \
             (len(args) == 2 or args[2] == '--force'):
         name = args[1]

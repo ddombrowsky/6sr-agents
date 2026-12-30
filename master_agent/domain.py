@@ -298,6 +298,9 @@ LIVE_STRATEGY_FILE = Path('/opt/live_strategy.json')
 # quoted it.
 ROLE_REFINE = 'refine'
 ROLE_EXPLORE = 'explore'
+# `inplace` is the operator's (`once.sh --strategy NAME`), never the loop's: revise an
+# existing strategy where it stands, keeping its name, state and record.
+ROLE_INPLACE = 'inplace'
 
 
 # The domain-agnostic half of DOMAIN.live_enabled(): the operator's off switch for real

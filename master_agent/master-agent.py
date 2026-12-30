@@ -13,6 +13,7 @@ from ollama import Client, ResponseError
 
 import domain
 import loop_user
+import prompt_file
 import sr_agent_tools
 
 # Which game this process is revising strategies for, and every number about it that the
@@ -129,6 +130,7 @@ REQUIREMENTS_PATH = os.environ.get('REQUIREMENTS_PATH', '/opt/agents/requirement
 # the one score.py enforced.
 ROLE_REFINE = domain.ROLE_REFINE
 ROLE_EXPLORE = domain.ROLE_EXPLORE
+ROLE_INPLACE = domain.ROLE_INPLACE
 
 # How many distinct main.py variants _population_census describes to an explore spawn.
 CENSUS_CLUSTERS = 6
@@ -3418,6 +3420,54 @@ def _explore_prompt_dknfl(strategy_name, strategy_path, leaderboard, board_line)
         f'a new git branch inside `{strategy_path}` when done.'
     )
 
+def _inplace_prompt(strategy_name, strategy_path, score, leaderboard, obs_line) -> str:
+    """The operator's in-place revision (`once.sh --strategy`), for every domain.
+
+    One prompt rather than one per domain: the system prompt already carries the game, and
+    what differs here is only the situation -- this is not a newcomer, it has a record.
+    """
+    sources = ''.join(
+        f'Its {p.name}:\n```python\n{_read_text(p)}\n```\n\n'
+        for p in sorted(strategy_path.glob('*.py')))
+    extra = _numerai_parent_lines(strategy_name) if _DOMAIN.NAME == 'numerai' else ''
+    evidence = _REFINE_EVIDENCE.get(_DOMAIN.NAME, _REFINE_EVIDENCE_DEFAULT)
+    return (
+        f'This is an IN-PLACE revision of `{strategy_name}` at `{strategy_path}`, requested '
+        f'by the operator. It is neither of the two jobs described above: it is not a new '
+        f'clone and not a template spawn. It is an existing strategy with a record, stopped '
+        f'while you work and restarted under the same name when you finish. There is no '
+        f'separate parent: wherever "the parent" is mentioned, it means this strategy as it '
+        f'stands now, before your changes.\n\n'
+        f'{obs_line}'
+        f'Its config.json: {json.dumps(_read_json(strategy_path / "config.json", {}))}\n'
+        f'Its state.json: {json.dumps(_read_json(strategy_path / "state.json", {}))}\n'
+        f'Its score: {score}\n'
+        f'{extra}'
+        f'Its most recent activity:\n{_tail_lines(TRADES_DIR / f"{strategy_name}.log")}\n\n'
+        f'{sources}'
+        f'Current leaderboard (strategy name -> score): {json.dumps(leaderboard)}\n\n'
+        f'THE GOAL. Make this strategy score higher than it does now. Change what it '
+        f'decides: refactoring, speed-ups and error handling do not count as the '
+        f'improvement. Before committing, {evidence}, and give both results in your final '
+        f'message. Measure the unchanged version BEFORE you edit anything; afterwards it is '
+        f'still available from git (`git -C {strategy_path} show <commit>:<file>`).\n\n'
+        f'RULES FOR AN IN-PLACE REVISION. Do not edit or delete state.json: it is put back '
+        f'exactly as it was before the restart, so your code must run correctly from the '
+        f'state.json shown above. Keep `name` in config.json unchanged. Do not start or stop '
+        f'the strategy yourself. If your revision fails its checks, the current version is '
+        f'restored and restarted.\n\n'
+        f'Commit your changes to a new git branch inside `{strategy_path}` when done.'
+    )
+
+
+def _require_known_model() -> None:
+    """An unknown nickname falls back to gpt silently. The loop lives with that; an operator
+    who named a model for one revision must not get a different one."""
+    nick = os.environ.get('MASTER_AGENT_MODEL', 'gpt')
+    if nick not in MODEL_NICKNAMES:
+        sys.exit(f'unknown MASTER_AGENT_MODEL {nick!r}; known: {", ".join(sorted(MODEL_NICKNAMES))}')
+
+
 def _compose_revision_messages(strategy_name: str, parent_name: str, parent_score: str,
                                 leaderboard_json: str, observation: str, role: str):
     """Build the exact messages a revision turn would open with, no model call.
@@ -3440,9 +3490,9 @@ def _compose_revision_messages(strategy_name: str, parent_name: str, parent_scor
     Returns `(messages, resolved_role, strategy_path)`.
     """
     strategy_path = STRATEGIES_DIR / strategy_name
-    if role not in (ROLE_REFINE, ROLE_EXPLORE):
+    if role not in (ROLE_REFINE, ROLE_EXPLORE, ROLE_INPLACE):
         role = ROLE_REFINE
-    if parent_name == strategy_name:
+    if parent_name == strategy_name and role != ROLE_INPLACE:
         # Structural, and deliberately independent of what monitor passed: a strategy
         # that is its own parent is exactly the template-spawn case, and it is the one
         # the refine prompt degenerates on. This holds even if a future caller forgets
@@ -3458,6 +3508,14 @@ def _compose_revision_messages(strategy_name: str, parent_name: str, parent_scor
     # the "this is ground truth, not a historical price" framing that stops the model
     # anchoring on a price out of its training data.
     price_line = _DOMAIN.observation_line(_DOMAIN.decode_observation(observation))
+
+    if role == ROLE_INPLACE:
+        # A fresh conversation, not _load_revision_history: that file is the tail of
+        # whatever revision last touched this directory, cut to a few messages.
+        prompt = _inplace_prompt(strategy_name, strategy_path, parent_score, leaderboard,
+                                 price_line)
+        return ([{'role': 'system', 'content': REVISION_SYSTEM_PROMPT},
+                 {'role': 'user', 'content': prompt}], role, strategy_path)
 
     if _DOMAIN.NAME == 'null':
         if role == ROLE_EXPLORE:
@@ -3532,7 +3590,7 @@ def _compose_revision_messages(strategy_name: str, parent_name: str, parent_scor
 
 def revise_strategy(strategy_name: str, parent_name: str, parent_score: str = '',
                      leaderboard_json: str = '{}', observation: str = '',
-                     role: str = ROLE_REFINE) -> None:
+                     role: str = ROLE_REFINE, prompt_path: str = '') -> None:
     """One-shot entry point invoked by monitor.py's provisioning stage.
 
     Hands a freshly-created, not-yet-started strategy directory to the LLM with full
@@ -3542,9 +3600,17 @@ def revise_strategy(strategy_name: str, parent_name: str, parent_score: str = ''
     `role` is a trailing positional rather than a flag because __main__ below is a bare
     `revise_strategy(*sys.argv[2:])` splat, so a defaulted positional keeps a hand-typed
     five-argument invocation working with no change there.
+
+    `prompt_path` (in-place revisions) is a prompt_file.py file, possibly edited by the
+    operator, sent instead of the composed prompt.
     """
     messages, role, strategy_path = _compose_revision_messages(
         strategy_name, parent_name, parent_score, leaderboard_json, observation, role)
+    if role == ROLE_INPLACE:
+        _require_known_model()
+    if prompt_path:
+        system, task = prompt_file.read(prompt_path)
+        messages = [{'role': 'system', 'content': system}, {'role': 'user', 'content': task}]
     print(f'[revise-strategy] {strategy_name} role={role}')
     # The transcript is the only record of which model did a revision. The nickname is
     # printed beside the resolved name because an unknown one falls back to gpt silently.
@@ -3665,6 +3731,11 @@ def dump_revision_prompt(strategy_name: str, parent_name: str, parent_score: str
     print(f'[dump-revision-prompt] {strategy_name} role={role}')
 
     out = Path(out_path) if out_path else DEFAULT_REVISION_PROMPT_FILE
+    if role == ROLE_INPLACE:        # goes back to the model through prompt_file.read
+        _require_known_model()
+        prompt_file.write(out, messages[0]['content'], messages[1]['content'])
+        print(f'model: {MODEL}')
+        return
     parts = [
         f'# Manual revision for `{strategy_name}` (role={role})\n',
         f'All edits must be made under this exact absolute path -- use it for every '

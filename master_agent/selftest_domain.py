@@ -58,6 +58,7 @@ import json
 import os
 import random
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1215,8 +1216,15 @@ else:
     check('ROLE_* are no longer hand-duplicated',
           CUR_MA.ROLE_REFINE is domain.ROLE_REFINE
           and CUR_MA.ROLE_EXPLORE is domain.ROLE_EXPLORE)
-    check('revise-strategy still takes six positional argv',
-          CUR_MA.revise_strategy.__code__.co_argcount == 6)
+    check('revise-strategy takes six positional argv and an optional prompt file',
+          CUR_MA.revise_strategy.__code__.co_argcount == 7
+          and CUR_MA.revise_strategy.__defaults__[-1] == '')
+    _msgs, _role, _ = CUR_MA._compose_revision_messages(
+        'nosuch', 'nosuch', '1000', '{"nosuch": 1000}', '', domain.ROLE_INPLACE)
+    check('an in-place revision is not turned into an explore',
+          _role == domain.ROLE_INPLACE and 'IN-PLACE' in _msgs[-1]['content'])
+    check('an in-place revision opens a fresh conversation',
+          [m['role'] for m in _msgs] == ['system', 'user'])
 
 # ============================== 5. the loop, driven against a domain with no money in it
 #
@@ -1324,6 +1332,172 @@ try:
         shutil.rmtree(d, ignore_errors=True)
 finally:
     monitor.DOMAIN = _real_domain
+
+# ------------------------------------------- revising a strategy in place (once.sh --strategy)
+#
+# Driven end to end with the model, strat_manager and the registry faked, and real git: the
+# promise under test is that every way out leaves either gated new code or the old version,
+# with state.json as it was.
+
+import prompt_file
+
+_pf = Path(tempfile.mkdtemp(prefix='promptfile_'))
+try:
+    prompt_file.write(_pf / 'p', 'be good\n\n# x', 'do ```this```')
+    check('prompt file round-trips', prompt_file.read(_pf / 'p') == ('be good\n\n# x', 'do ```this```'))
+    for _label, _text in (('a missing marker', f'{prompt_file.SYSTEM_MARK}\na\n'),
+                          ('an empty task', f'{prompt_file.SYSTEM_MARK}\na\n{prompt_file.TASK_MARK}\n')):
+        (_pf / 'p').write_text(_text)
+        try:
+            prompt_file.read(_pf / 'p')
+            _raised = False
+        except ValueError:
+            _raised = True
+        check(f'prompt file with {_label} is refused', _raised)
+finally:
+    shutil.rmtree(_pf, ignore_errors=True)
+
+
+def _drive_inplace(revision, *, live=False, survives=True, running=True):
+    """Run monitor.revise_in_place over a scratch strategy. Returns what is left of it."""
+    root = Path(tempfile.mkdtemp(prefix='inplace_'))
+    d = root / 's1'
+    d.mkdir()
+    (d / 'main.py').write_text(_LIVE_MAIN)
+    (d / 'config.json').write_text(json.dumps({'name': 's1', 'lookback': 1}))
+    (d / '.gitignore').write_text('state.json\n.strategy-revision-history.json\n')
+    git = lambda *a: subprocess.run(
+        ['git', '-c', 'user.name=t', '-c', 'user.email=t@localhost', '-C', str(d), *a],
+        capture_output=True, text=True, check=True).stdout.strip()
+    git('init', '-q', '-b', 'orig')
+    git('add', '-A')
+    git('commit', '-qm', 'one')
+    # Uncommitted work, which must survive a failed revision too.
+    (d / 'config.json').write_text(json.dumps({'name': 's1', 'lookback': 3}))
+    (d / 'state.json').write_text('{"picks": 41}')
+    registry = {'s1': {'path': str(d), 'status': 'running' if running else 'stopped', 'pid': 1}}
+    calls = []
+    real_run = subprocess.run
+
+    def fake_run(cmd, *a, **k):
+        if cmd[0] == '/opt/strat_manager.py':
+            calls.append(cmd[1])
+            if cmd[1] in ('start', 'stop'):
+                registry['s1']['status'] = 'running' if cmd[1] == 'start' else 'stopped'
+            return subprocess.CompletedProcess(cmd, 0, '', '')
+        if 'dump-revision-prompt' in cmd:
+            return subprocess.CompletedProcess(cmd, 0, 'dumped', '')
+        return real_run(cmd, *a, **k)
+
+    def fake_revision(*a, **k):
+        check('in place: the strategy is stopped before the model starts', calls[-1:] == ['stop']
+              or not running, repr(calls))
+        return revision(d, git)
+
+    def fake_running(name, settle_s=0):
+        up = registry['s1']['status'] == 'running'
+        return up and (survives or not settle_s or 'revised_at' not in registry['s1'])
+
+    patches = dict(
+        DOMAIN=NULL, load_state=lambda: copy.deepcopy(registry),
+        save_state=lambda st: (registry.clear(), registry.update(copy.deepcopy(st))),
+        load_live_strategy=lambda: {'name': 's1'} if live else None,
+        _run_revision=fake_revision, _strategy_is_running=fake_running,
+        _run_smoke_retry=lambda *a, **k: False,
+        subprocess=types.SimpleNamespace(**{**vars(subprocess), 'run': fake_run}))
+    saved = {k: getattr(monitor, k) for k in patches}
+    handlers = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    try:
+        for k, v in patches.items():
+            setattr(monitor, k, v)
+        rc = monitor.revise_in_place('s1', yes=True)
+        return types.SimpleNamespace(
+            rc=rc, calls=calls, entry=registry['s1'], branch=git('branch', '--show-current'),
+            dirty=git('status', '--porcelain'), main=(d / 'main.py').read_text(),
+            config=json.loads((d / 'config.json').read_text()),
+            state=(d / 'state.json').read_text(), extra=(d / 'extra.py').exists())
+    finally:
+        for k, v in saved.items():
+            setattr(monitor, k, v)
+        for s, h in handlers.items():
+            signal.signal(s, h)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def _rev_good(d, git):
+    git('checkout', '-qb', 'auto/x')
+    (d / 'main.py').write_text(_LIVE_MAIN.replace('return 1', 'return 0'))
+    (d / 'config.json').write_text(json.dumps({'name': 'renamed', 'lookback': 5}))
+    (d / 'state.json').write_text('{"picks": 9999}')
+    git('commit', '-qam', 'mine')
+    return True
+
+
+def _rev_broken(d, git):
+    # Commits to the original branch, then leaves it: both have to be undone.
+    (d / 'main.py').write_text(_BROKEN_MAIN)
+    (d / 'extra.py').write_text('x = 1\n')
+    (d / 'state.json').unlink()
+    git('commit', '-qam', 'bad')
+    git('checkout', '-qb', 'auto/y')
+    return True
+
+
+def _rev_interrupted(d, git):
+    (d / 'main.py').write_text('half')
+    raise KeyboardInterrupt
+
+
+_r = _drive_inplace(_rev_good)
+check('in place: a good revision is kept', _r.rc == 0 and 'return 0' in _r.main
+      and _r.config == {'name': 's1', 'lookback': 5} and not _r.dirty, repr(_r))
+check('in place: state.json is the one from before', _r.state == '{"picks": 41}', _r.state)
+check('in place: a good revision is started and stamped',
+      _r.calls[-1] == 'start' and _r.entry['revision_started_at'] <= _r.entry['revised_at'], repr(_r))
+
+for _label, _rev, _kw in (
+        ('a revision that fails its checks', _rev_broken, {}),
+        ('a revision the model abandoned', lambda d, git: _rev_broken(d, git) and False, {}),
+        ('an interrupted revision', _rev_interrupted, {}),
+        ('a revision that changed nothing', lambda d, git: True, {}),
+        ('a revision that dies on restart', _rev_good, {'survives': False})):
+    _r = _drive_inplace(_rev, **_kw)
+    check(f'in place: {_label} leaves the old version running',
+          _r.rc == 1 and _r.main == _LIVE_MAIN and _r.config == {'name': 's1', 'lookback': 3}
+          and _r.state == '{"picks": 41}' and _r.branch == 'orig' and not _r.dirty
+          and not _r.extra and _r.entry['status'] == 'running' and _r.calls[-1] == 'start'
+          and 'revised_at' not in _r.entry, repr(_r))
+
+_r = _drive_inplace(_rev_broken, running=False)
+check('in place: a strategy that was stopped stays stopped after a failure',
+      _r.rc == 1 and 'start' not in _r.calls, repr(_r.calls))
+_r = _drive_inplace(_rev_good, live=True)
+check('in place: the live strategy is refused before anything is stopped',
+      _r.rc == 1 and 'stop' not in _r.calls, repr(_r.calls))
+
+# What the old code did is not a track record for the new code.
+_log = Path(tempfile.mkdtemp(prefix='since_')) / 's1.log'
+_log.write_text(''.join(json.dumps({'timestamp': float(t)}) + '\n'
+                        for t in range(1000, 101000, 1000)))
+_fake = types.SimpleNamespace(**{**vars(NULL), 'can_execute_live': lambda n: (True, ''),
+                                 'activity_log_path': lambda n: _log,
+                                 'activity': lambda n: (100, 1000.0, 100000.0)})
+_saved = {k: getattr(monitor, k) for k in ('DOMAIN', 'load_state', 'MIN_LIVE_TRADES', 'MIN_LIVE_AGE_S')}
+try:
+    monitor.DOMAIN, monitor.MIN_LIVE_TRADES, monitor.MIN_LIVE_AGE_S = _fake, 20, 7200
+    for _since, _want in ((None, True), (95000.0, False), (50000.0, True)):
+        monitor.load_state = lambda: {'s1': {'revision_started_at': _since} if _since else {}}
+        _ok, _why = monitor.qualifies_for_live('s1', monitor.MIN_LIVE_SCORE + 1)
+        check(f'promotion counts activity since the revision (since={_since})', _ok is _want, _why)
+finally:
+    for _k, _v in _saved.items():
+        setattr(monitor, _k, _v)
+    shutil.rmtree(_log.parent, ignore_errors=True)
+try:
+    _age = monitor.strategy_age_s({'path': '/nonexistent', 'revised_at': time.time() - 100})
+    check('the grace period starts over at an in-place revision', 99 <= _age < 110, repr(_age))
+except ImportError as _e:
+    skip('grace period after an in-place revision', str(_e))
 
 # The null game itself: the recorder judges before it publishes, refuses late picks, and
 # the domain scores from its judgments alone. Driven against a scratch directory with the

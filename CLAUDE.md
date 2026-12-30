@@ -38,6 +38,27 @@ python emperor-agent.py
   until the model responds without a tool call (`run_turn`). Also points at
   `127.0.0.1:11434`.
 
+`once.sh` is the operator's script for running the machine by hand, without the emperor:
+
+```
+docker exec -it $(cat .containername) /opt/once.sh                    # one monitor cycle
+docker exec -it $(cat .containername) /opt/once.sh --strategy NAME    # revise NAME in place
+```
+
+`--strategy` runs `monitor.py --revise NAME`: it builds the prompt, asks whether to view or
+edit it, go or abort (`--show`, `--edit`, `--yes`), and only then stops the strategy, has the
+model revise it in its own directory, puts it through the same gates as a newcomer, and
+restarts it. Anything that goes wrong after the stop (a failed gate, Ctrl-C, a crash on
+restart) restores the old commit, never a random tweak. `state.json` is always put back as it
+was. The live strategy is refused. A successful revision stamps two times into the strategy's
+`strategy_state.json` entry: `revision_started_at`, before which logged activity no longer
+counts towards promotion, and `revised_at`, from which its grace period restarts. Its *score*
+is not reset, so in a domain with a cumulative score it still includes what the old code did.
+
+The model is the caller's `MASTER_AGENT_MODEL` (`docker exec -e`), else the one in
+`v/env.sh`, else `qwen`. Both forms refuse to run while another `monitor.py` holds the lock,
+which includes the whole of an emperor window.
+
 `create.sh` builds a container **and the `v/` volume it runs against**, for one domain:
 
 ```
