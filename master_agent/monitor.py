@@ -1747,7 +1747,42 @@ def _attempt_in_place(name, strategy_dir, head, score, leaderboard, obs):
     return True, ''
 
 
-def revise_in_place(name, show=False, edit=False, yes=False):
+def prepare_in_place(name, prompt_path):
+    """Check that `name` may be revised in place and write its prompt. (context, error).
+
+    Touches nothing but `prompt_path`, so the web UI also calls it to show the prompt.
+    """
+    state = load_state()
+    if name not in state:
+        return None, f'Unknown strategy {name!r}. Known: {", ".join(sorted(state)) or "none"}'
+    strategy_dir = Path(state[name]['path'])
+    if _is_live_strategy(name, strategy_dir):
+        return None, f'{name} is the live strategy; refusing to revise it. Promote another first.'
+    if not _git_head(strategy_dir):
+        return None, (f'{strategy_dir} is not a usable git repo, so it could not be restored; '
+                      f'refusing.')
+    obs = DOMAIN.observe()
+    if obs is None:
+        return None, DOMAIN.OBSERVE_FAILURE_NOTE
+    obs = DOMAIN.observe_population(obs, state)
+    scores = {n: compute_strategy_score(n, info, obs) for n, info in state.items()}
+    leaderboard = json.dumps(dict(sorted(scores.items(), key=lambda kv: -kv[1])))
+    r = subprocess.run([sys.executable, str(MASTER_AGENT_SCRIPT), 'dump-revision-prompt',
+                        name, name, str(scores[name]), leaderboard,
+                        DOMAIN.encode_observation(obs), ROLE_INPLACE, str(prompt_path)],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        return None, r.stderr.strip()
+    return dict(state=state, strategy_dir=strategy_dir, obs=obs, scores=scores,
+                leaderboard=leaderboard, notes=r.stdout.strip()), None
+
+
+def _is_live_strategy(name, strategy_dir):
+    return ((load_live_strategy() or {}).get('name') == name
+            or (strategy_dir / 'live.flag').exists())
+
+
+def revise_in_place(name, show=False, edit=False, yes=False, prompt_text=None):
     """Stop `name`, have the model revise it where it stands, gate it, restart it.
 
     The operator's command (`once.sh --strategy NAME`). Returns an exit status: 0 if
@@ -1759,48 +1794,32 @@ def revise_in_place(name, show=False, edit=False, yes=False):
     Records two times in the strategy's state entry. `revision_started_at` is when the old
     code stopped, the line qualifies_for_live draws through the activity log. `revised_at` is
     when the new code started, which its grace period counts from; a revision can take hours.
+
+    `prompt_text` (the web UI's) is a whole prompt_file.py file, sent instead of a fresh one.
     """
     if REVISION_MODE == 'manual':
         print('REVISION_MODE=manual does not apply to an in-place revision; unset it.')
         return 1
     subprocess.run(['/opt/strat_manager.py', 'reconcile'])
-    state = load_state()
-    if name not in state:
-        print(f'Unknown strategy {name!r}. Known: {", ".join(sorted(state)) or "none"}')
+    ready, error = prepare_in_place(name, INPLACE_PROMPT_FILE)
+    if error:
+        print(error)
         return 1
-    strategy_dir = Path(state[name]['path'])
-
-    def is_live():
-        return ((load_live_strategy() or {}).get('name') == name
-                or (strategy_dir / 'live.flag').exists())
-
-    if is_live():
-        print(f'{name} is the live strategy; refusing to revise it. Promote another first.')
-        return 1
-    if not _git_head(strategy_dir):
-        print(f'{strategy_dir} is not a usable git repo, so it could not be restored; refusing.')
-        return 1
-
-    obs = DOMAIN.observe()
-    if obs is None:
-        print(DOMAIN.OBSERVE_FAILURE_NOTE)
-        return 1
-    obs = DOMAIN.observe_population(obs, state)
-    scores = {n: compute_strategy_score(n, info, obs) for n, info in state.items()}
-    leaderboard = json.dumps(dict(sorted(scores.items(), key=lambda kv: -kv[1])))
-
-    r = subprocess.run([sys.executable, str(MASTER_AGENT_SCRIPT), 'dump-revision-prompt',
-                        name, name, str(scores[name]), leaderboard,
-                        DOMAIN.encode_observation(obs), ROLE_INPLACE, str(INPLACE_PROMPT_FILE)],
-                       capture_output=True, text=True)
-    print((r.stdout if r.returncode == 0 else r.stderr).strip())
-    if r.returncode != 0:
-        return 1
+    print(ready['notes'])
+    state, strategy_dir, obs = ready['state'], ready['strategy_dir'], ready['obs']
+    scores, leaderboard = ready['scores'], ready['leaderboard']
+    if prompt_text is not None:
+        INPLACE_PROMPT_FILE.write_text(prompt_text)
+        try:
+            prompt_file.read(INPLACE_PROMPT_FILE)
+        except ValueError as e:
+            print(f'The prompt cannot be used: {e}')
+            return 1
     print(f'Revising {name} in place (score {scores[name]:.2f}). Prompt: {INPLACE_PROMPT_FILE}')
     if not _ask_about_prompt(show, edit, yes):
         print(f'Aborted; {name} was not touched.')
         return 1
-    if is_live():       # the question may have been open for a long time
+    if _is_live_strategy(name, strategy_dir):   # the question may have been open for a long time
         print(f'{name} became the live strategy meanwhile; refusing.')
         return 1
 
@@ -2701,7 +2720,7 @@ def run():
         cycle_sleep(cycle_start)
 
 USAGE = """usage: monitor.py [--ensure-recorder | --live-status | --promote NAME [--force]
-                   | --revise NAME [--show | --edit] [--yes]]
+                   | --revise NAME [--show | --edit] [--yes] [--prompt-stdin]]
 
   (no arguments)        run the evolutionary loop forever, one cycle per hour
   --ensure-recorder     start the domain's background jobs if they are not already
@@ -2722,7 +2741,8 @@ USAGE = """usage: monitor.py [--ensure-recorder | --live-status | --promote NAME
                         result and restart it (once.sh --strategy NAME). A revision that
                         fails is discarded and the old version restarted. Refuses the live
                         strategy. The prompt can be read or edited before NAME is stopped:
-                        --show prints it, --edit opens $EDITOR, --yes skips the question.
+                        --show prints it, --edit opens $EDITOR, --yes skips the question,
+                        --prompt-stdin reads a whole edited prompt from stdin.
   --force               with --promote, skip only the track-record check above.
 
 To switch real money off:   touch /opt/.live_disabled     (or LIVE_TRADING=off in the
@@ -2802,13 +2822,14 @@ if __name__ == '__main__':
         print(f'recorder running: {alive}')
         sys.exit(0 if alive else 1)
     elif len(args) >= 2 and args[0] == '--revise' and not args[1].startswith('-') and \
-            set(args[2:]) <= {'--show', '--edit', '--yes'}:
+            set(args[2:]) <= {'--show', '--edit', '--yes', '--prompt-stdin'}:
+        prompt_text = sys.stdin.read() if '--prompt-stdin' in args else None
         _check_revision_interpreter()
         loop_user.drop()
         _acquire_lock()
         try:
             rc = revise_in_place(args[1], show='--show' in args, edit='--edit' in args,
-                                 yes='--yes' in args)
+                                 yes='--yes' in args, prompt_text=prompt_text)
         except KeyboardInterrupt:       # only possible before anything was stopped
             print('\nInterrupted; nothing was touched.')
             rc = 130

@@ -270,6 +270,16 @@ def activity(name):
     return count, first, last
 
 
+def table_cells(name, info):
+    """The web UI's columns (domain.py group 9)."""
+    state = json.load(open(Path(info['path']) / 'state.json'))
+    _trades, turnover, friction = turnover_stats(name)
+    return {'USD': f'{float(state.get("balance_usd") or 0):,.2f}',
+            'XLM': f'{float(state.get("balance_xlm") or 0):,.1f}',
+            'Borrowed XLM': f'{float(state.get("borrowed_xlm") or 0):,.1f}',
+            'Turnover': f'${turnover:,.0f}', 'Friction': f'${friction:,.2f}'}
+
+
 def turnover_stats(name):
     """(trades, turnover_usd, friction_usd) from this strategy's trade log.
 

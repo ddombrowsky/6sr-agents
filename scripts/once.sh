@@ -13,6 +13,7 @@
 #                          --show  print the prompt
 #                          --edit  open it in $EDITOR (default vim)
 #                          --yes   do not ask (required when there is no terminal)
+#                          --prompt-stdin  read the whole prompt from stdin (the web UI)
 #
 # Neither form does any of the emperor's self-revision; that is `emperor.sh --once`.
 #
@@ -43,7 +44,7 @@ while [ $# -gt 0 ] ; do
             case "$2" in ''|-*) echo "--strategy needs a name" >&2 ; usage ;; esac
             STRATEGY=$2
             shift ;;
-        --show|--edit|--yes) REVISE_ARGS+=("$1") ;;
+        --show|--edit|--yes|--prompt-stdin) REVISE_ARGS+=("$1") ;;
         -h|--help) usage 0 ;;
         *) echo "unknown argument: $1" >&2 ; usage ;;
     esac
@@ -80,11 +81,11 @@ if [ -n "$LOCK_PID" ] && tr '\0' ' ' 2>/dev/null < "/proc/$LOCK_PID/cmdline" | g
 fi
 
 DSTR=`date +%s`
-LOG=/opt/emperor_logs/monitor-once-$DSTR.log
+LOG=${ONCE_LOG:-/opt/emperor_logs/monitor-once-$DSTR.log}     # the web UI names its own
 mkdir -p /opt/run
 
 echo starting market recorder...
-"$PYTHON" monitor.py --ensure-recorder
+"$PYTHON" monitor.py --ensure-recorder < /dev/null
 
 # CYCLE_SLEEP is not set here: it lives in env.sh (sourced above), from the domain's
 # PACING dict, so once.sh and emperor.sh run the monitor at the same cadence.

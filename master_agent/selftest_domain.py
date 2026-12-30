@@ -1358,7 +1358,7 @@ finally:
     shutil.rmtree(_pf, ignore_errors=True)
 
 
-def _drive_inplace(revision, *, live=False, survives=True, running=True):
+def _drive_inplace(revision, *, live=False, survives=True, running=True, prompt_text=None):
     """Run monitor.revise_in_place over a scratch strategy. Returns what is left of it."""
     root = Path(tempfile.mkdtemp(prefix='inplace_'))
     d = root / 's1'
@@ -1404,13 +1404,14 @@ def _drive_inplace(revision, *, live=False, survives=True, running=True):
         load_live_strategy=lambda: {'name': 's1'} if live else None,
         _run_revision=fake_revision, _strategy_is_running=fake_running,
         _run_smoke_retry=lambda *a, **k: False,
+        INPLACE_PROMPT_FILE=root / 'prompt.md',
         subprocess=types.SimpleNamespace(**{**vars(subprocess), 'run': fake_run}))
     saved = {k: getattr(monitor, k) for k in patches}
     handlers = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
     try:
         for k, v in patches.items():
             setattr(monitor, k, v)
-        rc = monitor.revise_in_place('s1', yes=True)
+        rc = monitor.revise_in_place('s1', yes=True, prompt_text=prompt_text)
         return types.SimpleNamespace(
             rc=rc, calls=calls, entry=registry['s1'], branch=git('branch', '--show-current'),
             dirty=git('status', '--porcelain'), main=(d / 'main.py').read_text(),
@@ -1477,6 +1478,93 @@ check('in place: a strategy that was stopped stays stopped after a failure',
 _r = _drive_inplace(_rev_good, live=True)
 check('in place: the live strategy is refused before anything is stopped',
       _r.rc == 1 and 'stop' not in _r.calls, repr(_r.calls))
+
+_r = _drive_inplace(_rev_good, prompt_text='no markers')
+check('in place: an unusable edited prompt is refused before anything is stopped',
+      _r.rc == 1 and 'stop' not in _r.calls, repr(_r.calls))
+
+# The web UI: what it lets through, over real HTTP, and what its reader will open.
+import http.client
+import threading
+import web_ui
+import web_ui_worker as _WW
+_ui = Path(tempfile.mkdtemp(prefix='webui_'))
+_ui_saved = (web_ui.Handler.token, web_ui.fast, web_ui.running_monitor, web_ui.ENV_FILE,
+             _WW.STATE_FILE, _WW.TRADES, web_ui.subprocess)
+_ui_server = web_ui.ThreadingHTTPServer(('127.0.0.1', 0), web_ui.Handler)
+try:
+    threading.Thread(target=_ui_server.serve_forever, daemon=True).start()
+    _ran = []
+    web_ui.Handler.token = 'sesame'
+    web_ui.fast = types.SimpleNamespace(ask=lambda op, **k: {'names': ['s1', 's2'], 'live': 's2'})
+    web_ui.running_monitor = lambda: None
+    web_ui.subprocess = types.SimpleNamespace(
+        DEVNULL=subprocess.DEVNULL,
+        run=lambda cmd, **k: _ran.append(cmd[1:]) or types.SimpleNamespace(returncode=0, stdout='ok',
+                                                                           stderr=''))
+
+    def _http(method, path, body=None, cookie='sesame', header='1'):
+        c = http.client.HTTPConnection('127.0.0.1', _ui_server.server_port, timeout=10)
+        c.request(method, path, None if body is None else json.dumps(body),
+                  {'Cookie': f'{web_ui.COOKIE}={cookie}', **({'X-SSR-UI': header} if header else {})})
+        r = c.getresponse()
+        r.read()
+        c.close()
+        return r.status
+
+    check('web UI: only the token signs in', [_http('GET', '/', cookie='x'), _http('GET', '/?token=x', cookie='x'),
+          _http('GET', '/?token=sesame', cookie='x'), _http('GET', '/')] == [401, 401, 303, 200])
+    check('web UI: a POST needs the token and the header',
+          [_http('POST', '/api/stop', {'name': 's1'}, cookie='x'),
+           _http('POST', '/api/stop', {'name': 's1'}, header=None)] == [401, 403] and not _ran)
+    check('web UI: unknown names, options and the live strategy are refused',
+          [_http('POST', '/api/stop', {'name': n}) for n in ('nope', '--all', '../s1', None, 's2')]
+          == [404, 400, 400, 400, 409] and not _ran, repr(_ran))
+    check('web UI: stop goes through strat_manager',
+          _http('POST', '/api/stop', {'name': 's1'}) == 200
+          and _http('POST', '/api/stop', {'name': 's2', 'live_ok': True}) == 200
+          and _ran == [['stop', 's1'], ['stop', 's2']], repr(_ran))
+
+    web_ui.ENV_FILE = _ui / 'env.sh'
+    web_ui.ENV_FILE.write_text('export A=1\nexport MASTER_AGENT_MODEL=gpt\nexport B=2\n')
+    web_ui.set_model('glm')
+    try:
+        web_ui.set_model('glm;id')
+        _bad = True
+    except web_ui.Refused:
+        _bad = False
+    check('web UI: the model is changed in env.sh and nothing else is', not _bad
+          and web_ui.ENV_FILE.read_text() == 'export A=1\nexport MASTER_AGENT_MODEL=glm\nexport B=2\n')
+
+    _d = _ui / 's1'
+    _d.mkdir()
+    (_ui / 'secret').write_text('SECRET')
+    (_d / 'main.py').write_text('print(1)')
+    subprocess.run(['git', 'init', '-q', str(_d)], check=True)
+    (_d / 'leak').symlink_to(_ui / 'secret')
+    (_d / 'sub').symlink_to(_ui)
+    _WW.STATE_FILE, _WW.TRADES = _ui / 'state.json', _ui / 'trades'
+    _WW.TRADES.mkdir()
+    _WW.STATE_FILE.write_text(json.dumps({'s1': {'path': str(_d)}}))
+    (_WW.TRADES / 's1.log').symlink_to(_ui / 'secret')
+
+    def _refuses(fn, *a):
+        try:
+            fn(*a)
+        except Exception:
+            return True
+        return False
+    check('web UI: the reader lists and opens only real files of the strategy',
+          _WW.files('s1') == ['main.py'] and _WW.file('s1', 'main.py')['text'] == 'print(1)'
+          and all(_refuses(_WW.file, 's1', f) for f in ('leak', 'sub/secret', '../secret', '.git/config'))
+          and _refuses(_WW.log, 's1', 'activity') and _refuses(_WW.runlog, '../env.sh')
+          and _refuses(_WW.diff, 's1', '--output=x'), repr(_WW.files('s1')))
+finally:
+    _ui_server.shutdown()
+    _ui_server.server_close()
+    (web_ui.Handler.token, web_ui.fast, web_ui.running_monitor, web_ui.ENV_FILE,
+     _WW.STATE_FILE, _WW.TRADES, web_ui.subprocess) = _ui_saved
+    shutil.rmtree(_ui, ignore_errors=True)
 
 # same_decisions: the case that prompted it was a tie-break added to a majority of 11.
 _MAJ = """def decide(round_no, flips, state, config):

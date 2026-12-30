@@ -796,6 +796,17 @@ def report_live(live_name):
 LEADERBOARD_COLUMN = 'LAST SLATE'
 
 
+def table_cells(name, info):
+    """The web UI's columns (domain.py group 9)."""
+    book = _book()
+    done, waiting = book.scored(name), book.pending(name)
+    last = done[-1] if done else None
+    return {'Slates scored': len(done), 'Pending': len(waiting),
+            'Mean percentile': f'{sum(r["pct"] for r in done) / len(done):.1%}' if done else '-',
+            'Last slate': (f'{last["label"]}: {last["points"]:.1f} pts, {last["pct"]:.1%} '
+                           f'({last["source"]})') if last else '-'}
+
+
 def leaderboard_cell(name):
     book = _book()
     if book is None:

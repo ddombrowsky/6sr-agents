@@ -1378,6 +1378,15 @@ def cleanup_scratch(scratch_name):
 # Criterion 5's instruments: is this an edge or a habit?
 # --------------------------------------------------------------------------------------
 
+def table_cells(name, info):
+    """The web UI's columns (domain.py group 9)."""
+    state = _read_json(Path(info['path']) / 'state.json', {}) or {}
+    fills, volume, buys, sells, spread = _fill_stats(name)
+    return {'Fills 24h': f'{fills} ({buys} buy, {sells} sell)', 'Volume 24h': f'${volume:,.0f}',
+            'Spread 24h': f'${spread:+,.2f}', 'USD': f'{float(state.get("balance_usd") or 0):,.2f}',
+            'XLM': f'{float(state.get("balance_xlm") or 0):,.1f}'}
+
+
 def _fill_stats(name, hours=24):
     """Live edge from the activity log: (fills, volume, buys, sells, spread_usd).
 

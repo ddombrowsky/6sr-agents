@@ -96,18 +96,20 @@ def replay_blind(state):
     return blind
 
 
-def main():
-    state = load_state()
-    if not state:
-        print('No strategies registered.')
-        return
+def table_cells(name, info):
+    """This row's domain-specific cells as {header: text}: the domain's table_cells()
+    (domain.py group 9) if it has one, else the one column this script prints."""
+    fn = getattr(DOMAIN, 'table_cells', None)
+    if callable(fn):
+        try:
+            return {str(k): str(v) for k, v in fn(name, info).items()}
+        except Exception:
+            return {}
+    return {EXTRA_HEADER: extra_cell(name, info)}
 
-    obs = DOMAIN.observe()
-    if obs is None:
-        print(f'{DOMAIN.OBSERVE_FAILURE_NOTE}; scores will be shown as N/A this run.')
-    else:
-        obs = DOMAIN.observe_population(obs, state)
 
+def collect(state, obs):
+    """(rows, idle_names), rows in the order monitor.run() ranks on. Shared with the web UI."""
     rows = []
     idle_names = set()
     for name, info in state.items():
@@ -131,6 +133,22 @@ def main():
     rows.sort(key=lambda r: (r[0] not in idle_names,
                              r[3] if r[3] is not None else -float('inf'), r[4]),
               reverse=True)
+    return rows, idle_names
+
+
+def main():
+    state = load_state()
+    if not state:
+        print('No strategies registered.')
+        return
+
+    obs = DOMAIN.observe()
+    if obs is None:
+        print(f'{DOMAIN.OBSERVE_FAILURE_NOTE}; scores will be shown as N/A this run.')
+    else:
+        obs = DOMAIN.observe_population(obs, state)
+
+    rows, idle_names = collect(state, obs)
 
     name_w = max(len(r[0]) for r in rows) + 2
     extra_w = max([10, len(EXTRA_HEADER)] + [len(r[7]) for r in rows]) + 2

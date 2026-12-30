@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Strategies</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#121318);--panel:light-dark(#f3f4f7,#1b1d25);
+--ink:light-dark(#14151a,#e9eaf0);--dim:light-dark(#5b5e6b,#a0a4b4);--line:light-dark(#dcdee6,#30333f);
+--act:light-dark(#1d2bd8,#8f9bff);--act-ink:light-dark(#fff,#0d0e18);--bad:light-dark(#b3261e,#ff9a90);
+--add:light-dark(#176b34,#7fd69a);--sel:light-dark(#e6e8fd,#262a4d)}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,sans-serif}
+header,main{padding:14px max(16px,2vw)}
+header{background:var(--panel);border-bottom:1px solid var(--line);display:flex;flex-wrap:wrap;gap:10px 26px;align-items:center}
+h1{font-size:20px;margin:0}h2{font-size:18px;margin:0;overflow-wrap:anywhere}
+.dim{color:var(--dim)}.bad{color:var(--bad)}.grow{flex:1}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+button,select{font:inherit;min-height:36px;padding:4px 12px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink);cursor:pointer}
+select{max-width:100%}
+button:hover:not(:disabled){border-color:var(--act)}
+button:disabled{opacity:.45;cursor:default}
+button.main{background:var(--act);color:var(--act-ink);border-color:var(--act)}
+button[aria-pressed=true]{background:var(--sel);border-color:var(--act)}
+:focus-visible{outline:2px solid var(--act);outline-offset:2px}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
+th,td{padding:6px 12px;text-align:right;border-bottom:1px solid var(--line);white-space:nowrap}
+th{font-weight:600;color:var(--dim)}
+th.l,td.l{text-align:left}
+tr.sel td{background:var(--sel)}
+td button.name{border:0;background:none;padding:2px 0;min-height:0;color:var(--act);text-decoration:underline;text-underline-offset:3px}
+tr.stopped td{color:var(--dim)}
+section{margin-top:22px;border-top:2px solid var(--ink);padding-top:14px}
+pre{margin:10px 0 0;padding:12px;background:var(--panel);border-radius:6px;overflow:auto;max-height:65vh;font:13px/1.45 ui-monospace,monospace;tab-size:4}
+textarea{width:100%;height:55vh;font:13px/1.45 ui-monospace,monospace;padding:12px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink)}
+.add{color:var(--add)}.del{color:var(--bad)}.hunk{color:var(--act)}
+#msg{position:fixed;right:16px;bottom:16px;max-width:min(560px,calc(100vw - 32px));padding:12px 16px;background:var(--ink);color:var(--bg);border-radius:6px;white-space:pre-wrap;overflow-wrap:anywhere}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<header>
+  <h1 id="title">Strategies</h1>
+  <label class="row">Revision model <select id="model"></select></label>
+  <span id="budget" class="dim"></span>
+  <span class="grow"></span>
+  <span id="emperor" class="dim"></span>
+  <button id="runs">Run logs</button>
+  <button id="cycle" class="main">Run one cycle</button>
+</header>
+<main>
+  <div id="job" class="row" hidden><strong id="jobtext"></strong><button id="joblog">Show log</button><button id="jobstop">Stop it</button></div>
+  <p class="row"><span id="note" class="dim grow">Loading the table…</span><button id="refresh">Refresh</button></p>
+  <div class="scroll"><table id="table"></table></div>
+  <section id="detail" hidden>
+    <div class="row"><h2 id="dname" class="grow"></h2><span id="dtabs" class="row"></span><button id="dclose">Close</button></div>
+    <div id="dbody"></div>
+  </section>
+</main>
+<div id="msg" role="status" hidden></div>
+<script>
+{
+const $ = id => document.getElementById(id);
+// Everything shown here may have been written by a strategy: text nodes only, never markup.
+const h = (tag, props = {}, ...kids) => {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props))
+    k in e ? e[k] = v : e.setAttribute(k, v);
+  e.append(...kids.filter(k => k != null));
+  return e;
+};
+let status = null, table = null, view = null, seq = 0, msgTimer;
+
+const say = text => {
+  $('msg').textContent = text; $('msg').hidden = false;
+  clearTimeout(msgTimer); msgTimer = setTimeout(() => $('msg').hidden = true, 9000);
+};
+const call = async (path, body) => {
+  const r = await fetch('/api/' + path, body === undefined ? {} :
+    {method: 'POST', headers: {'Content-Type': 'application/json', 'X-SSR-UI': '1'}, body: JSON.stringify(body)});
+  let data;
+  try { data = await r.json(); } catch { throw Error(r.status == 401 ? 'Signed out. Open a new link from ui.sh url.' : 'HTTP ' + r.status); }
+  if (!r.ok) throw Error(data.error || 'HTTP ' + r.status);
+  return data.value;
+};
+const get = (op, args = {}) => call(op + '?' + new URLSearchParams(args));
+// Run an action with its button disabled, and report failure.
+const act = async (button, fn) => {
+  if (button) button.disabled = true;
+  try { await fn(); } catch (e) { say(e.message); }
+  if (button) button.disabled = false;
+  await loadStatus();
+};
+const when = t => new Date(t * 1000).toLocaleString();
+const age = s => s == null ? '-' : s < 5400 ? Math.round(s / 60) + 'm' : s < 172800 ? (s / 3600).toFixed(1) + 'h' : (s / 86400).toFixed(1) + 'd';
+const size = n => n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(0) + ' KB' : (n / 1048576).toFixed(1) + ' MB';
+
+const loadStatus = async () => {
+  try { status = await get('status'); } catch (e) { $('note').textContent = e.message; return; }
+  const s = status, j = s.job;
+  document.title = s.domain + ' strategies';
+  $('title').textContent = `${s.domain} strategies`;
+  if (document.activeElement != $('model')) {
+    $('model').replaceChildren(...Object.entries(s.models).map(([k, v]) => h('option', {value: k}, `${k} (${v})`)));
+    if (!(s.model in s.models)) $('model').append(h('option', {value: s.model}, s.model + ' (unknown)'));
+    $('model').value = s.model;
+  }
+  $('budget').textContent = s.budget.line; $('budget').className = s.budget.ok ? 'dim' : 'bad';
+  $('emperor').textContent = 'Emperor ' + s.emperor;
+  $('cycle').disabled = j.running;
+  $('job').hidden = !j.running && !j.here;
+  const what = j.kind == 'revise' ? `revision of ${j.strategy}` : 'monitor cycle';
+  $('jobtext').textContent = j.running
+    ? `Running: ${what}` + (j.here ? `, with ${j.model}, since ${when(j.started)}` : ', started outside this page')
+    : `Last run: ${what}, ` + (j.rc === 0 ? 'finished' : `ended with an error (${j.rc})`) + ` at ${when(j.ended)}`;
+  $('jobtext').className = !j.running && j.rc !== 0 ? 'bad' : '';
+  $('jobstop').hidden = !j.running;
+  const now = JSON.stringify([j.running, j.log]);
+  if (loadStatus.was && loadStatus.was != now) loadTable();
+  loadStatus.was = now;
+};
+
+const loadTable = async () => {
+  try { table = await get('table'); } catch (e) { $('note').textContent = e.message; $('note').className = 'bad grow'; return; }
+  const t = table, busy = status?.job.running && status.job.strategy;
+  $('note').className = 'dim grow';
+  $('note').textContent = [t.note, t.jobs_alive === false && 'BACKGROUND JOBS ARE NOT RUNNING.',
+    t.blind.length && `${t.blind.length} replay-blind: ${t.blind.join(', ')}.`,
+    'Updated ' + new Date(t.at * 1000).toLocaleTimeString()].filter(Boolean).join(' ');
+  const left = new Set(['Name', 'Status']);
+  const heads = ['#', 'Name', 'Status', 'Score', 'Max score', ...t.headers, 'Actions', 'Age', ''];
+  $('table').replaceChildren(
+    h('thead', {}, h('tr', {}, ...heads.map(x => h('th', {className: left.has(x) ? 'l' : '', scope: 'col'}, x)))),
+    h('tbody', {}, ...t.rows.map((r, i) => {
+      const on = r.status == 'running', live = status?.live == r.name;
+      const b = h('button', {disabled: busy == r.name}, on ? 'Stop' : 'Start');
+      b.onclick = () => {
+        const ask = live && on ? `${r.name} is the LIVE strategy and may hold a real position. Stop it anyway?` : on ? `Stop ${r.name}?` : null;
+        if (ask && !confirm(ask)) return;
+        say(`${on ? 'Stopping' : 'Starting'} ${r.name}…`);
+        act(b, async () => { say((await call(on ? 'stop' : 'start', {name: r.name, live_ok: live})).message); await loadTable(); });
+      };
+      const tags = [live && 'LIVE', r.idle && 'idle', r.revised_at && 'revised'].filter(Boolean).join(', ');
+      return h('tr', {className: (on ? '' : 'stopped') + (view?.name == r.name ? ' sel' : '')},
+        h('td', {}, String(i + 1)),
+        h('td', {className: 'l'}, h('button', {className: 'name', onclick: () => open(r.name, 'Code')}, r.name)),
+        h('td', {className: 'l'}, (r.status || 'unknown') + (tags ? ` (${tags})` : '')),
+        h('td', {}, r.score == null ? 'N/A' : r.score.toFixed(2)),
+        h('td', {}, r.max_score == null ? 'N/A' : r.max_score.toFixed(2)),
+        ...t.headers.map(x => h('td', {}, r.cells[x] ?? '-')),
+        h('td', {}, r.actions.toLocaleString()), h('td', {}, age(r.age_s)), h('td', {}, b));
+    })));
+  if (!t.rows.length) $('table').replaceChildren(h('caption', {}, 'No strategies yet. Run one cycle to create the first ones.'));
+};
+
+// ---- the panel under the table: a strategy's tabs, or the run logs
+const body = (...kids) => $('dbody').replaceChildren(...kids);
+const picker = (label, options, onpick) => {
+  const s = h('select', {ariaLabel: label}, ...options.map(([v, t]) => h('option', {value: v}, t)));
+  s.onchange = () => onpick(s.value);
+  return s;
+};
+const showText = (pre, d) => {
+  const end = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
+  pre.textContent = d.missing ? '(no such file yet)' : (d.text || '(empty)');
+  return end;
+};
+// A log that follows itself while it is on screen.
+const follow = (pre, load) => {
+  const mine = view.id;
+  const tick = async first => {
+    if (view?.id != mine || !pre.isConnected) return;
+    if (first || !document.hidden) {
+      try { const d = await load(); if (!pre.isConnected) return; if (showText(pre, d) || first) pre.scrollTop = pre.scrollHeight; }
+      catch (e) { pre.textContent = e.message; }
+    }
+    setTimeout(tick, 3000);
+  };
+  tick(true);
+};
+const newPre = () => h('pre', {tabIndex: 0}, 'Loading…');
+const logPicker = (options, load) => {
+  const slot = h('div');
+  const pick = v => { const p = newPre(); slot.replaceChildren(p); follow(p, () => load(v)); };
+  body(h('p', {}, picker('Log', options, pick)), slot);
+  pick(options[0][0]);
+};
+
+const TABS = {
+  async Code(name) {
+    const files = await get('files', {name}), pre = newPre();
+    const pick = async path => {
+      try { const d = await get('file', {name, path}); showText(pre, d); if (d.cut) pre.append('\n… (cut)'); } catch (e) { pre.textContent = e.message; }
+    };
+    return () => { body(h('p', {}, picker('File', files.map(f => [f, f]), pick)), pre); pick(files[0]); };
+  },
+  async Logs(name) {
+    const old = await get('transcripts', {name});
+    return () => logPicker([['output', 'Program output'], ['activity', 'Activity (picks, trades)'],
+      ...old.map(t => [t.file, 'Revision ' + when(t.mtime)])],
+      v => v.endsWith('.log') ? get('runlog', {file: v}) : get('log', {name, which: v}));
+  },
+  async History(name) {
+    const log = await get('history', {name}), pre = newPre();
+    const pick = async rev => {
+      try {
+        const text = await get('diff', {name, rev});
+        pre.replaceChildren(...text.split('\n').map(l => h('span', {className:
+          /^(\+\+\+|---) /.test(l) ? 'dim' : l[0] == '+' ? 'add' : l[0] == '-' ? 'del' : l.startsWith('@@') ? 'hunk' : ''}, l + '\n')));
+      } catch (e) { pre.textContent = e.message; }
+    };
+    return () => { body(h('p', {}, picker('Commit', log.map(c => [c.rev, `${when(c.at)}  ${c.rev.slice(0, 7)}  ${c.subject}`]), pick)), pre); pick(log[0].rev); };
+  },
+  async Revise(name) {
+    const p = await get('prompt', {name});
+    return () => {
+      const ta = h('textarea', {value: p.text, ariaLabel: 'Prompt', spellcheck: false});
+      const go = h('button', {className: 'main'}, 'Stop, revise and restart');
+      go.onclick = () => act(go, async () => {
+        await call('revise', {name, prompt: ta.value});
+        say(`Revising ${name}. If it fails its checks, the current version is restored.`);
+        await loadStatus(); openRuns(status.job.log);
+      });
+      view.dirty = () => ta.value != p.text;
+      body(h('p', {}, `This is what the model will be sent. Edit it if you like, but keep the two marker lines. ${name} keeps running until you press the button.`),
+        h('p', {className: 'dim'}, p.notes), ta, h('p', {}, go));
+    };
+  },
+};
+const leave = () => !view?.dirty?.() || confirm('Discard your changes to the prompt?');
+const mark = () => { for (const tr of $('table').rows) tr.classList.toggle('sel', !!view?.name && tr.cells[1]?.textContent == view.name); };
+const open = async (name, tab) => {
+  if (!leave()) return;
+  view = {id: ++seq, name, tab};
+  const id = seq;
+  $('detail').hidden = false; $('dname').textContent = name;
+  $('dtabs').replaceChildren(...Object.keys(TABS).map(t => h('button', {ariaPressed: String(t == tab), onclick: () => open(name, t)}, t)));
+  body(h('p', {className: 'dim'}, 'Loading…')); mark();
+  try { const show = await TABS[tab](name); if (view?.id == id) { show(); $('detail').scrollIntoView(); } }
+  catch (e) { if (view?.id == id) body(h('p', {className: 'bad'}, e.message)); }
+};
+const openRuns = async file => {
+  if (view?.dirty && !file && !leave()) return;
+  view = {id: ++seq};
+  const id = seq;
+  $('detail').hidden = false; $('dname').textContent = 'Run logs'; $('dtabs').replaceChildren(); mark();
+  try {
+    const list = await get('runs');
+    if (view?.id != id) return;
+    const names = list.map(r => [r.file, `${when(r.mtime)}  ${r.file}  ${size(r.size)}`]);
+    // A run that has just started may not have made its log yet.
+    if (file) names.sort((a, b) => (b[0] == file) - (a[0] == file)), names[0]?.[0] != file && names.unshift([file, file]);
+    if (names.length) logPicker(names, v => get('runlog', {file: v}));
+    else body(h('p', {}, 'Nothing has been run yet.'));
+  } catch (e) { if (view?.id == id) body(h('p', {className: 'bad'}, e.message)); }
+  $('detail').scrollIntoView();
+};
+
+$('dclose').onclick = () => { if (leave()) { view = null; $('detail').hidden = true; mark(); } };
+$('runs').onclick = () => openRuns();
+$('joblog').onclick = () => openRuns(status.job.log);
+$('refresh').onclick = e => act(e.currentTarget, loadTable);
+$('model').onchange = () => { const model = $('model').value; $('model').blur(); act($('model'), async () => { await call('model', {model}); say(`Revisions now use ${model}. This is saved in env.sh.`); }); };
+$('cycle').onclick = e => {
+  if (!confirm(`Run one monitor cycle with ${status.model}? It scores, stops and clones strategies, and may make up to three model revisions.\n\n${status.budget.line}`)) return;
+  act(e.currentTarget, async () => { await call('cycle', {}); await loadStatus(); openRuns(status.job.log); });
+};
+$('jobstop').onclick = e => {
+  const rev = status.job.kind == 'revise';
+  if (!confirm(rev ? 'Stop the revision? The old version is restored and restarted.' : 'Stop the cycle now? A strategy it is still creating is abandoned.')) return;
+  act(e.currentTarget, async () => { await call('stopjob', {}); say('Stopping.'); });
+};
+addEventListener('beforeunload', e => { if (view?.dirty?.()) e.preventDefault(); });
+const poll = async () => { if (!document.hidden) await loadStatus(); setTimeout(poll, 3000); };
+const pollTable = async () => { if (!document.hidden) await loadTable(); setTimeout(pollTable, 30000); };
+poll().then(pollTable);
+}
+</script>
+</body>
+</html>

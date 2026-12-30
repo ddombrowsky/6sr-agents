@@ -585,6 +585,11 @@ if [ "$STANDALONE" -eq 0 ] ; then
         false
     fi
     echo "    seed genome $TEMPLATE_URL is a git repo with a commit"
+
+    # The web UI. The link holds its sign-in token; `ui.sh url` prints it again.
+    docker exec "$name" /opt/ui.sh install >/dev/null \
+        || { echo "ERROR: /opt/ui.sh install failed" >&2 ; false ; }
+    echo "    web UI installed"
 else
     echo "--- verifying"
     docker exec "$name" /opt/agents/venv/bin/python -c 'import requests, stellar_sdk' \
@@ -722,6 +727,7 @@ rm -f v/emperor.sh.UNMANAGED v/emperor.sh.NOJOBS
 echo ""
 echo "$name is ready. Start it with:"
 echo "    docker start $name"
+echo "    docker exec $name /opt/ui.sh url      # the link to its web UI"
 echo ""
 echo "To bring it up inert instead (emperor runs no cycle until you 'rm' the file;"
 echo "the domain's background jobs still start -- touch v/emperor.sh.NOJOBS to stop that):"

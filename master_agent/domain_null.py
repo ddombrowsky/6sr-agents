@@ -208,6 +208,16 @@ def points(name, now=None):
     return float(correct - wrong)
 
 
+def table_cells(name, info):
+    """The web UI's columns (domain.py group 9)."""
+    correct, wrong = judged_tally(name)
+    n = correct + wrong
+    sig = signal(name, info.get('path'), None)
+    return {'Right / wrong': f'{correct} / {wrong}',
+            'Accuracy': f'{correct / n:.1%}' if n else '-',
+            't (long run)': f'{sig[0]:+.1f}' if sig else '-'}
+
+
 # ------------------------------------------------------------- signal (selection only)
 #
 # monitor.py's anti-signal channel (see ANTI_SIGNAL_T there): a strategy that is wrong

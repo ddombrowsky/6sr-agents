@@ -250,6 +250,9 @@ And three groups that are not criteria at all but have to live somewhere:
    only: it never feeds the ranking, so a domain can put evidence here that it deliberately
    keeps out of the score (numerai shows its sealed HOLDOUT). Declare both or neither.
 
+   The web UI has room for more: table_cells(name, state_entry) -> {header: text}, OPTIONAL,
+   replaces that single column there. Same rule: display only.
+
 
 WHAT IS DELIBERATELY NOT HERE
 =============================

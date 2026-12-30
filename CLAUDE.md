@@ -60,6 +60,23 @@ Where the domain defines `same_decisions` (null does), a revision, in place or o
 whose decisions all match the old version's over recorded history is rejected before the
 smoke test.
 
+The web UI (`master_agent/web_ui.py`, page `web_ui.html`) does the same from a browser: the
+leaderboard, start/stop, in-place revision with an editable prompt, the revision model (saved to
+`v/env.sh`), one monitor cycle, and each strategy's code, logs and history.
+
+```
+docker exec $(cat .containername) /opt/ui.sh install   # once per container; create.sh does it
+docker exec $(cat .containername) /opt/ui.sh url       # the link, with its sign-in token
+```
+
+It is a supervisor program on port 8600 of the container's own address, nothing published on
+the host. It runs as root because `once.sh` must, so it never opens a file the loop can write:
+`web_ui_worker.py`, running as `strat`, reads those. It acts only through `strat_manager.py` and
+`once.sh`, so their locks and gates apply, and a run survives a UI restart. A domain may define
+`table_cells(name, info)` for its own columns (`domain.py` group 9); the rest come from
+`leaderboard.collect`, which `leaderboard.py` prints from too. After changing `web_ui.py`, run
+`ui.sh restart`; the worker and page reload by themselves.
+
 Cloud revisions are capped per container and month by `master_agent/revision_budget.py`:
 `REVISION_CAP_PER_MONTH` in `v/env.sh` (default 300, `off` for none), in units of one
 `gpt-oss:120b` revision, about $0.01. `glm` costs 10 units, an unpriced cloud model 30, a
