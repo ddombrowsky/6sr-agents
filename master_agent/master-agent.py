@@ -1433,7 +1433,20 @@ def _build_null_revision_system_prompt():
     'for every strategy; a `refine` must also beat its parent\'s score.\n\n'
     'There is no backtester tool, but you have the history: an `exec` that loads '
     f'{_FACTS["flips_path"]} and measures how often a candidate rule would have been '
-    'right over the published rounds is real evidence and worth doing before you commit. '
+    'right over the published rounds is real evidence and worth doing before you commit.\n\n'
+    'TESTING A RULE. Use every published round, never only the last '
+    f'{_FACTS["window_rounds"]}: over so few, chance alone moves the count of correct '
+    'picks by about 10, and the best of several rules tried will look better than it is. '
+    'Set aside the newest 30% of the published rounds before you look at anything. '
+    'Explore, compare and tune on the older 70% only, choose ONE rule there, then test it '
+    'once on the rounds you set aside, against the unchanged rule (for a fresh template '
+    'spawn, against the template rule). Do not go back and pick another rule because of '
+    'that result. To compare two rules, count the rounds where exactly one of them is '
+    'right: w where only the new one is, l where only the old one is. '
+    'z = (w - l) / sqrt(w + l). Below 2 on the set-aside rounds, the gain is within '
+    'chance: say so in those words in your final message and do not call it an '
+    'improvement. Report the number of rounds, both accuracies and z for both parts, and '
+    'how many rules you tried.\n\n'
     "Keep main()'s round loop and its `if __name__ == '__main__':` guard intact: "
     'strat_manager starts main.py once as a standalone process, so a file that defines '
     'decide() and then reaches the bottom exits immediately, fails the smoke test and '
@@ -2571,7 +2584,8 @@ def _save_revision_history(strategy_path: Path, messages: list) -> None:
 # the way the per-domain prompts did.
 _REFINE_EVIDENCE = {
     'null': "use `exec` to replay the parent's unchanged rule and yours over the same "
-            "published flips",
+            "published flips, following TESTING A RULE in your instructions (choose on the "
+            "older 70%, test once on the newest 30%)",
     'numerai': "run `backtest_numerai_strategy` on the parent's unchanged model.py and "
                "on yours",
     'forecast': "run `backtest_forecast_strategy` on the parent's unchanged code and on "
