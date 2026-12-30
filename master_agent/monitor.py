@@ -1340,6 +1340,31 @@ def _run_revision_manual(name, parent_name, score, leaderboard, obs, role):
     print(f'Resuming: manual revision of {name} ({role}) marked done')
     return True
 
+def _decides_as_before(strategy_dir, name, before_head):
+    """Did a revision change the code without changing one decision? Only if the domain can
+    tell (domain.py's optional same_decisions); not knowing counts as no."""
+    same = getattr(DOMAIN, 'same_decisions', None)
+    if not callable(same) or not before_head:
+        return False
+    tmp = tempfile.mkdtemp(prefix='samedecisions_')
+    try:
+        old, new = Path(tmp) / 'old', Path(tmp) / 'new'
+        r = _git(strategy_dir, 'clone', '-q', '--no-hardlinks', str(strategy_dir), str(old))
+        if r.returncode == 0:
+            r = _git(old, 'checkout', '-q', '--detach', before_head)
+        if r.returncode != 0:
+            print(f'Could not check out the old {name} to compare: {r.stderr.strip()}')
+            return False
+        shutil.copytree(strategy_dir, new, ignore=shutil.ignore_patterns(
+            '.git', 'live.flag', 'state.json', '__pycache__'))
+        return same(old, new) is True
+    except Exception as e:
+        print(f'Could not compare the decisions of {name} ({e})')
+        return False
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def _gate_strategy(strategy_dir, name, obs, before_head, revised, smoke):
     """Every check a strategy faces before it starts. Returns `revised`, or False if a gate
     demoted the revision.
@@ -1373,6 +1398,12 @@ def _gate_strategy(strategy_dir, name, obs, before_head, revised, smoke):
     # rejection. See DOMAIN.repair_config for the case that proved it.
     if cfg_path.exists():
         DOMAIN.repair_config(cfg_path, name, obs)
+
+    # Before the smoke run and its retry, which cost two minutes and another model call.
+    if revised and _decides_as_before(strategy_dir, name, before_head):
+        print(f'Revised {name} makes the same decisions as before the revision; '
+              f'treating as unrevised')
+        return False
 
     # Runs whenever the model touched the repo, even if `revised` is already False: both
     # fallbacks only rewrite config.json, so a gutted main.py would otherwise survive a
@@ -1687,13 +1718,16 @@ def _restore_in_place(strategy_dir, branch, head, name, why):
     print(f'Restored {name} to its version before the revision ({why})')
 
 
+UNCHANGED = 'the model left it as it was (its summary is above)'
+
+
 def _attempt_in_place(name, strategy_dir, head, score, leaderboard, obs):
     """Revise and gate. (ok, why not). Leaves the tree committed on success."""
     if not _run_revision(name, name, score, leaderboard, obs, ROLE_INPLACE,
                          INPLACE_PROMPT_FILE):
         return False, 'the revision failed'
     if not revision_changed_anything(strategy_dir, head):
-        return False, 'the revision changed nothing'
+        return False, UNCHANGED
     # The name keys the activity log, so a rename would cut the strategy off from its own
     # record. An unreadable config is left for the gate to reject.
     cfg_path = strategy_dir / 'config.json'
@@ -1707,7 +1741,7 @@ def _attempt_in_place(name, strategy_dir, head, score, leaderboard, obs):
     except Exception:
         pass
     if not _gate_strategy(strategy_dir, name, obs, head, True, smoke=True):
-        return False, 'the revision failed its checks'
+        return False, 'the revision failed its checks, or changed no decision'
     if not commit_revision(strategy_dir, name, f'operator: revise {name} in place (llm)'):
         return False, 'the revision could not be committed'
     return True, ''
@@ -1716,8 +1750,8 @@ def _attempt_in_place(name, strategy_dir, head, score, leaderboard, obs):
 def revise_in_place(name, show=False, edit=False, yes=False):
     """Stop `name`, have the model revise it where it stands, gate it, restart it.
 
-    The operator's command (`once.sh --strategy NAME`). Returns an exit status: 0 only if
-    revised code is running. Everything that can be refused is refused before the strategy is
+    The operator's command (`once.sh --strategy NAME`). Returns an exit status: 0 if
+    revised code is running, or if the model found nothing better and the old code is. Everything that can be refused is refused before the strategy is
     stopped, and from the stop onwards every way out ends in either the gated revision or the
     old version, with state.json as it was. There is no mechanical fallback here: a random
     tweak is a fair filler for a newcomer, not something to do to a strategy with a record.
@@ -1847,7 +1881,8 @@ def revise_in_place(name, show=False, edit=False, yes=False):
     print(f'{name} was NOT revised: {why}')
     if not settle(False, why):
         print(f'WARNING: {name} is not running; see {TRADES_DIR / name}.run.log')
-    return 1
+        return 1
+    return 0 if why == UNCHANGED else 1
 
 
 def bootstrap_initial_strategies(obs, count=2, budget=0):

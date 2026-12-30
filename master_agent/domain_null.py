@@ -43,11 +43,14 @@ import json
 import os
 import random
 import subprocess
+import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
 import domain
+import loop_user
 
 NAME = 'null'
 ROOT_JOBS = True        # the recorder holds the secret; see loop_user.py
@@ -351,6 +354,66 @@ def replay(strategy_dir):
             'null_pct': 50.0,
             'raw': {'lookback': lookback, 'rounds_scored': len(scored),
                     'correct': correct, 'wrong': wrong}}
+
+
+# Runs in a child process, in the strategy's directory: it is code a model just wrote.
+# decide() sees only rounds before the one it is calling, as it would have live.
+_PICKS_SCRIPT = """
+import json, sys
+sys.path.insert(0, '.')
+import main
+config = json.load(open('config.json'))
+rows = json.load(open(sys.argv[1]))
+first = len(rows) - int(sys.argv[2])
+flips, state, picks = {}, {'picks': 0, 'last_round': None}, []
+for i, (n, flip) in enumerate(rows):
+    if i >= first:
+        try:
+            pick = main.decide(n, flips, state, config)
+        except Exception:
+            pick = None
+        picks.append(None if pick is None else int(bool(pick)))
+        state['last_round'] = n
+    flips[n] = flip
+print('PICKS ' + json.dumps(picks))
+"""
+SAME_PICKS_ROUNDS = 2000
+SAME_PICKS_WARMUP = 200     # both versions get this much history before their first pick
+SAME_PICKS_TIMEOUT_S = 60
+
+
+def same_decisions(old_dir, new_dir):
+    """Do two versions pick the same in every one of the last SAME_PICKS_ROUNDS published
+    rounds? None if either cannot be replayed, or there is too little history.
+
+    The warmup matters: with only a few flips published, versions that agree everywhere
+    else can differ on how they handle missing history.
+    """
+    rows = {}
+    for row in _read_jsonl(FLIPS_PATH):
+        try:
+            rows[int(row['round'])] = int(row['flip'])
+        except Exception:
+            continue
+    rounds = min(SAME_PICKS_ROUNDS, len(rows) - SAME_PICKS_WARMUP)
+    if rounds < SAME_PICKS_WARMUP:
+        return None
+    picks = []
+    with tempfile.TemporaryDirectory(prefix='samepicks_') as tmp:
+        history = Path(tmp) / 'history.json'
+        history.write_text(json.dumps(sorted(rows.items())))
+        for d in (old_dir, new_dir):
+            try:
+                r = subprocess.run([sys.executable, '-B', '-c', _PICKS_SCRIPT, str(history),
+                                    str(rounds)], cwd=str(d), env=loop_user.strategy_env(),
+                                   capture_output=True, text=True, timeout=SAME_PICKS_TIMEOUT_S)
+                line = [x for x in r.stdout.splitlines() if x.startswith('PICKS ')][-1]
+                picks.append(json.loads(line[6:]))
+            except Exception:
+                return None
+    if not any(p is not None for p in picks[0]):
+        return None
+    return picks[0] == picks[1]
 
 
 def importability(source_or_path):

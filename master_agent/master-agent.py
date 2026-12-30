@@ -14,6 +14,7 @@ from ollama import Client, ResponseError
 import domain
 import loop_user
 import prompt_file
+import revision_budget
 import sr_agent_tools
 
 # Which game this process is revising strategies for, and every number about it that the
@@ -570,7 +571,21 @@ def _abandon_turn(messages: list, tool_calls: list, reason: str) -> str:
     return reply
 
 
+_charge_due = False     # a revision was started and the model has not answered yet
+
+
+def _start_charged_revision() -> None:
+    """Exit if the month's revision cap is spent; otherwise charge at the first answer."""
+    global _charge_due
+    ok, line = revision_budget.check(MODEL)
+    if not ok:
+        sys.exit(f'[error: {line}]')
+    print(f'[budget] {line}')
+    _charge_due = True
+
+
 def run_turn(messages: list) -> str:
+    global _charge_due
     server_error_retries = 0
     tool_calls_made = 0
     last_signature = None
@@ -630,6 +645,9 @@ def run_turn(messages: list) -> str:
             time.sleep(SERVER_ERROR_RETRY_DELAY)
             continue
         server_error_retries = 0
+        if _charge_due:
+            _charge_due = False
+            revision_budget.charge(MODEL)
         _calibrate(sent_chars, response)
         if response.get('done_reason') == 'length':
             print(f'[warning] reply hit the {CONTEXT_REPLY_RESERVE}-token cap and was cut off')
@@ -1440,7 +1458,11 @@ def _build_null_revision_system_prompt():
     'Set aside the newest 30% of the published rounds before you look at anything. '
     'Explore, compare and tune on the older 70% only, choose ONE rule there, then test it '
     'once on the rounds you set aside, against the unchanged rule (for a fresh template '
-    'spawn, against the template rule). Do not go back and pick another rule because of '
+    'spawn, against the template rule). The unchanged rule is what decide() did in the '
+    'main.py you were handed, run with the config.json you were handed. Import that code '
+    'and replay it; do not retype a rule from a comment, a docstring or the `lookback` '
+    'knob, which may no longer describe it. A revision that makes the same pick in every '
+    'replayed round is rejected. Do not go back and pick another rule because of '
     'that result. To compare two rules, count the rounds where exactly one of them is '
     'right: w where only the new one is, l where only the old one is. '
     'z = (w - l) / sqrt(w + l). Below 2 on the set-aside rounds, the gain is within '
@@ -2534,6 +2556,7 @@ def retry_after_smoke_failure(strategy_name: str, reason: str = '',
               f'against')
         sys.exit(1)
     messages.append({'role': 'user', 'content': _smoke_test_correction(reason)})
+    _start_charged_revision()
     reply = run_turn(messages)
     print(reply)
     # The retry's own gate, and the reason `before_head` is passed in at all. This is the
@@ -3434,6 +3457,17 @@ def _explore_prompt_dknfl(strategy_name, strategy_path, leaderboard, board_line)
         f'a new git branch inside `{strategy_path}` when done.'
     )
 
+# What the model replies to an in-place revision it could not improve on. Newcomers do not get
+# this way out: the loop needs them to differ from their parents.
+NO_IMPROVEMENT = 'NO IMPROVEMENT FOUND'
+
+
+def _head_commit(strategy_path) -> str:
+    r = subprocess.run(['git', '-c', f'safe.directory={strategy_path}', '-C', str(strategy_path),
+                        'rev-parse', '--short', 'HEAD'], capture_output=True, text=True)
+    return r.stdout.strip() or 'HEAD'
+
+
 def _inplace_prompt(strategy_name, strategy_path, score, leaderboard, obs_line) -> str:
     """The operator's in-place revision (`once.sh --strategy`), for every domain.
 
@@ -3445,6 +3479,7 @@ def _inplace_prompt(strategy_name, strategy_path, score, leaderboard, obs_line) 
         for p in sorted(strategy_path.glob('*.py')))
     extra = _numerai_parent_lines(strategy_name) if _DOMAIN.NAME == 'numerai' else ''
     evidence = _REFINE_EVIDENCE.get(_DOMAIN.NAME, _REFINE_EVIDENCE_DEFAULT)
+    head = _head_commit(strategy_path)
     return (
         f'This is an IN-PLACE revision of `{strategy_name}` at `{strategy_path}`, requested '
         f'by the operator. It is neither of the two jobs described above: it is not a new '
@@ -3463,8 +3498,17 @@ def _inplace_prompt(strategy_name, strategy_path, score, leaderboard, obs_line) 
         f'THE GOAL. Make this strategy score higher than it does now. Change what it '
         f'decides: refactoring, speed-ups and error handling do not count as the '
         f'improvement. Before committing, {evidence}, and give both results in your final '
-        f'message. Measure the unchanged version BEFORE you edit anything; afterwards it is '
-        f'still available from git (`git -C {strategy_path} show <commit>:<file>`).\n\n'
+        f'message.\n\n'
+        f'THE BASELINE is the code as it is right now, commit {head}, run with its current '
+        f'config.json. Measure that code itself (import it, or `git -C {strategy_path} show '
+        f'{head}:main.py`), never a rule described in its comments, its config.json or an '
+        f'earlier commit message: those can describe an older version.\n\n'
+        f'IF NOTHING BEATS THE BASELINE, that is a good answer. Do not make a change for the '
+        f'sake of making one. Leave the directory exactly as you found it, commit nothing, '
+        f'and reply with a line reading {NO_IMPROVEMENT} followed by what you tried. The '
+        f'current version is then kept and restarted. This overrides anything above that '
+        f'says every revision has to change a file. A change that leaves every decision the '
+        f'same is rejected.\n\n'
         f'RULES FOR AN IN-PLACE REVISION. Do not edit or delete state.json: it is put back '
         f'exactly as it was before the restart, so your code must run correctly from the '
         f'state.json shown above. Keep `name` in config.json unchanged. Do not start or stop '
@@ -3630,6 +3674,7 @@ def revise_strategy(strategy_name: str, parent_name: str, parent_score: str = ''
     # printed beside the resolved name because an unknown one falls back to gpt silently.
     print(f'[revise-strategy] model={MODEL} '
           f'(MASTER_AGENT_MODEL={os.environ.get("MASTER_AGENT_MODEL", "<unset>")})')
+    _start_charged_revision()
 
     # The retry loop. `before` is captured once, outside: the question at every attempt is
     # "has anything changed since the clone was handed to me", not "since the last turn",
@@ -3667,6 +3712,8 @@ def revise_strategy(strategy_name: str, parent_name: str, parent_score: str = ''
                        and main_py_before is not None
                        and _main_py_digest(strategy_path) == main_py_before)
 
+        if role == ROLE_INPLACE and wrote_nothing and NO_IMPROVEMENT in reply:
+            break       # a real answer: the operator keeps the version they have
         if not wrote_nothing and not config_only:
             break       # it wrote something structural, or git cannot tell us -- done
         if attempt == REVISION_MAX_ATTEMPTS:
@@ -3747,6 +3794,10 @@ def dump_revision_prompt(strategy_name: str, parent_name: str, parent_score: str
     out = Path(out_path) if out_path else DEFAULT_REVISION_PROMPT_FILE
     if role == ROLE_INPLACE:        # goes back to the model through prompt_file.read
         _require_known_model()
+        ok, line = revision_budget.check(MODEL)     # refuse before anything is stopped
+        if not ok:
+            sys.exit(line)
+        print(f'budget: {line}')
         prompt_file.write(out, messages[0]['content'], messages[1]['content'])
         print(f'model: {MODEL}')
         return

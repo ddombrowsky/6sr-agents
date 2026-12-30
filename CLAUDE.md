@@ -55,6 +55,17 @@ was. The live strategy is refused. A successful revision stamps two times into t
 counts towards promotion, and `revised_at`, from which its grace period restarts. Its *score*
 is not reset, so in a domain with a cumulative score it still includes what the old code did.
 
+An in-place revision may answer `NO IMPROVEMENT FOUND` and leave the code alone, which exits 0.
+Where the domain defines `same_decisions` (null does), a revision, in place or of a newcomer,
+whose decisions all match the old version's over recorded history is rejected before the
+smoke test.
+
+Cloud revisions are capped per container and month by `master_agent/revision_budget.py`:
+`REVISION_CAP_PER_MONTH` in `v/env.sh` (default 300, `off` for none), in units of one
+`gpt-oss:120b` revision, about $0.01. `glm` costs 10 units, an unpriced cloud model 30, a
+local one nothing. The count is `/opt/run/revision_usage.json`. Past the cap the loop falls
+back to its mechanical tweaks and `--strategy` refuses. The emperor's own model is not counted.
+
 The model is the caller's `MASTER_AGENT_MODEL` (`docker exec -e`), else the one in
 `v/env.sh`, else `qwen`. Both forms refuse to run while another `monitor.py` holds the lock,
 which includes the whole of an emperor window.

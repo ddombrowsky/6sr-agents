@@ -21,6 +21,9 @@
 #
 #   docker exec -it -e MASTER_AGENT_MODEL=glm $(cat .containername) /opt/once.sh
 #
+# Cloud revisions stop at a monthly cap: REVISION_CAP_PER_MONTH in env.sh (default 300, or
+# off), in units of one gpt revision; glm costs 10. See master_agent/revision_budget.py.
+#
 # In cycle mode an unknown nickname silently becomes gpt; --strategy refuses it.
 #
 # Exits with monitor.py's status. Refuses to run beside another monitor.py.

@@ -1459,7 +1459,6 @@ for _label, _rev, _kw in (
         ('a revision that fails its checks', _rev_broken, {}),
         ('a revision the model abandoned', lambda d, git: _rev_broken(d, git) and False, {}),
         ('an interrupted revision', _rev_interrupted, {}),
-        ('a revision that changed nothing', lambda d, git: True, {}),
         ('a revision that dies on restart', _rev_good, {'survives': False})):
     _r = _drive_inplace(_rev, **_kw)
     check(f'in place: {_label} leaves the old version running',
@@ -1468,12 +1467,87 @@ for _label, _rev, _kw in (
           and not _r.extra and _r.entry['status'] == 'running' and _r.calls[-1] == 'start'
           and 'revised_at' not in _r.entry, repr(_r))
 
+_r = _drive_inplace(lambda d, git: True)
+check('in place: finding no improvement keeps the old version and exits 0',
+      _r.rc == 0 and _r.main == _LIVE_MAIN and _r.branch == 'orig' and _r.calls[-1] == 'start'
+      and 'revised_at' not in _r.entry, repr(_r))
 _r = _drive_inplace(_rev_broken, running=False)
 check('in place: a strategy that was stopped stays stopped after a failure',
       _r.rc == 1 and 'start' not in _r.calls, repr(_r.calls))
 _r = _drive_inplace(_rev_good, live=True)
 check('in place: the live strategy is refused before anything is stopped',
       _r.rc == 1 and 'stop' not in _r.calls, repr(_r.calls))
+
+# same_decisions: the case that prompted it was a tie-break added to a majority of 11.
+_MAJ = """def decide(round_no, flips, state, config):
+    got = [flips[round_no - j] for j in range(1, 12) if round_no - j in flips]
+    return 1 if 2 * sum(got) %s len(got) else 0
+"""
+_sd = Path(tempfile.mkdtemp(prefix='samedec_'))
+_sd_flips, _sd_run = NULL.FLIPS_PATH, monitor.DOMAIN
+try:
+    _rng = random.Random(1)
+    NULL.FLIPS_PATH = _sd / 'flips.jsonl'
+    NULL.FLIPS_PATH.write_text(''.join(json.dumps({'round': i, 'flip': _rng.randint(0, 1)}) + '\n'
+                                       for i in range(1000)))
+    for _n, _src in (('ge', _MAJ % '>='), ('gt', _MAJ % '>'),
+                     ('one', 'def decide(r, f, s, c):\n    return 1\n'),
+                     ('bad', 'def decide(\n')):
+        (_sd / _n).mkdir()
+        (_sd / _n / 'main.py').write_text(_src)
+        (_sd / _n / 'config.json').write_text('{}')
+    check('same_decisions sees through a tie-break that never fires',
+          NULL.same_decisions(_sd / 'ge', _sd / 'gt') is True)
+    check('same_decisions tells different rules apart',
+          NULL.same_decisions(_sd / 'ge', _sd / 'one') is False)
+    check('same_decisions has no verdict on code that will not load',
+          NULL.same_decisions(_sd / 'ge', _sd / 'bad') is None)
+    # And through monitor, from a commit and a working tree.
+    _g = lambda *a: subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@localhost',
+                                    '-C', str(_sd / 'ge'), *a], capture_output=True, text=True,
+                                   check=True).stdout.strip()
+    _g('init', '-q'); _g('add', '-A'); _g('commit', '-qm', 'one')
+    monitor.DOMAIN = NULL
+    for _src, _want in ((_MAJ % '>', True), ('def decide(r, f, s, c):\n    return 1\n', False)):
+        (_sd / 'ge' / 'main.py').write_text(_src)
+        check(f'monitor rejects a revision only if no decision changed ({_want})',
+              monitor._decides_as_before(_sd / 'ge', 'x', _g('rev-parse', 'HEAD')) is _want)
+finally:
+    NULL.FLIPS_PATH, monitor.DOMAIN = _sd_flips, _sd_run
+    shutil.rmtree(_sd, ignore_errors=True)
+
+# The monthly cap on cloud revisions.
+import revision_budget as _RB
+_rb_dir2 = Path(tempfile.mkdtemp(prefix='budget_'))
+_rb_saved2 = (_RB.USAGE_FILE, os.environ.get('REVISION_CAP_PER_MONTH'))
+try:
+    _RB.USAGE_FILE = _rb_dir2 / 'usage.json'
+    os.environ['REVISION_CAP_PER_MONTH'] = '12'
+    _gpt, _glm = 'gpt-oss:120b-cloud', 'glm-5.3-flash:cloud'
+    check('budget: an untouched month allows both', _RB.check(_gpt)[0] and _RB.check(_glm)[0])
+    for _m in (_glm, _gpt, 'qwen4'):
+        _RB.charge(_m)
+    check('budget: glm counts 10, gpt 1, local 0',
+          list(json.loads(_RB.USAGE_FILE.read_text()).values()) == [11])
+    check('budget: refuses what would pass the cap, allows what fits',
+          not _RB.check(_glm)[0] and _RB.check(_gpt)[0] and _RB.check('qwen4')[0])
+    _RB.USAGE_FILE.write_text('{"2000-01": 999}')
+    check('budget: an earlier month does not count', _RB.check(_glm)[0])
+    _RB.USAGE_FILE.write_text('garbage')
+    check('budget: an unreadable count refuses', not _RB.check(_gpt)[0])
+    os.environ['REVISION_CAP_PER_MONTH'] = 'off'
+    check('budget: off means no cap', _RB.check(_glm)[0])
+    if CUR_MA is not None:
+        check('budget: every nickname the loop can use is priced or treated as expensive',
+              all(_RB.units(m) >= 1 or not CUR_MA._is_cloud_model(m)
+                  for m in CUR_MA.MODEL_NICKNAMES.values()))
+finally:
+    _RB.USAGE_FILE = _rb_saved2[0]
+    if _rb_saved2[1] is None:
+        os.environ.pop('REVISION_CAP_PER_MONTH', None)
+    else:
+        os.environ['REVISION_CAP_PER_MONTH'] = _rb_saved2[1]
+    shutil.rmtree(_rb_dir2, ignore_errors=True)
 
 # What the old code did is not a track record for the new code.
 _log = Path(tempfile.mkdtemp(prefix='since_')) / 's1.log'

@@ -52,6 +52,10 @@ sixth is one the list omits.
    open to False) for strategies whose signatures differ but which behave almost alike;
    select_parents skips those too. Not in CONTRACT: equal signatures are the bar.
 
+   OPTIONAL, same_decisions(old_dir, new_dir) -> bool | None: would the two versions of a
+   strategy decide identically over recorded history? None when that cannot be told. True
+   makes monitor's gate reject a revision that changed the code and nothing else.
+
    OPTIONAL, the anti-signal channel (monitor.py's ANTI_SIGNAL_T has the story):
      signal(name, path, obs)       -> (t, n) | None  SIGNED t against no skill
      ANTI_SIGNAL_T                 float          t at or below -this is anti-signal
