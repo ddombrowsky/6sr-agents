@@ -1340,12 +1340,12 @@ def _run_revision_manual(name, parent_name, score, leaderboard, obs, role):
     print(f'Resuming: manual revision of {name} ({role}) marked done')
     return True
 
-def _decides_as_before(strategy_dir, name, before_head):
-    """Did a revision change the code without changing one decision? Only if the domain can
-    tell (domain.py's optional same_decisions); not knowing counts as no."""
-    same = getattr(DOMAIN, 'same_decisions', None)
-    if not callable(same) or not before_head:
-        return False
+def _compare_with_old(hook, strategy_dir, name, before_head):
+    """DOMAIN.<hook>(old_dir, new_dir) on copies of a strategy as it was at `before_head` and
+    as it is now. None if the domain has no such hook, or the comparison cannot be made."""
+    compare = getattr(DOMAIN, hook, None)
+    if not callable(compare) or not before_head:
+        return None
     tmp = tempfile.mkdtemp(prefix='samedecisions_')
     try:
         old, new = Path(tmp) / 'old', Path(tmp) / 'new'
@@ -1354,15 +1354,40 @@ def _decides_as_before(strategy_dir, name, before_head):
             r = _git(old, 'checkout', '-q', '--detach', before_head)
         if r.returncode != 0:
             print(f'Could not check out the old {name} to compare: {r.stderr.strip()}')
-            return False
+            return None
         shutil.copytree(strategy_dir, new, ignore=shutil.ignore_patterns(
             '.git', 'live.flag', 'state.json', '__pycache__'))
-        return same(old, new) is True
+        return compare(old, new)
     except Exception as e:
-        print(f'Could not compare the decisions of {name} ({e})')
-        return False
+        print(f'Could not compare {name} with its old version ({e})')
+        return None
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _decides_as_before(strategy_dir, name, before_head):
+    """Did a revision change the code without changing one decision? Only if the domain can
+    tell (domain.py's optional same_decisions); not knowing counts as no."""
+    return _compare_with_old('same_decisions', strategy_dir, name, before_head) is True
+
+
+def _why_not_worth_running(strategy_dir, name, before_head, role):
+    """What is wrong with a revision's decisions, or None. The checks a domain can make by
+    replaying them: they changed, they got better, and an explore's are not an incumbent's.
+    What a domain cannot tell is not held against the revision."""
+    if _decides_as_before(strategy_dir, name, before_head):
+        return 'makes the same decisions as before the revision'
+    result = _compare_with_old('improvement', strategy_dir, name, before_head)
+    if result:
+        better, measured = result
+        print(f'Replay of revised {name}: {measured}')
+        if not better:
+            return 'is not measurably better than before the revision'
+    if role == ROLE_EXPLORE:
+        copied = _incumbent_copied_by(strategy_dir, name)
+        if copied:
+            return f'decides like the running {copied[0]} on {copied[1]:.1%} of rounds'
+    return None
 
 
 def _incumbent_copied_by(strategy_dir, name):
@@ -1425,15 +1450,10 @@ def _gate_strategy(strategy_dir, name, obs, before_head, revised, smoke, role=No
         DOMAIN.repair_config(cfg_path, name, obs)
 
     # Before the smoke run and its retry, which cost two minutes and another model call.
-    if revised and _decides_as_before(strategy_dir, name, before_head):
-        print(f'Revised {name} makes the same decisions as before the revision; '
-              f'treating as unrevised')
-        return False
-    if revised and role == ROLE_EXPLORE:
-        copied = _incumbent_copied_by(strategy_dir, name)
-        if copied:
-            print(f'Revised {name} decides like the running {copied[0]} on {copied[1]:.1%} '
-                  f'of rounds; treating as unrevised')
+    if revised:
+        why = _why_not_worth_running(strategy_dir, name, before_head, role)
+        if why:
+            print(f'Revised {name} {why}; treating as unrevised')
             return False
 
     # Runs whenever the model touched the repo, even if `revised` is already False: both
@@ -1457,6 +1477,11 @@ def _gate_strategy(strategy_dir, name, obs, before_head, revised, smoke, role=No
                     baseline_source=_main_py_at(strategy_dir, before_head))
                 print(f'main.py check for {name} (after smoke-failure retry): '
                       f'{"passed" if ok else "FAILED"} -- {reason}')
+                # The retry may have changed the rule that was checked above.
+                why = ok and _why_not_worth_running(strategy_dir, name, before_head, role)
+                if why:
+                    print(f'Revised {name} {why}; treating as unrevised')
+                    return False
         if not ok:
             revert_main_py(strategy_dir, before_head, name)
             revised = False
@@ -1772,7 +1797,7 @@ def _attempt_in_place(name, strategy_dir, head, score, leaderboard, obs):
     except Exception:
         pass
     if not _gate_strategy(strategy_dir, name, obs, head, True, smoke=True):
-        return False, 'the revision failed its checks, or changed no decision'
+        return False, 'the revision failed its checks, or was no better (the reason is above)'
     if not commit_revision(strategy_dir, name, f'operator: revise {name} in place (llm)'):
         return False, 'the revision could not be committed'
     return True, ''

@@ -131,6 +131,9 @@ REQUIREMENTS_PATH = os.environ.get('REQUIREMENTS_PATH', '/opt/agents/requirement
 # the one score.py enforced.
 ROLE_REFINE = domain.ROLE_REFINE
 ROLE_EXPLORE = domain.ROLE_EXPLORE
+
+# What a revision replies when it tried and nothing was better; see revise_strategy.
+NO_IMPROVEMENT = 'NO IMPROVEMENT FOUND'
 ROLE_INPLACE = domain.ROLE_INPLACE
 
 # How many distinct main.py variants _population_census describes to an explore spawn.
@@ -1465,10 +1468,18 @@ def _build_null_revision_system_prompt():
     'replayed round is rejected. Do not go back and pick another rule because of '
     'that result. To compare two rules, count the rounds where exactly one of them is '
     'right: w where only the new one is, l where only the old one is. '
-    'z = (w - l) / sqrt(w + l). Below 2 on the set-aside rounds, the gain is within '
-    'chance: say so in those words in your final message and do not call it an '
-    'improvement. Report the number of rounds, both accuracies and z for both parts, and '
+    'z = (w - l) / sqrt(w + l). z is something you '
+    'measure, not a number to aim for, and higher is better. Below 2 on the set-aside '
+    'rounds, the gain could easily be luck: that rule has failed the test, so do not ship '
+    'it. Report the number of rounds, both accuracies and z for both parts, and '
     'how many rules you tried.\n\n'
+    'monitor.py CHECKS THIS ITSELF. When you finish, it replays the rule you were handed '
+    'and yours over every published round, and throws your revision away unless yours is '
+    f'better there with z of at least {_FACTS["improvement_z"]:g}. A rule that only looks '
+    'good on the newest 30%, because many were tried on it, does not pass.\n\n'
+    'IF NOTHING PASSES, that is a good answer, and better than a rule you do not believe '
+    'in. Leave the strategy directory exactly as you found it, commit nothing, and reply '
+    f'with a line reading {NO_IMPROVEMENT} followed by what you tried.\n\n'
     "Keep main()'s round loop and its `if __name__ == '__main__':` guard intact: "
     'strat_manager starts main.py once as a standalone process, so a file that defines '
     'decide() and then reaches the bottom exits immediately, fails the smoke test and '
@@ -3464,7 +3475,6 @@ def _explore_prompt_dknfl(strategy_name, strategy_path, leaderboard, board_line)
 
 # What the model replies to an in-place revision it could not improve on. Newcomers do not get
 # this way out: the loop needs them to differ from their parents.
-NO_IMPROVEMENT = 'NO IMPROVEMENT FOUND'
 
 
 def _head_commit(strategy_path) -> str:
@@ -3717,8 +3727,11 @@ def revise_strategy(strategy_name: str, parent_name: str, parent_score: str = ''
                        and main_py_before is not None
                        and _main_py_digest(strategy_path) == main_py_before)
 
-        if role == ROLE_INPLACE and wrote_nothing and NO_IMPROVEMENT in reply:
-            break       # a real answer: the operator keeps the version they have
+        # A real answer: the operator keeps the version they have. From a newcomer too, where
+        # monitor.py measures the improvement and would reject a change made to have one.
+        if (wrote_nothing and NO_IMPROVEMENT in reply
+                and (role == ROLE_INPLACE or callable(getattr(_DOMAIN, 'improvement', None)))):
+            break
         if not wrote_nothing and not config_only:
             break       # it wrote something structural, or git cannot tell us -- done
         if attempt == REVISION_MAX_ATTEMPTS:

@@ -56,6 +56,11 @@ sixth is one the list omits.
    strategy decide identically over recorded history? None when that cannot be told. True
    makes monitor's gate reject a revision that changed the code and nothing else.
 
+   OPTIONAL, improvement(old_dir, new_dir) -> (bool, str) | None: does a revision do better
+   than the version it started from over recorded history, and by what measurement? None when
+   that cannot be told. False makes the gate reject it. A domain that has this also lets a
+   newcomer's revision answer "no improvement found" instead of being sent back to write one.
+
    OPTIONAL, duplicate_of(new_dir, others) -> (name, share) | None: which of the running
    strategies `others` ({name: dir}) a newcomer decides (almost) exactly like, if any.
    Makes the gate reject a revised EXPLORE that copies an incumbent.

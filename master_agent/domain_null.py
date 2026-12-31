@@ -392,31 +392,39 @@ SAME_PICKS_WARMUP = 200     # every version gets this much history before its fi
 SAME_PICKS_TIMEOUT_S = 60
 
 
-def _replayed_picks(dirs):
-    """Yield, for each strategy directory, its picks over the last SAME_PICKS_ROUNDS
-    published rounds, or None if it cannot be replayed. Yields nothing at all when there is
-    too little history.
-
-    The warmup matters: with only a few flips published, versions that agree everywhere
-    else can differ on how they handle missing history.
-    """
+def _published_flips():
+    """[(round, flip)] for every published round, oldest first."""
     rows = {}
     for row in _read_jsonl(FLIPS_PATH):
         try:
             rows[int(row['round'])] = int(row['flip'])
         except Exception:
             continue
-    rounds = min(SAME_PICKS_ROUNDS, len(rows) - SAME_PICKS_WARMUP)
+    return sorted(rows.items())
+
+
+def _replayed_picks(dirs, rows=None, limit=SAME_PICKS_ROUNDS, timeout=SAME_PICKS_TIMEOUT_S):
+    """Yield, for each strategy directory, its picks over the last `limit` published rounds
+    (all of them, after the warmup, if None), or None if it cannot be replayed. Yields
+    nothing at all when there is too little history.
+
+    The warmup matters: with only a few flips published, versions that agree everywhere
+    else can differ on how they handle missing history.
+    """
+    rows = _published_flips() if rows is None else rows
+    rounds = len(rows) - SAME_PICKS_WARMUP
+    if limit is not None:
+        rounds = min(limit, rounds)
     if rounds < SAME_PICKS_WARMUP:
         return
     with tempfile.TemporaryDirectory(prefix='samepicks_') as tmp:
         history = Path(tmp) / 'history.json'
-        history.write_text(json.dumps(sorted(rows.items())))
+        history.write_text(json.dumps(rows))
         for d in dirs:
             try:
                 r = subprocess.run([sys.executable, '-B', '-c', _PICKS_SCRIPT, str(history),
                                     str(rounds)], cwd=str(d), env=loop_user.strategy_env(),
-                                   capture_output=True, text=True, timeout=SAME_PICKS_TIMEOUT_S)
+                                   capture_output=True, text=True, timeout=timeout)
                 line = [x for x in r.stdout.splitlines() if x.startswith('PICKS ')][-1]
                 picks = json.loads(line[6:])
             except Exception:
@@ -455,6 +463,37 @@ def duplicate_of(new_dir, others):
         if share >= DUPLICATE_SHARE and (best is None or share > best[1]):
             best = (name, share)
     return best
+
+
+# How much better a revised rule has to be. 3 and not 2, because the replay covers rounds the
+# model searched, and the best of many worthless rules reaches 2 easily.
+IMPROVEMENT_Z = 3.0
+IMPROVEMENT_TIMEOUT_S = 240
+
+
+def improvement(old_dir, new_dir):
+    """(better, what was measured) for a revision, replayed against the version it started
+    from over every published round. None if that cannot be told.
+
+    Not a held-out test: a rule can still be fitted to this history, and only live rounds
+    show that. It catches the commoner case, a rule reported on the part of the history that
+    happened to suit it.
+    """
+    rows = _published_flips()
+    picks = list(_replayed_picks((old_dir, new_dir), rows, None, IMPROVEMENT_TIMEOUT_S))
+    if len(picks) != 2 or None in picks:
+        return None
+    flips = [flip for _, flip in rows][-len(picks[0]):]
+    # +1 right, -1 wrong, 0 skipped, as the score counts them. With no skips z is
+    # (w - l) / sqrt(w + l) over the rounds where exactly one of the two is right.
+    old, new = ([0 if p is None else 1 if p == f else -1 for p, f in zip(ps, flips)]
+                for ps in picks)
+    diff = [b - a for a, b in zip(old, new)]
+    spread = sum(d * d for d in diff) ** 0.5
+    z = sum(diff) / spread if spread else 0.0
+    return z >= IMPROVEMENT_Z, (f'z={z:+.1f} against the old rule over {len(flips)} rounds '
+                                f'(net {sum(old):+d} -> {sum(new):+d}; '
+                                f'needs z >= {IMPROVEMENT_Z:g})')
 
 
 def importability(source_or_path):
@@ -797,6 +836,7 @@ def prompt_facts():
     return {
         'starting_score': STARTING_SCORE,
         'round_seconds': ROUND_S,
+        'improvement_z': IMPROVEMENT_Z,
         'window_rounds': WINDOW_ROUNDS,
         'flips_path': str(FLIPS_PATH),
         'max_lookback': MAX_LOOKBACK,

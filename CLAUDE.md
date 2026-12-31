@@ -56,6 +56,9 @@ counts towards promotion, and `revised_at`, from which its grace period restarts
 is not reset, so in a domain with a cumulative score it still includes what the old code did.
 
 An in-place revision may answer `NO IMPROVEMENT FOUND` and leave the code alone, which exits 0.
+So may a newcomer's where the domain defines `improvement` (null does). There, any revision is
+also rejected unless it beats the version it started from in a replay of recorded history
+(null: z of at least 3 over every published round), whatever the model reported.
 Where the domain defines `same_decisions` (null does), a revision, in place or of a newcomer,
 whose decisions all match the old version's over recorded history is rejected before the
 smoke test. Where it defines `duplicate_of` (null does), so is a revised explore that decides

@@ -1358,8 +1358,10 @@ finally:
     shutil.rmtree(_pf, ignore_errors=True)
 
 
-def _drive_inplace(revision, *, live=False, survives=True, running=True, prompt_text=None):
-    """Run monitor.revise_in_place over a scratch strategy. Returns what is left of it."""
+def _drive_inplace(revision, *, live=False, survives=True, running=True, prompt_text=None,
+                   verdict=None):
+    """Run monitor.revise_in_place over a scratch strategy. Returns what is left of it.
+    `verdict` stands in for the replay of its decisions, which needs real history."""
     root = Path(tempfile.mkdtemp(prefix='inplace_'))
     d = root / 's1'
     d.mkdir()
@@ -1404,6 +1406,7 @@ def _drive_inplace(revision, *, live=False, survives=True, running=True, prompt_
         load_live_strategy=lambda: {'name': 's1'} if live else None,
         _run_revision=fake_revision, _strategy_is_running=fake_running,
         _run_smoke_retry=lambda *a, **k: False,
+        _why_not_worth_running=lambda *a: verdict,
         INPLACE_PROMPT_FILE=root / 'prompt.md',
         subprocess=types.SimpleNamespace(**{**vars(subprocess), 'run': fake_run}))
     saved = {k: getattr(monitor, k) for k in patches}
@@ -1460,6 +1463,7 @@ for _label, _rev, _kw in (
         ('a revision that fails its checks', _rev_broken, {}),
         ('a revision the model abandoned', lambda d, git: _rev_broken(d, git) and False, {}),
         ('an interrupted revision', _rev_interrupted, {}),
+        ('a revision that is no better', _rev_good, {'verdict': 'is no better'}),
         ('a revision that dies on restart', _rev_good, {'survives': False})):
     _r = _drive_inplace(_rev, **_kw)
     check(f'in place: {_label} leaves the old version running',
@@ -1619,6 +1623,37 @@ try:
     check('duplicate_of has no verdict on a newcomer that will not load or never picks',
           NULL.duplicate_of(_sd / 'bad', _pop) is None
           and NULL.duplicate_of(_sd / 'idle', _pop) is None)
+
+    # improvement: the case that prompted it was a rule searched for on the rounds it was
+    # then reported on. `real` is right on three rounds in four, `luck` only on the newest.
+    _all = [json.loads(x) for x in NULL.FLIPS_PATH.read_text().splitlines()]
+    for r in _all[500:]:
+        r['flip'] = r['flip'] if r['round'] % 4 == 0 else _all[r['round'] - 5]['flip']
+    NULL.FLIPS_PATH.write_text(''.join(json.dumps(r) + '\n' for r in _all))
+    _new30 = {r['round']: r['flip'] for r in _all[-40:]}
+    for _n, _src in (('real', 'def decide(r, f, s, c):\n    return f.get(r - 5, 1)\n'),
+                     ('luck', f'T = {_new30}\ndef decide(r, f, s, c):\n'
+                              f'    return T.get(r, 1 if r % 9 else 0)\n'),
+                     ('half', 'def decide(r, f, s, c):\n    return 1 if r % 2 else None\n')):
+        (_sd / _n).mkdir()
+        (_sd / _n / 'main.py').write_text(_src)
+        (_sd / _n / 'config.json').write_text('{}')
+    _imp = lambda a, b: (NULL.improvement(_sd / a, _sd / b) or [None])[0]
+    check('improvement accepts a rule that is really better', _imp('one', 'real') is True)
+    check('improvement rejects a worse one', _imp('real', 'one') is False)
+    check('improvement rejects one that is good on the newest rounds only',
+          _imp('one', 'luck') is False, NULL.improvement(_sd / 'one', _sd / 'luck'))
+    check('improvement counts a skipped round as neither right nor wrong',
+          _imp('half', 'real') is True and _imp('half', 'idle') is None)
+    check('improvement has no verdict on code that will not load', _imp('one', 'bad') is None)
+    _g('checkout', '-q', '--', '.')
+    _old_head = _g('rev-parse', 'HEAD')
+    for _src, _want in (('real', None), ('one', 'is not measurably better')):
+        (_sd / 'ge' / 'main.py').write_text((_sd / _src / 'main.py').read_text())
+        _why = monitor._why_not_worth_running(_sd / 'ge', 'x', _old_head, monitor.ROLE_REFINE)
+        check(f'monitor asks the domain whether a revision is better ({_src})',
+              _why is None if _want is None else _want in (_why or ''), _why)
+
     _sd_state = monitor.load_state
     _gate_saved = (monitor._decides_as_before, monitor.main_py_is_sane)
     try:
