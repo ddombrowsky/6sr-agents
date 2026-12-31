@@ -388,13 +388,14 @@ for i, (n, flip) in enumerate(rows):
 print('PICKS ' + json.dumps(picks))
 """
 SAME_PICKS_ROUNDS = 2000
-SAME_PICKS_WARMUP = 200     # both versions get this much history before their first pick
+SAME_PICKS_WARMUP = 200     # every version gets this much history before its first pick
 SAME_PICKS_TIMEOUT_S = 60
 
 
-def same_decisions(old_dir, new_dir):
-    """Do two versions pick the same in every one of the last SAME_PICKS_ROUNDS published
-    rounds? None if either cannot be replayed, or there is too little history.
+def _replayed_picks(dirs):
+    """Yield, for each strategy directory, its picks over the last SAME_PICKS_ROUNDS
+    published rounds, or None if it cannot be replayed. Yields nothing at all when there is
+    too little history.
 
     The warmup matters: with only a few flips published, versions that agree everywhere
     else can differ on how they handle missing history.
@@ -407,23 +408,53 @@ def same_decisions(old_dir, new_dir):
             continue
     rounds = min(SAME_PICKS_ROUNDS, len(rows) - SAME_PICKS_WARMUP)
     if rounds < SAME_PICKS_WARMUP:
-        return None
-    picks = []
+        return
     with tempfile.TemporaryDirectory(prefix='samepicks_') as tmp:
         history = Path(tmp) / 'history.json'
         history.write_text(json.dumps(sorted(rows.items())))
-        for d in (old_dir, new_dir):
+        for d in dirs:
             try:
                 r = subprocess.run([sys.executable, '-B', '-c', _PICKS_SCRIPT, str(history),
                                     str(rounds)], cwd=str(d), env=loop_user.strategy_env(),
                                    capture_output=True, text=True, timeout=SAME_PICKS_TIMEOUT_S)
                 line = [x for x in r.stdout.splitlines() if x.startswith('PICKS ')][-1]
-                picks.append(json.loads(line[6:]))
+                picks = json.loads(line[6:])
             except Exception:
-                return None
-    if not any(p is not None for p in picks[0]):
+                picks = None
+            yield picks if picks and any(p is not None for p in picks) else None
+
+
+def same_decisions(old_dir, new_dir):
+    """Do two versions pick the same in every replayed round? None if that cannot be told."""
+    picks = list(_replayed_picks((old_dir, new_dir)))
+    if len(picks) != 2 or None in picks:
         return None
     return picks[0] == picks[1]
+
+
+# Below 1 so that a copy with a different tie-break is still a copy. Not lower: a rule that
+# differs from an incumbent on 2% of rounds can be a real improvement on a good one.
+DUPLICATE_SHARE = 0.99
+
+
+def duplicate_of(new_dir, others):
+    """(name, share) of the strategy in `others` ({name: dir}) that `new_dir` most nearly
+    copies, if they agree on at least DUPLICATE_SHARE of rounds. None if there is none, or
+    `new_dir` cannot be replayed. Rounds both skip are not agreement."""
+    names = list(others)
+    replayed = _replayed_picks([new_dir, *(others[n] for n in names)])
+    new = next(replayed, None)
+    if new is None:
+        return None
+    best = None
+    for name, picks in zip(names, replayed):
+        if picks is None:
+            continue
+        called = [(a, b) for a, b in zip(new, picks) if a is not None or b is not None]
+        share = sum(a == b for a, b in called) / len(called)
+        if share >= DUPLICATE_SHARE and (best is None or share > best[1]):
+            best = (name, share)
+    return best
 
 
 def importability(source_or_path):

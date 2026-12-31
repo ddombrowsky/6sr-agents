@@ -58,7 +58,8 @@ is not reset, so in a domain with a cumulative score it still includes what the 
 An in-place revision may answer `NO IMPROVEMENT FOUND` and leave the code alone, which exits 0.
 Where the domain defines `same_decisions` (null does), a revision, in place or of a newcomer,
 whose decisions all match the old version's over recorded history is rejected before the
-smoke test.
+smoke test. Where it defines `duplicate_of` (null does), so is a revised explore that decides
+like a running strategy (null: the same pick on 99% of the last 2,000 rounds).
 
 The web UI (`master_agent/web_ui.py`, page `web_ui.html`) does the same from a browser: the
 leaderboard, start/stop, in-place revision with an editable prompt, the revision model (saved to

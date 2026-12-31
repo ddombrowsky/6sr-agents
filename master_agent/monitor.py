@@ -1365,12 +1365,37 @@ def _decides_as_before(strategy_dir, name, before_head):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def _gate_strategy(strategy_dir, name, obs, before_head, revised, smoke):
+def _incumbent_copied_by(strategy_dir, name):
+    """(name, share) of the running strategy that `name` decides like, or None. Only if the
+    domain can tell (domain.py's optional duplicate_of); not knowing counts as none."""
+    duplicate_of = getattr(DOMAIN, 'duplicate_of', None)
+    if not callable(duplicate_of):
+        return None
+    tmp = tempfile.mkdtemp(prefix='duplicate_')
+    try:
+        # Copies, because replaying one runs its code, and the originals are live.
+        def copy(src, label):
+            return shutil.copytree(src, Path(tmp) / label, ignore=shutil.ignore_patterns(
+                '.git', 'live.flag', 'state.json', '__pycache__'))
+        others = {}
+        for other, info in load_state().items():
+            if other != name and info.get('status') == 'running' and Path(info['path']).is_dir():
+                others[other] = copy(info['path'], other)
+        return duplicate_of(copy(strategy_dir, name), others) if others else None
+    except Exception as e:
+        print(f'Could not compare {name} with the running strategies ({e})')
+        return None
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _gate_strategy(strategy_dir, name, obs, before_head, revised, smoke, role=None):
     """Every check a strategy faces before it starts. Returns `revised`, or False if a gate
     demoted the revision.
 
     Shared by provision_strategy (a newcomer) and revise_in_place (an operator's revision of
-    an existing strategy). `smoke` is whether main.py has to be run at all.
+    an existing strategy). `smoke` is whether main.py has to be run at all. An explore, whose
+    job is variety, must also not decide like a strategy that is already running.
     """
     cfg_path = strategy_dir / 'config.json'
 
@@ -1404,6 +1429,12 @@ def _gate_strategy(strategy_dir, name, obs, before_head, revised, smoke):
         print(f'Revised {name} makes the same decisions as before the revision; '
               f'treating as unrevised')
         return False
+    if revised and role == ROLE_EXPLORE:
+        copied = _incumbent_copied_by(strategy_dir, name)
+        if copied:
+            print(f'Revised {name} decides like the running {copied[0]} on {copied[1]:.1%} '
+                  f'of rounds; treating as unrevised')
+            return False
 
     # Runs whenever the model touched the repo, even if `revised` is already False: both
     # fallbacks only rewrite config.json, so a gutted main.py would otherwise survive a
@@ -1526,7 +1557,7 @@ def provision_strategy(name, source_repo, *, parent_name, parent_cfg, score, lea
         injected = DOMAIN.inject_experiments(cfg_path, obs)
 
     revised = _gate_strategy(strategy_dir, name, obs, before_head, revised,
-                             smoke=touched or injected)
+                             smoke=touched or injected, role=role)
 
     # A gate demotion (main.py check, config sanity, replay-0) leaves the same trap from
     # the other side: the session ended exit-0 but was judged unrevised, revert_main_py

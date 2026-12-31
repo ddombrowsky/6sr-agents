@@ -56,6 +56,10 @@ sixth is one the list omits.
    strategy decide identically over recorded history? None when that cannot be told. True
    makes monitor's gate reject a revision that changed the code and nothing else.
 
+   OPTIONAL, duplicate_of(new_dir, others) -> (name, share) | None: which of the running
+   strategies `others` ({name: dir}) a newcomer decides (almost) exactly like, if any.
+   Makes the gate reject a revised EXPLORE that copies an incumbent.
+
    OPTIONAL, the anti-signal channel (monitor.py's ANTI_SIGNAL_T has the story):
      signal(name, path, obs)       -> (t, n) | None  SIGNED t against no skill
      ANTI_SIGNAL_T                 float          t at or below -this is anti-signal

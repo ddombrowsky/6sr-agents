@@ -1600,6 +1600,46 @@ try:
         (_sd / 'ge' / 'main.py').write_text(_src)
         check(f'monitor rejects a revision only if no decision changed ({_want})',
               monitor._decides_as_before(_sd / 'ge', 'x', _g('rev-parse', 'HEAD')) is _want)
+
+    # duplicate_of: the case that prompted it was an explore that shipped another's rule.
+    _LAG = 'def decide(r, f, s, c):\n    return f.get(r - 3, 1)%s\n'
+    for _n, _src in (('maj', _MAJ % '>='), ('lag', _LAG % ''),
+                     ('near', _LAG % ' if r % 200 else 1 - f.get(r - 3, 1)'),
+                     ('far', _LAG % ' if r % 20 else 1 - f.get(r - 3, 1)'),
+                     ('idle', 'def decide(r, f, s, c):\n    return None\n')):
+        (_sd / _n).mkdir()
+        (_sd / _n / 'main.py').write_text(_src)
+        (_sd / _n / 'config.json').write_text('{}')
+    _pop = {n: _sd / n for n in ('one', 'maj', 'bad', 'idle', 'lag')}
+    check('duplicate_of names the strategy that was copied, past ones that will not load',
+          NULL.duplicate_of(_sd / 'lag', _pop) == ('lag', 1.0))
+    check('duplicate_of catches a near copy (0.5% of rounds differ)',
+          (NULL.duplicate_of(_sd / 'near', _pop) or [None])[0] == 'lag')
+    check('duplicate_of lets a 5% difference through', NULL.duplicate_of(_sd / 'far', _pop) is None)
+    check('duplicate_of has no verdict on a newcomer that will not load or never picks',
+          NULL.duplicate_of(_sd / 'bad', _pop) is None
+          and NULL.duplicate_of(_sd / 'idle', _pop) is None)
+    _sd_state = monitor.load_state
+    _gate_saved = (monitor._decides_as_before, monitor.main_py_is_sane)
+    try:
+        monitor._decides_as_before = lambda *a: False
+        monitor.main_py_is_sane = lambda *a, **k: (True, 'stub')
+        (_sd / 'new').mkdir()
+        (_sd / 'new' / 'main.py').write_text(_LAG % '')
+        (_sd / 'new' / 'config.json').write_text('{"name": "new", "lookback": 1}')
+        def _gate(role, status):
+            monitor.load_state = lambda: {
+                'lag': {'path': str(_sd / 'lag'), 'status': status},
+                'new': {'path': str(_sd / 'new'), 'status': 'running'}}
+            return monitor._gate_strategy(_sd / 'new', 'new', {}, 'x', True, True, role=role)
+        check('gate: an explore that copies a running strategy is unrevised',
+              _gate(monitor.ROLE_EXPLORE, 'running') is False)
+        check('gate: a stopped strategy may be reinvented',
+              _gate(monitor.ROLE_EXPLORE, 'stopped') is True)
+        check('gate: a refine is not held to it', _gate(monitor.ROLE_REFINE, 'running') is True)
+    finally:
+        monitor.load_state = _sd_state
+        monitor._decides_as_before, monitor.main_py_is_sane = _gate_saved
 finally:
     NULL.FLIPS_PATH, monitor.DOMAIN = _sd_flips, _sd_run
     shutil.rmtree(_sd, ignore_errors=True)
