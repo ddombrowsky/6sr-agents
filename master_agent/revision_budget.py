@@ -1,7 +1,7 @@
 """How many cloud revisions this container may still make this month.
 
 Counted in units of one gpt-oss:120b revision, about $0.01 (measured 2026-12-30: gpt $0.01,
-glm-5.3-flash $0.10). Local models are free and never counted. master-agent.py asks before a
+glm-5.3-flash $0.10; 2026-12-31, on the null domain: beam $0.017). Local models are free and never counted. master-agent.py asks before a
 revision and charges it once the model has answered, so an unreachable model costs nothing.
 
 One count per container, and only for revisions: the emperor's own model is not in it. It is
@@ -14,7 +14,7 @@ from pathlib import Path
 
 USAGE_FILE = Path('/opt/run/revision_usage.json')      # {"2026-12": units}
 DEFAULT_CAP = 300
-UNITS = {'gpt-oss:120b-cloud': 1, 'glm-5.3-flash:cloud': 10}
+UNITS = {'gpt-oss:120b-cloud': 1, 'glm-5.3-flash:cloud': 10, 'beam:cloud': 2}
 UNKNOWN_UNITS = 30      # a cloud model nobody has priced: a deliberately high guess
 
 

@@ -83,7 +83,7 @@ the host. It runs as root because `once.sh` must, so it never opens a file the l
 
 Cloud revisions are capped per container and month by `master_agent/revision_budget.py`:
 `REVISION_CAP_PER_MONTH` in `v/env.sh` (default 300, `off` for none), in units of one
-`gpt-oss:120b` revision, about $0.01. `glm` costs 10 units, an unpriced cloud model 30, a
+`gpt-oss:120b` revision, about $0.01. `glm` costs 10 units, `beam` 2, an unpriced cloud model 30, a
 local one nothing. The count is `/opt/run/revision_usage.json`. Past the cap the loop falls
 back to its mechanical tweaks and `--strategy` refuses. The emperor's own model is not counted.
 

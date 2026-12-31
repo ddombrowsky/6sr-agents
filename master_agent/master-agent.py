@@ -34,6 +34,7 @@ MODEL_NICKNAMES = {
     'gpt': 'gpt-oss:120b-cloud',
     'glm': 'glm-5.3-flash:cloud',
     'kimi': 'kimi-k3:cloud',
+    'beam': 'beam:cloud',
     'qwen': 'qwen4',
     'buck': 'wonderful_buck_321/sixsr',
     'granite': 'granite4.1:8b',

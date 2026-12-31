@@ -1692,6 +1692,7 @@ try:
         _RB.charge(_m)
     check('budget: glm counts 10, gpt 1, local 0',
           list(json.loads(_RB.USAGE_FILE.read_text()).values()) == [11])
+    check('budget: beam counts 2', _RB.units('beam:cloud') == 2)
     check('budget: refuses what would pass the cap, allows what fits',
           not _RB.check(_glm)[0] and _RB.check(_gpt)[0] and _RB.check('qwen4')[0])
     _RB.USAGE_FILE.write_text('{"2000-01": 999}')
